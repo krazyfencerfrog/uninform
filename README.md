@@ -1,0 +1,85 @@
+# uninform
+
+An independent, pure-Python decompiler that turns compiled **Inform 7** interactive fiction story files (`.zblorb`, `.gblorb`, `.z8`, `.z5`, `.ulx`) back into readable Inform 7 source code (`story.ni`) and project bundles (`.inform` + `.materials`).
+
+> **Note:** This is an independent open-source project and is not affiliated with or endorsed by Graham Nelson or the Inform 7 development team.
+
+## Quick Start
+
+Requires **Python 3.10+** (zero third-party runtime dependencies).
+
+```bash
+git clone https://github.com/krazyfencerfrog/uninform.git
+cd uninform
+pip install -e .
+```
+
+Decompile a story file:
+
+```bash
+# Save Inform 7 source to a file
+uninform story.zblorb -o story.ni
+
+# Export a full Inform 7 IDE project (.inform + .materials with extracted cover/images/sounds)
+uninform story.zblorb --bundle ./output
+
+# Inspect metadata, room/rule counts, and embedded media without dumping code
+uninform story.zblorb --info
+```
+
+*(You can also run it without installing via `python3 -m uninform story.zblorb -o story.ni`.)*
+
+## Common Commands
+
+| Task | Command |
+|---|---|
+| Print decompiled source to stdout | `uninform story.zblorb` |
+| Save decompiled source to `story.ni` | `uninform story.zblorb -o story.ni` |
+| Export `.inform` + `.materials` bundle | `uninform story.zblorb --bundle ./out` |
+| Extract only Blorb images, audio, & cover art | `uninform story.zblorb --extract-media ./media` |
+| Inspect story metadata & resource counts | `uninform story.zblorb --info` |
+| Export extracted world model as JSON | `uninform story.zblorb --json -o world.json` |
+| Check output for Inform 7 syntax/declaration issues | `uninform story.zblorb --lint` |
+| Audit rule lifting coverage (non-stub %) | `uninform story.zblorb --audit-stubs` |
+| Generate automated exploration walkthroughs | `uninform story.zblorb --solve` |
+| Recompile & run differential playthrough test* | `uninform story.zblorb --verify` |
+
+*\*`--verify` requires the Inform 7 (`ni`) and Inform 6 (`inform6`) compilers plus an interpreter (`dfrotz` or `glulxe`) installed locally.*
+
+## What It Recovers
+
+- **World & Geography**: Rooms, descriptions, 12-way compass and custom directions, two-sided doors, locks, matching keys, containers, supporters, people, scenery, and initial placement.
+- **Rules & Control Flow**: Basic-block CFG + post-dominator + natural-loop lifters (`zcode_cfg.py` and `glulx_cfg.py`) reconstruct `if` / `otherwise:` branches, `repeat` / `while` loops, `say` prose (including inline `[if ...]` substitutions), `now` state changes, `try` actions, `follow` rule calls, arithmetic, and `end the story` outcomes.
+- **Tables & Grammar**: Data tables (`Table of ...`), `Understand ... as ...` directives, custom kinds, actions, properties, and helper `To ...` phrases.
+- **Blorb Media & Screen Commands**: Extracts cover art (`Fspc`), figures (`PNG`/`JPEG`), audio (`OGG`/`AIFF` with valid `FORM` headers), alt-text (`RDes`), and scaling metadata (`Reso`), emits `Figure`/`Sound` declarations, and lifts Z-code and Glulx Glk screen/audio commands.
+- **Release-Mode Rule Discovery**: Falls back to walking compiled RAM rulebook pointer arrays when rule-name strings are stripped in release builds.
+
+## What Cannot Be Recovered
+
+Inform 7 discards some source-only information during compilation, so no decompiler can restore:
+
+- Author comments, formatting, and original `Volume` / `Book` / `Chapter` / `Section` organization
+- Local variable names (`let X be ...`) or stripped rule/phrase names in release builds
+- Exact stylistic phrasing where multiple Inform 7 sentences compile to identical bytecode
+
+## How It Works
+
+1. **Container & VM Parsing** (`blorb.py`, `zcode.py`, `glulx.py`): Unpacks Blorb resources/metadata and parses the VM object tree, properties, strings, dictionary, grammar, and rule tables.
+2. **World & Symbol Analysis** (`analyzer.py`, `tables.py`): Builds a structured `WorldModel` and dynamically discovers compiler-build globals and veneer routines without story-specific hardcoding.
+3. **Bytecode & CFG Lifting** (`bytecode.py`, `zcode_cfg.py`, `glulx_cfg.py`): Converts Z-code and Glulx routines into structured Inform 7 statements and control flow.
+4. **Source & Bundle Generation** (`codegen.py`, `package.py`, `lint.py`): Emits clean `story.ni`, writes `.inform` / `.materials` bundles, and validates compile-readiness.
+
+## Development & Testing
+
+```bash
+pip install pytest
+pytest -v
+```
+
+Three small original Inform 7 examples live in `examples/` (`LockedDoor.ni`, `LanternToggle.ni`, `ScoringQuest.ni`). Optional showcase/round-trip tests automatically skip if external binaries or the `ni` toolchain are not present locally.
+
+## License & Responsible Use
+
+Released under the [MIT License](LICENSE).
+
+`uninform` is a general-purpose reverse-engineering and preservation tool for open Interactive Fiction formats (Z-machine, Glulx, and Blorb). Users are responsible for respecting the copyright and license terms of any third-party story files they inspect and should not redistribute decompiled source code or extracted media from copyrighted works without permission.

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uninform"
+version = "0.1.0"
+description = "Decompiler for Inform 7 interactive fiction story packages back into source code"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+uninform = "uninform.cli:main"
+
+[tool.setuptools]
+packages = ["uninform"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
