@@ -1389,6 +1389,7 @@ class StoryAnalyzer:
                     or (len(ex_base) >= 6 and clean_r.lower().startswith(ex_base))
                 ):
                     if len(clean_r) > len(existing_rm):
+                        room_rename_map[existing_rm] = clean_r
                         rm_obj = model.rooms.pop(existing_rm)
                         rm_obj.name = clean_r
                         model.rooms[clean_r] = rm_obj
@@ -1503,7 +1504,8 @@ class StoryAnalyzer:
                     clean_r = clean_r.split(" ", 1)[1]
                 _add_or_upgrade_room(clean_r)
 
-        # 20. Synthesize missing things referenced in rules
+        # 20. Synthesize missing things referenced in rules (and upgrade truncated Z-code object names)
+        obj_rename_map: Dict[str, str] = {}
         kinds_lower = {k[0].lower() for k in model.custom_kinds}
         I7_KINDS = {
             "thing", "things", "door", "doors", "room", "rooms", "container", "containers",
@@ -1515,6 +1517,62 @@ class StoryAnalyzer:
         all_dict_words = {w.lower() for o in getattr(self.story, "objects", []) for w in getattr(o, "dict_words", [])}
         either_or_prefixes = tuple(f"{p.lower()} " for p in model.either_or_properties) + tuple(f"{c.lower()} " for c in self.story.custom_attributes.values())
         standard_meta_nouns = {"inventory", "command", "score", "turns", "wait", "look", "rules", "objects", "transcript", "room", "thing", "fixed", "present", "absent", "location"}
+
+        def _upgrade_zcode_entity(cand: str) -> bool:
+            cand_l = cand.lower()
+            if (
+                not cand_l
+                or " " in cand_l and len(cand_l.split()) > 3
+                or cand_l in {r.lower() for r in model.rooms}
+                or cand_l in {p.lower() for p in model.either_or_properties}
+                or cand_l in kinds_lower
+                or cand_l in I7_KINDS
+                or cand_l in STANDARD_ACTIONS
+            ):
+                return False
+            for d_key in list(model.doors.keys()):
+                dk_l = d_key.lower()
+                if len(dk_l) >= 7 and len(cand_l) > len(dk_l) and cand_l.startswith(dk_l) and " " not in cand_l:
+                    if cand_l not in {x.lower() for x in model.doors}:
+                        d_obj = model.doors.pop(d_key)
+                        d_obj.name = cand_l
+                        model.doors[cand_l] = d_obj
+                        for rm_o in model.rooms.values():
+                            for ed, ev in list(rm_o.exits.items()):
+                                if ev == d_key:
+                                    rm_o.exits[ed] = cand_l
+                        for ud in model.understand_directives:
+                            if ud.target == d_key:
+                                ud.target = cand_l
+                        obj_rename_map[d_key] = cand_l
+                    return True
+            for t_key in list(model.things.keys()):
+                tk_l = t_key.lower()
+                if (
+                    (tk_l.endswith("-") or len(tk_l) >= 8)
+                    and len(cand_l) > len(tk_l)
+                    and cand_l.startswith(tk_l)
+                    and " " not in cand_l
+                ):
+                    if cand_l not in {x.lower() for x in model.things}:
+                        t_obj = model.things.pop(t_key)
+                        t_obj.name = cand_l
+                        model.things[cand_l] = t_obj
+                        for ot in model.things.values():
+                            if ot.location == t_key:
+                                ot.location = cand_l
+                            if getattr(ot, "part_of", None) == t_key:
+                                ot.part_of = cand_l
+                        for d_o in model.doors.values():
+                            if d_o.matching_key == t_key:
+                                d_o.matching_key = cand_l
+                        for ud in model.understand_directives:
+                            if ud.target == t_key:
+                                ud.target = cand_l
+                        obj_rename_map[t_key] = cand_l
+                    return True
+            return False
+
         for pos, s in self.story.rule_strings:
             for pat in [
                 r"\b(?:taking or pushing or pulling or turning|switching on or switching off|switching off or switching on|opening or closing|closing or opening|locking or unlocking|unlocking or locking|pushing or pulling|pulling or pushing|pushing or turning|turning or pushing|taking or pushing|eating or drinking|switching on|switching off|taking off|hinting about|looking toward|looking under|taking|examining|giving|climbing|using|opening|closing|locking|unlocking|touching|dropping|putting|inserting|removing|searching|wearing|fitting|eating|drinking|tasting|consuming|smelling|burning|attacking|rubbing|pulling|pushing|turning|entering|filling|consulting|scrying|reading|blowing|switching|mentioning)\s+(?:the\s+|a\s+|an\s+|some\s+)?([a-zA-Z0-9_\-\'\s]+)",
@@ -1527,6 +1585,7 @@ class StoryAnalyzer:
                     raw = m.group(1).strip()
                     raw_clean = raw.split('"')[0].strip()
                     item = re.split(r"\b(?:when|while|during|where|for|if|and|or|with|to|into|on|from|in|by|at|that|about|which|who|whom|through|listed)\b|:|,|\.", raw_clean)[0].strip()
+                    item = re.sub(r"\s+(?:for\s+)?the\s+(?:first|second|third)\s+time$", "", item, flags=re.IGNORECASE).strip()
                     if item.lower().startswith(("the ", "a ", "an ", "some ")):
                         item = item.split(" ", 1)[1]
                     if item.lower().startswith("trying "):
@@ -1538,6 +1597,10 @@ class StoryAnalyzer:
                         or "asking someone to try" in raw_clean.lower()
                     ):
                         continue
+                    if is_zcode and (model.things or model.doors):
+                        _upgrade_zcode_entity(item)
+                        if model.things:
+                            continue
                     item_clean_low = item.lower()
                     if item_clean_low.startswith("the "):
                         item_clean_low = item_clean_low[4:]
@@ -1687,6 +1750,21 @@ class StoryAnalyzer:
                         model.custom_relations.append((rel_name, decl_str, edges))
                 rel_idx += 1
                 r_pos += 22
+
+        # Sync upgraded Z-code room/door/thing names onto story.objects before rule lifting
+        if is_zcode and (room_rename_map or obj_rename_map):
+            combined_renames = {}
+            for k_r, v_r in room_rename_map.items():
+                combined_renames[k_r.lower()] = v_r
+            for k_o, v_o in obj_rename_map.items():
+                combined_renames[k_o.lower()] = v_o
+            for st_obj in getattr(self.story, "objects", []):
+                cur_n = (st_obj.short_name or st_obj.hardware_name or "").lower()
+                if cur_n in combined_renames:
+                    new_n = combined_renames[cur_n]
+                    st_obj.hardware_name = new_n
+                    if "short_name" in getattr(st_obj, "props_by_name", {}):
+                        st_obj.props_by_name["short_name"].decoded_text = new_n
 
         # Rules extraction with fully populated domain model
         model.rules = self._extract_rules(model)
@@ -2242,7 +2320,20 @@ class StoryAnalyzer:
                     multiline_body=lifted.multiline_body,
                 ))
 
-        return rules
+        seen_rule_sigs: Set[Tuple[str, Optional[str], Tuple[str, ...], Tuple[str, ...], bool]] = set()
+        dedup_rules: List[Rule] = []
+        for r in rules:
+            sig = (
+                r.heading.strip().lower(),
+                r.body_text,
+                tuple(r.code_actions),
+                tuple(r.multiline_body or ()),
+                bool(r.end_story),
+            )
+            if sig not in seen_rule_sigs:
+                seen_rule_sigs.add(sig)
+                dedup_rules.append(r)
+        return dedup_rules
 
     def _parse_rule_raw_body(self, raw_body: str) -> Tuple[Optional[str], Optional[List[str]]]:
         """Parse raw body text found from strings or rule metadata.

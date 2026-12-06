@@ -779,10 +779,44 @@ def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int) 
                     if o1 and o2:
                         cond_expr = f"{o1} is in {o2}"
                 elif op == "je" and len(zi.ops) >= 2:
-                    v1 = _res_val(zi.ops[0], stack)
-                    v2 = _res_val(zi.ops[1], stack)
-                    if v1 and v2:
-                        cond_expr = f"{v1} is {v2}"
+                    if zi.ops[0] in (("var", getattr(lifter, "action_var", -1)), ("var", 69)) and isinstance(zi.ops[1], int):
+                        act_name = getattr(lifter, "action_names", {}).get(zi.ops[1])
+                        if act_name:
+                            h_low = heading.lower()
+                            if act_name in h_low or any(w in h_low for w in act_name.split()):
+                                cond_expr = "__DEBUG_RULES_ZERO__"
+                            else:
+                                cond_expr = f"we are {act_name}"
+                    elif (
+                        isinstance(zi.ops[0], tuple)
+                        and zi.ops[0][0] == "var"
+                        and zi.ops[0][1] in (
+                            getattr(lifter, "noun_var", -1),
+                            getattr(lifter, "second_var", -1),
+                            getattr(lifter, "location_var", -1),
+                            getattr(lifter, "actor_var", -1),
+                            getattr(lifter, "player_var", -1),
+                        )
+                        and isinstance(zi.ops[1], int)
+                    ):
+                        v1 = _res_val(zi.ops[0], stack)
+                        o2 = lifter.resolve_object_name(zi.ops[1])
+                        if v1 and o2:
+                            h_low = heading.lower()
+                            o2_clean = o2.lower().removeprefix("the ").removeprefix("a ").removeprefix("an ")
+                            if o2_clean in h_low or any(w in h_low for w in o2_clean.split() if len(w) > 3):
+                                cond_expr = "__DEBUG_RULES_ZERO__"
+                            else:
+                                cond_expr = f"{v1} is {o2}"
+                        elif v1:
+                            v2 = _res_val(zi.ops[1], stack)
+                            if v2:
+                                cond_expr = f"{v1} is {v2}"
+                    else:
+                        v1 = _res_val(zi.ops[0], stack)
+                        v2 = _res_val(zi.ops[1], stack)
+                        if v1 and v2:
+                            cond_expr = f"{v1} is {v2}"
                 elif op in ("jl", "jg") and len(zi.ops) == 2:
                     dbg_v = getattr(lifter, "debug_rules_var", None)
                     if dbg_v is not None and isinstance(zi.ops[0], tuple) and zi.ops[0] == ("var", dbg_v):

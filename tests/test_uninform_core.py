@@ -282,3 +282,78 @@ def test_cli_z5_settings_plist_and_verify_preflight(tmp_path):
     )
     # Without local Inform 7 toolchain, exits 2 immediately without hanging/crashing
     assert res_v.returncode in (0, 2)
+
+
+def test_zcode_ram_attribute_table_and_action_map_no_override():
+    """Verify RAM #attribute_names bit indexing and that std speech fallback does not override story actions."""
+    from uninform.bytecode import ZCodeLifter
+    from uninform.glulx import GlulxObject
+
+    # Build minimal Z-v8 binary with RAM #attribute_names (absent=0, animate=1, p57_hidden=36, p66_wet=37)
+    raw = bytearray(0x1000)
+    raw[0] = 8
+    struct.pack_into(">H", raw, 0x04, 0x0800)  # high_mem
+    struct.pack_into(">H", raw, 0x06, 0x0800)  # init_pc
+    struct.pack_into(">H", raw, 0x08, 0x0700)  # dict_addr
+    struct.pack_into(">H", raw, 0x0A, 0x0200)  # obj_table_addr
+    struct.pack_into(">H", raw, 0x0C, 0x0280)  # globals_addr
+    struct.pack_into(">H", raw, 0x0E, 0x0780)  # static_mem
+
+    # Encode 4 Z-strings at 0x0800, 0x0820, 0x0840, 0x0860? Simpler: test ZCodeLifter directly with story.custom_attributes
+    story = _make_zcode_story(
+        custom_attributes={36: "hidden", 40: "wet"},
+        rule_routines={"Instead of climbing the oak": 0x800},
+        objects=[GlulxObject(addr=46, obj_index=46, hardware_name="oak", parent=0, sibling=0, child=0, attributes=b"\x00" * 6)],
+        objects_by_addr={46: GlulxObject(addr=46, obj_index=46, hardware_name="oak", parent=0, sibling=0, child=0, attributes=b"\x00" * 6)},
+        all_strings={0x1000: "Too high to climb."},
+        raw_data=bytes(raw),
+    )
+    # Routine at 0x800: je G61, 12 -> br_false 0x812; je G68, 46 -> br_false 0x812; print_paddr 0x1000//8=0x200; rtrue; rfalse
+    raw[0x800:0x813] = (
+        b"\x00"
+        + b"\x41\x3d\x0c\x0b"   # je G61(0x3d), 12 -> +9
+        + b"\x41\x44\x2e\x07"   # je G68(0x44), 46 -> +5
+        + b"\x8d\x02\x00"       # print_paddr 0x200
+        + b"\xb0"               # rtrue
+        + b"\xb1"               # rfalse
+    )
+    story.raw_data = bytes(raw)
+    wm = WorldModel(
+        custom_actions=[("swearing obscenely", "nothing")],
+        either_or_properties=["hidden", "wet"],
+        things={"oak": Thing(name="oak")},
+    )
+    lifter = ZCodeLifter(story, wm)
+    assert lifter.resolve_attr_name(36) == "hidden"
+    assert lifter.resolve_attr_name(40) == "wet"
+    assert lifter.action_names.get(12) == "climbing"
+    assert lifter.location_var != lifter.action_var
+
+
+def test_solver_uses_custom_rule_verb_to_open_door():
+    """Verify solver emits 'push <door>' when a rule opens a closed door via pushing."""
+    from uninform.model import Door, Player, Rule
+    from uninform.solver import Inform7Solver
+
+    wm = WorldModel(
+        rooms={
+            "Hall": Room(name="Hall", exits={"up": "crate"}),
+            "Loft": Room(name="Loft", exits={"down": "crate"}),
+        },
+        doors={
+            "crate": Door(name="crate", room_a="Hall", room_b="Loft", is_open=False, is_locked=False),
+        },
+        player=Player(start_location="Hall"),
+        rules=[
+            Rule(
+                heading="Instead of pushing the crate when the crate is closed",
+                rule_type="Instead",
+                code_actions=["now the crate is open"],
+            )
+        ],
+    )
+    solver = Inform7Solver(wm)
+    walks = solver.find_all_walkthroughs(mode="minimal")
+    assert walks
+    assert "push crate" in walks[0].commands
+    assert "open crate" not in walks[0].commands

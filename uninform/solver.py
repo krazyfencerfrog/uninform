@@ -62,6 +62,7 @@ class Inform7Solver:
         self.model = model
         self.start_room, self.start_posture = self._resolve_start_state()
         self.key_door_map = self._build_key_door_map()
+        self.door_open_verbs = self._build_door_open_verbs()
         self.terminal_rooms = self._find_terminal_rooms()
         self.terminal_items = self._find_terminal_items()
 
@@ -228,6 +229,37 @@ class Inform7Solver:
             first_room = list(self.model.rooms.keys())[0]
             return first_room, None
         return "the start", None
+
+    def _build_door_open_verbs(self) -> Dict[str, str]:
+        """Find doors opened via non-'open' actions (e.g., 'Instead of pushing the door ... now the door is open')."""
+        door_verbs: Dict[str, str] = {}
+        doors_lower = {d.lower(): d for d in self.model.doors}
+        for rule in self.model.rules:
+            m_h = re.match(
+                r"^(?:Instead of|Before)\s+([a-z]+ing)\s+(?:the\s+)?(.+?)(?:\s+(?:when|while)\s+.*)?$",
+                rule.heading.strip(),
+                re.IGNORECASE,
+            )
+            if not m_h:
+                continue
+            participle = m_h.group(1).lower()
+            if participle == "opening":
+                continue
+            target = m_h.group(2).strip().lower()
+            matched_door = doors_lower.get(target)
+            if not matched_door:
+                continue
+            body_lines = list(rule.code_actions or []) + list(rule.multiline_body or [])
+            if any(re.search(rf"\bnow\s+(?:the\s+)?{re.escape(target)}\s+is\s+open\b", ln, re.IGNORECASE) for ln in body_lines):
+                base = participle[:-3]
+                if base.endswith(("sh", "ch", "ss", "x", "z")) or len(base) <= 3:
+                    imp = base
+                elif base + "e" in ("close", "move", "slide", "rotate", "raise", "shake", "take", "use"):
+                    imp = base + "e"
+                else:
+                    imp = base
+                door_verbs[matched_door] = imp
+        return door_verbs
 
     def _build_key_door_map(self) -> Dict[str, str]:
         """Map key items to the door names they unlock."""
@@ -1025,7 +1057,8 @@ class Inform7Solver:
                         dropped_items=state.dropped_items,
                         rule_flags=state.rule_flags
                     )
-                    transitions.append((new_state, f"open {dest}"))
+                    open_cmd = f"{self.door_open_verbs.get(dest, 'open')} {dest}"
+                    transitions.append((new_state, open_cmd))
 
                 # If door is locked, check if player has key
                 elif door.is_locked and dest not in state.unlocked_doors:

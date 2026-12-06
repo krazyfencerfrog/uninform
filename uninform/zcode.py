@@ -751,19 +751,38 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                 if clean not in STANDARD_ACTIONS:
                     action_names.append(s)
 
-    # 9.5 Extract custom attributes from high-memory strings (excluding <37 value properties and relation storage)
+    # 9.5 Extract custom attributes (prefer #attribute_names pointer array in RAM for exact bit indices 0..47)
     custom_attributes: Dict[int, str] = {}
-    for a, s in all_strings.items():
-        m = re.match(r"^p(\d+)_(.+)$", s)
-        if m:
-            attr_idx = int(m.group(1))
-            name = m.group(2)
-            if (
-                attr_idx >= 37
-                and name not in ("recurring", "opposite", "adaptive_text_viewpoint")
-                and "relation_stor" not in name
-            ):
-                custom_attributes[attr_idx] = name
+    ram_limit = min(parser.static_mem if parser.static_mem else len(data), len(data) - 96)
+    absent_pks = {a // scale for a, s in all_strings.items() if s == "absent"}
+    animate_pks = {a // scale for a, s in all_strings.items() if s == "animate"}
+    if absent_pks and animate_pks:
+        for p_attr in range(0x40, ram_limit - 12):
+            w0 = (data[p_attr] << 8) | data[p_attr + 1]
+            if w0 in absent_pks:
+                w1 = (data[p_attr + 2] << 8) | data[p_attr + 3]
+                if w1 in animate_pks:
+                    for bit_idx in range(32, 48):
+                        wp = (data[p_attr + bit_idx * 2] << 8) | data[p_attr + bit_idx * 2 + 1]
+                        s_at = all_strings.get(wp * scale, "")
+                        m_p = re.match(r"^p(\d+)_(.+)$", s_at)
+                        if m_p:
+                            nm = m_p.group(2)
+                            if nm not in ("recurring", "opposite", "adaptive_text_viewpoint") and "relation_stor" not in nm:
+                                custom_attributes[bit_idx] = nm
+                    break
+    if not custom_attributes:
+        for a, s in all_strings.items():
+            m = re.match(r"^p(\d+)_(.+)$", s)
+            if m:
+                attr_idx = int(m.group(1))
+                name = m.group(2)
+                if (
+                    attr_idx >= 37
+                    and name not in ("recurring", "opposite", "adaptive_text_viewpoint")
+                    and "relation_stor" not in name
+                ):
+                    custom_attributes[attr_idx] = name
 
     # 10. Extract custom verbs and GV2 grammar directives
     grammar_directives: List[Tuple[str, str, Optional[str]]] = []
