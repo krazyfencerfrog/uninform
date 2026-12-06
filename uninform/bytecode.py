@@ -2078,7 +2078,8 @@ class ZCodeLifter:
         for idx, (attr_idx, cond) in enumerate(sorted(getattr(self.story, "custom_attributes", {}).items())):
             clean_cond = cond.replace("_", " ")
             prop_to_cond[attr_idx] = clean_cond
-            prop_to_cond[37 + idx] = clean_cond
+            if attr_idx >= 48:
+                prop_to_cond[37 + idx] = clean_cond
 
         self.test_attr_setters: Dict[int, str] = {}
         high_mem = self.parser.high_mem
@@ -2140,18 +2141,49 @@ class ZCodeLifter:
                     sa_pr = ((self.data[p_r+4] << 8) | self.data[p_r+5]) * self.scale
                     if sa_pr in getattr(self.story, "all_strings", {}):
                         prt_counts[fn_pr] = prt_counts.get(fn_pr, 0) + 1
+        # Dynamically discover location_var by checking je var, <room_obj_index> across rule prologues
+        room_obj_ids = {
+            o.obj_index for o in getattr(self.story, "objects", [])
+            if 25 in getattr(o, "properties", {}) and o.obj_index > 15
+        }
+        loc_votes: Dict[int, int] = {}
+        if room_obj_ids:
+            for _, addr_r in getattr(self.story, "rule_routines", {}).items():
+                if not (high_mem <= addr_r < len(self.data) - 15):
+                    continue
+                for p_r in range(addr_r + 1, min(addr_r + 60, len(self.data) - 4)):
+                    if self.data[p_r] == 0x41 and self.data[p_r + 1] >= 0x10 and self.data[p_r + 2] in room_obj_ids:
+                        lv = self.data[p_r + 1]
+                        if lv not in (self.action_var, self.player_var, self.actor_var):
+                            loc_votes[lv] = loc_votes.get(lv, 0) + 1
+                    elif self.data[p_r] == 0xc1 and self.data[p_r + 1] == 0x8f and self.data[p_r + 2] >= 0x10:
+                        oid = (self.data[p_r + 3] << 8) | self.data[p_r + 4]
+                        lv = self.data[p_r + 2]
+                        if oid in room_obj_ids and lv not in (self.action_var, self.player_var, self.actor_var):
+                            loc_votes[lv] = loc_votes.get(lv, 0) + 1
+
         if ap_counts:
             top_ap = max(ap_counts.items(), key=lambda x: x[1])[0]
             self.actor_var = top_ap[0]
             self.player_var = top_ap[1]
-            if self.player_var == 0x31:  # Inform 7 builds 3F39 / 3K27
+            if loc_votes:
+                self.location_var = max(loc_votes.items(), key=lambda x: x[1])[0]
+            elif self.player_var == 0x31:  # Inform 7 builds 3F39 / 3K27
                 self.location_var = 0x34
+            elif self.player_var + 1 != self.action_var:
+                self.location_var = self.player_var + 1
+            else:
+                self.location_var = 0x3d if self.action_var != 0x3d else 0x35
+            if self.player_var == 0x31:
                 self.noun_var = 0x4a
                 self.second_var = 0x4b
             else:  # Inform 7 build 4A54+
-                self.location_var = 0x3d
                 self.noun_var = 0x4c
                 self.second_var = 0x4d
+        elif loc_votes:
+            self.location_var = max(loc_votes.items(), key=lambda x: x[1])[0]
+        if self.location_var == self.action_var:
+            self.location_var = self.player_var + 1 if self.player_var + 1 != self.action_var else 0x35
         if prt_counts:
             top_pr, top_pr_cnt = max(prt_counts.items(), key=lambda x: x[1])
             if top_pr_cnt >= 5:
@@ -2448,15 +2480,6 @@ class ZCodeLifter:
                 if clean not in existing and clean not in ACTIVITIES:
                     action_candidates.append((clean, "one thing", None))
                     existing.add(clean)
-        # Ensure standard speech actions 9..13 are mapped when present in story
-        has_std_speech = "swearing obscenely" in getattr(self.story, "action_arities", {}) or any(
-            ca[0] == "swearing obscenely" for ca in getattr(self.model, "custom_actions", [])
-        )
-        if has_std_speech:
-            for std_id, std_name in ((9, "swearing obscenely"), (10, "swearing mildly"), (11, "saying yes"), (12, "saying no"), (13, "saying sorry")):
-                if std_id not in self.action_names:
-                    self.action_names[std_id] = std_name
-
         for act in STANDARD_ACTIONS:
             low = act.lower()
             if low not in existing and low not in ACTIVITIES:
@@ -2492,6 +2515,16 @@ class ZCodeLifter:
                                 if arity:
                                     self.action_arities[act_id] = arity
                             break
+
+        # Fallback: map standard speech actions 9..13 only if not already claimed by story actions
+        has_std_speech = "swearing obscenely" in getattr(self.story, "action_arities", {}) or any(
+            ca[0] == "swearing obscenely" for ca in getattr(self.model, "custom_actions", [])
+        )
+        if has_std_speech:
+            mapped_act_vals = set(self.action_names.values())
+            for std_id, std_name in ((9, "swearing obscenely"), (10, "swearing mildly"), (11, "saying yes"), (12, "saying no"), (13, "saying sorry")):
+                if std_id not in self.action_names and std_name not in mapped_act_vals:
+                    self.action_names[std_id] = std_name
 
         # Map any remaining unmapped 0-arg custom action IDs (e.g. squawking = 0x52) from A<id>_<name>
         mapped_names = set(self.action_names.values())
@@ -2791,6 +2824,11 @@ class ZCodeLifter:
         return None
 
     def resolve_attr_name(self, attr_num: int) -> Optional[str]:
+        if hasattr(self.story, "custom_attributes") and attr_num in self.story.custom_attributes:
+            cond_name = self.story.custom_attributes[attr_num].replace("_", " ")
+            if attr_num < 48 or self.is_declared_attr(cond_name):
+                return cond_name
+            return None
         from uninform.glulx import STANDARD_I7_ATTRIBUTES
         if 0 <= attr_num < len(STANDARD_I7_ATTRIBUTES):
             name = STANDARD_I7_ATTRIBUTES[attr_num]
@@ -2814,12 +2852,7 @@ class ZCodeLifter:
                 "worn": "worn",
             }
             return attr_map.get(name, None)
-        if hasattr(self.story, "custom_attributes") and attr_num in self.story.custom_attributes:
-            cond_name = self.story.custom_attributes[attr_num]
-            if self.is_declared_attr(cond_name):
-                return cond_name
-            return None
-        if self.model and hasattr(self.model, "either_or_properties"):
+        if not getattr(self.story, "custom_attributes", None) and self.model and hasattr(self.model, "either_or_properties"):
             custom_idx = attr_num - 37
             if 0 <= custom_idx < len(self.model.either_or_properties):
                 return self.model.either_or_properties[custom_idx]
@@ -5255,7 +5288,13 @@ class ZCodeLifter:
                             succ = "rule succeeds" if target == 1 else "rule fails"
                             cond = f"if we are {act_name}:" if b_on_true else f"if we are not {act_name}:"
                             emit_stmt(f"{cond} {succ}")
-                elif isinstance(op1, tuple) and op1[0] == "var" and self.resolve_var_name(op1[1]) and isinstance(op2, int):
+                elif (
+                    isinstance(op1, tuple)
+                    and op1[0] == "var"
+                    and op1[1] not in (self.noun_var, self.second_var, self.location_var, self.actor_var, self.player_var)
+                    and self.resolve_var_name(op1[1])
+                    and isinstance(op2, int)
+                ):
                     vn_je = self.resolve_var_name(op1[1])
                     if not b_on_true and next_pc < target <= r_end and orig >= body_start_pc:
                         _push_if(f"{vn_je} is {op2}", target)
