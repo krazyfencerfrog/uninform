@@ -56,6 +56,97 @@ def test_solver_synthetic_model():
     assert "north" in shortest.commands
 
 
+def test_solver_capacity_hidden_blocked_and_multistep_rule_chain():
+    """Verify solver handles carrying capacity, hidden/blocked items, teleports, and stateful victory rules."""
+    model = WorldModel(
+        rooms={
+            "Study": Room(name="Study", exits={"east": "Vault Door", "up": "Loft"}),
+            "Cellar": Room(name="Cellar", exits={"west": "Vault Door"}),
+            "Loft": Room(name="Loft", exits={"down": "Study"}),
+        },
+        doors={
+            "Vault Door": Door(
+                name="Vault Door",
+                room_a="Study",
+                dir_from_a="east",
+                room_b="Cellar",
+                dir_from_b="west",
+                is_open=True,
+                is_openable=False,
+            )
+        },
+        things={
+            "brass coin": Thing(name="brass coin", location="Study"),
+            "silver ring": Thing(name="silver ring", location="Study"),
+            "secret scroll": Thing(name="secret scroll", location="Study", conditions_state={"hidden": True}),
+            "heavy anvil": Thing(name="heavy anvil", location="Loft"),
+            "ration": Thing(name="ration", location="Loft", is_edible=True),
+            "lantern": Thing(name="lantern", location="Cellar"),
+        },
+        player=Player(start_location="Study"),
+        rules=[
+            Rule(
+                heading="Check taking something when carrying capacity of the player is 1",
+                body_text="You can only carry one thing at a time.",
+            ),
+            Rule(
+                heading="Instead of taking the anvil",
+                code_actions=['say "Far too heavy."'],
+            ),
+            Rule(
+                heading="Instead of looking under the Vault Door",
+                code_actions=["move the player to Cellar"],
+            ),
+            Rule(
+                heading="Instead of eating the ration",
+                code_actions=["now the player is not hungry"],
+            ),
+            Rule(
+                heading="Instead of touching the lantern",
+                code_actions=["now the player is not cold"],
+            ),
+            Rule(
+                heading="Every turn when the player is tired",
+                multiline_body=[
+                    "if the player is not hungry:",
+                    "\tif the player is not cold:",
+                    "\t\tnow the player is not tired.",
+                ],
+            ),
+            Rule(
+                heading="Instead of sleeping when the player is awake",
+                multiline_body=[
+                    "if the player is not tired:",
+                    '\tend the story finally saying "Rested!".',
+                ],
+            ),
+        ],
+    )
+
+    solver = Inform7Solver(model)
+    assert "heavy anvil" in solver.blocked_take_items
+    assert solver.carrying_capacity == 1
+
+    # Shortest path must solve the stateful chain (eat ration, look under Vault Door, touch lantern, sleep)
+    minimal = solver.find_all_walkthroughs(mode="minimal")
+    assert minimal
+    win_cmds = minimal[0].commands
+    assert "eat ration" in win_cmds
+    assert "look under Vault Door" in win_cmds
+    assert "touch lantern" in win_cmds
+    assert win_cmds[-1] == "sleep"
+    assert "east" not in win_cmds  # teleport-gated door suppresses raw compass exit
+
+    # Expansive tour must drop brass coin before taking silver ring, skip hidden secret scroll and blocked heavy anvil
+    expansive = solver.find_all_walkthroughs(mode="expansive")
+    assert expansive
+    exp_cmds = expansive[0].commands
+    assert "examine secret scroll" not in exp_cmds
+    assert "take secret scroll" not in exp_cmds
+    assert "take heavy anvil" not in exp_cmds
+    assert "drop brass coin" in exp_cmds or "drop silver ring" in exp_cmds
+
+
 
 
 

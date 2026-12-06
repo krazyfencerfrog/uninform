@@ -2243,8 +2243,8 @@ class ZCodeLifter:
                 elif sl_r[i_r:i_r+2] == b"\xd9\x0f" and sl_r[i_r+6:i_r+10] == b"\x00\xa0\x00\x41":
                     fn_f = (sl_r[i_r+2] << 8) | sl_r[i_r+3]
                     fr_c[fn_f] = fr_c.get(fn_f, 0) + 1
-                elif sl_r[i_r:i_r+3] == b"\xfa\x11\x7f":
-                    fn_p = (sl_r[i_r+3] << 8) | sl_r[i_r+4]
+                elif sl_r[i_r] == 0xfa and sl_r[i_r+1] in (0x11, 0x13, 0x17) and sl_r[i_r+5] == 0x00:
+                    fn_p = (sl_r[i_r+2] << 8) | sl_r[i_r+3]
                     pis_c[fn_p] = pis_c.get(fn_p, 0) + 1
         if wgp_c:
             top_w, cnt_w = max(wgp_c.items(), key=lambda x: x[1])
@@ -2288,6 +2288,27 @@ class ZCodeLifter:
                 self.db_rule_fn = top_db
                 if self.print_str_fn == top_db:
                     self.print_str_fn = None
+        self.deadflag_vars: Set[int] = {0x30, 0x31, 0x32}
+        # Dynamically discover deadflag global variable from store gv, <end_str>; store (gv+1), <0|1|2>
+        for _, addr_df in getattr(self.story, "rule_routines", {}).items():
+            if not (high_mem <= addr_df < len(self.data) - 8):
+                continue
+            sl_df = self.data[addr_df:min(addr_df + 600, len(self.data))]
+            for i_df in range(len(sl_df) - 7):
+                if (
+                    sl_df[i_df] == 0xcd
+                    and sl_df[i_df + 1] == 0x4f
+                    and sl_df[i_df + 2] >= 0x10
+                    and sl_df[i_df + 5] == 0x0d
+                    and sl_df[i_df + 6] == sl_df[i_df + 2] + 1
+                    and sl_df[i_df + 7] in (0x00, 0x01, 0x02)
+                ):
+                    gv_df = sl_df[i_df + 2]
+                    val_w = (sl_df[i_df + 3] << 8) | sl_df[i_df + 4]
+                    es_cand = self.resolve_string_block(val_w) or getattr(self.story, "all_strings", {}).get(val_w * self.scale)
+                    if es_cand and 3 <= len(es_cand) < 80 and any(c.isalpha() for c in es_cand):
+                        self.deadflag_vars.add(gv_df)
+
         rb_delta = max(1, 16 // self.scale)  # 2 for v8 (scale=8), 4 for v5 (scale=4)
         for fn_rb, cnt_rb in sorted(c1n_rtrue.items(), key=lambda x: -x[1])[:12]:
             if cnt_rb >= 3 and c1n_rtrue.get(fn_rb + rb_delta, 0) >= 3:
@@ -2807,6 +2828,8 @@ class ZCodeLifter:
             name = self.story.objects_by_addr[obj_num].hardware_name
             if name:
                 c = name.strip()
+                if c in ("Class", "Object", "Routine", "String", "compass") or c.startswith("(") or re.match(r"^K\d+_", c):
+                    return None
                 if self.model and hasattr(self.model, "custom_kinds"):
                     known_kinds = {k[0].lower() for k in self.model.custom_kinds} | {
                         "thing", "person", "man", "woman", "animal", "container", "supporter",
@@ -5432,7 +5455,7 @@ class ZCodeLifter:
                     v_num = data[curr+1]
                     val_op = ('var', data[curr+2]) if (b0 & 0x20) else data[curr+2]
 
-                if v_num in (0x30, 0x31, 0x32) and isinstance(val_op, int):
+                if v_num in getattr(self, "deadflag_vars", {0x30, 0x31, 0x32}) and isinstance(val_op, int):
                     end_str = self.resolve_string_block(val_op)
                     if not end_str and val_op * scale in getattr(self.story, "all_strings", {}):
                         cand_es = self.story.all_strings[val_op * scale]
@@ -5440,7 +5463,7 @@ class ZCodeLifter:
                             end_str = cand_es
                     if end_str:
                         is_fin = any(w in end_str.lower() for w in ("married", "wed", "triumph", "won")) or (
-                            next_pc + 3 <= len(data) and data[next_pc:next_pc+3] == b"\x0d\x31\x01"
+                            next_pc + 3 <= len(data) and data[next_pc:next_pc+3] == bytes([0x0d, v_num + 1, 0x01])
                         )
                         if branch_stack:
                             emit_stmt(f'end the story {"finally " if is_fin else ""}saying "{end_str}"')

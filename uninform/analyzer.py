@@ -181,7 +181,7 @@ class StoryAnalyzer:
                 clean_r_name = re.sub(r",\s*", "-", clean_r_name).replace(" ", "-")
             if " and " in clean_r_name:
                 clean_r_name = clean_r_name.replace(" and ", "-and-")
-            printed_name = orig_r_name if clean_r_name != orig_r_name else ""
+            printed_name = self._get_text_prop(r_obj, "explicit_printed_name") or (orig_r_name if clean_r_name != orig_r_name else "")
             if clean_r_name != orig_r_name:
                 room_rename_map[orig_r_name] = clean_r_name
             desc = self._get_text_prop(r_obj, "description")
@@ -279,7 +279,8 @@ class StoryAnalyzer:
             if "found_in" in d_obj.props_by_name:
                 for w in d_obj.props_by_name["found_in"].words:
                     if w in self.objects_by_addr:
-                        found_rooms.append(_clean_entity_name(self.objects_by_addr[w].short_name, w))
+                        rn = _clean_entity_name(self.objects_by_addr[w].short_name, w)
+                        found_rooms.append(room_rename_map.get(rn, rn))
 
             if len(found_rooms) >= 2:
                 door.room_a = found_rooms[0]
@@ -301,9 +302,11 @@ class StoryAnalyzer:
                 parent_obj = self.objects_by_addr[d_obj.parent]
                 to_words = d_obj.props_by_name["door_to"].words
                 if to_words and to_words[0] in self.objects_by_addr:
-                    door.room_a = _clean_entity_name(parent_obj.short_name, parent_obj.obj_index)
+                    ra = _clean_entity_name(parent_obj.short_name, parent_obj.obj_index)
+                    door.room_a = room_rename_map.get(ra, ra)
                     to_obj = self.objects_by_addr[to_words[0]]
-                    door.room_b = _clean_entity_name(to_obj.short_name, to_obj.obj_index)
+                    rb = _clean_entity_name(to_obj.short_name, to_obj.obj_index)
+                    door.room_b = room_rename_map.get(rb, rb)
                     if "door_dir" in d_obj.props_by_name and d_obj.props_by_name["door_dir"].words:
                         dd = d_obj.props_by_name["door_dir"].words[0]
                         if dd in self.objects_by_addr:
@@ -1784,20 +1787,37 @@ class StoryAnalyzer:
                 for adef in getattr(z_lifter, "author_definitions", []):
                     if adef not in model.condition_phrases:
                         model.condition_phrases.append(adef)
-                # Upgrade dynamic tag == 0x0061 text properties on rooms and things (description, initial_appearance, printed_name)
+                # Upgrade dynamic tag == 0x0061 or direct packed Z-routine text properties on rooms and things
                 raw_b = self.story.raw_data
+                z_high_mem = struct.unpack(">H", raw_b[4:6])[0] if len(raw_b) >= 6 else self.story.ramstart
+
+                def _lift_ztext_prop(obj_ref: GlulxObject, pid: int, label: str) -> Optional[str]:
+                    if pid not in obj_ref.properties or not obj_ref.properties[pid].words:
+                        return None
+                    w_p = obj_ref.properties[pid].words[0]
+                    if w_p in self.story.all_strings:
+                        return None
+                    r_addr = None
+                    if 0 < w_p < len(raw_b) - 4:
+                        tag_w, ptr_w = struct.unpack(">HH", raw_b[w_p:w_p+4])
+                        if tag_w == 0x0061 and self.story.ramstart <= ptr_w * scale < len(raw_b):
+                            r_addr = ptr_w * scale
+                    if r_addr is None and z_high_mem <= w_p * scale < len(raw_b) and raw_b[w_p * scale] <= 15:
+                        r_addr = w_p * scale
+                    if r_addr is None:
+                        return None
+                    l_res = z_lifter.lift_rule(label, r_addr)
+                    return l_res.body_text if (l_res and l_res.body_text) else None
+
                 for r_obj in raw_rooms:
                     r_key = room_rename_map.get(_clean_entity_name(r_obj.short_name, r_obj.obj_index), _clean_entity_name(r_obj.short_name, r_obj.obj_index))
                     if r_key in model.rooms:
                         for pid, attr_f in ((10, "description"), (21, "printed_name")):
-                            if pid in r_obj.properties and r_obj.properties[pid].words:
-                                w_p = r_obj.properties[pid].words[0]
-                                if 0 < w_p < len(raw_b) - 4:
-                                    tag_w, ptr_w = struct.unpack(">HH", raw_b[w_p:w_p+4])
-                                    if tag_w == 0x0061 and self.story.ramstart <= ptr_w * scale < len(raw_b):
-                                        l_res = z_lifter.lift_rule(f"{r_key}_p{pid}", ptr_w * scale)
-                                        if l_res and l_res.body_text:
-                                            setattr(model.rooms[r_key], attr_f, l_res.body_text)
+                            if attr_f == "printed_name" and getattr(model.rooms[r_key], attr_f, ""):
+                                continue
+                            l_txt = _lift_ztext_prop(r_obj, pid, f"{r_key}_p{pid}")
+                            if l_txt:
+                                setattr(model.rooms[r_key], attr_f, l_txt)
                 model.custom_text_props = []
                 # Dynamically discover custom text properties from Z-machine #identifiers_table (anchored on description=10, initial=14)
                 custom_tp_map: Dict[int, str] = {}
@@ -1860,19 +1880,18 @@ class StoryAnalyzer:
                     if t_obj.addr not in things_dict:
                         continue
                     th_m = things_dict[t_obj.addr]
-                    for pid, attr_f in ((10, "description"), (14, "initial_appearance")):
-                        if pid in t_obj.properties and t_obj.properties[pid].words:
+                    for pid, attr_f in ((10, "description"), (14, "initial_appearance"), (21, "printed_name")):
+                        if attr_f == "printed_name" and getattr(th_m, attr_f, ""):
+                            continue
+                        l_txt = _lift_ztext_prop(t_obj, pid, f"{th_m.name}_p{pid}")
+                        if l_txt:
+                            setattr(th_m, attr_f, l_txt)
+                        elif pid == 14 and pid in t_obj.properties and t_obj.properties[pid].words:
                             w_p = t_obj.properties[pid].words[0]
-                            if 0 < w_p < len(raw_b) - 4:
-                                tag_w, ptr_w = struct.unpack(">HH", raw_b[w_p:w_p+4])
-                                if tag_w == 0x0061 and self.story.ramstart <= ptr_w * scale < len(raw_b):
-                                    l_res = z_lifter.lift_rule(f"{th_m.name}_p{pid}", ptr_w * scale)
-                                    if l_res and l_res.body_text:
-                                        setattr(th_m, attr_f, l_res.body_text)
-                                elif tag_w == 0x0023 and pid == 14:
-                                    val_s = z_lifter.resolve_string_block(w_p)
-                                    if val_s:
-                                        setattr(th_m, attr_f, val_s)
+                            if 0 < w_p < len(raw_b) - 4 and struct.unpack(">H", raw_b[w_p:w_p+2])[0] == 0x0023:
+                                val_s = z_lifter.resolve_string_block(w_p)
+                                if val_s:
+                                    setattr(th_m, attr_f, val_s)
                     if has_custom_tp:
                         for pid, p_label in sorted(custom_tp_map.items()):
                             def_val = tp_defaults.get(pid)
@@ -2101,12 +2120,24 @@ class StoryAnalyzer:
                     model.custom_actions.append((aname, arity_str))
                     existing_acts.add(aname)
 
-            # 5. Auto-declare any remaining referenced global_N variables
+            # 5. Auto-declare any remaining referenced global_N variables with inferred kind
             existing_vars = {v[0] for v in model.variables if isinstance(v, tuple) and v}
+            all_rule_blob = "\n".join(
+                ((r.body_text or "") + "\n" + "\n".join(r.code_actions) + "\n" + "\n".join(r.multiline_body or []))
+                for r in model.rules
+            )
             for gn in sorted(ref_globals):
                 gname = f"global_{gn}"
                 if gname not in existing_vars:
-                    model.variables.append((gname, "number", "0"))
+                    gkind = "number"
+                    ginit = "0"
+                    if re.search(rf"\b{gname}\s+is\s+(?:the\s+player|a\s+person)\b", all_rule_blob):
+                        gkind = "person"
+                        ginit = "yourself"
+                    elif re.search(rf"\b{gname}\s+is\s+(?:the\s+location|a\s+room)\b", all_rule_blob):
+                        gkind = "room"
+                        ginit = next(iter(model.rooms), "room")
+                    model.variables.append((gname, gkind, ginit))
                     existing_vars.add(gname)
 
         return model
