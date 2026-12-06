@@ -560,28 +560,185 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
         if call_pos != -1:
             debug_rule_start = _find_aligned_routine_start(call_pos)
             debug_packed = debug_rule_start // scale
+            dp_bytes = struct.pack(">H", debug_packed)
 
-            pat = b"\xda\x1f" + struct.pack(">H", debug_packed) + b"\x00"
-            matches = []
-            p = 0
-            while True:
-                p = data.find(pat, p)
-                if p == -1:
-                    break
-                matches.append(p)
-                p += 1
+            # Collect ALL PrintRuleName entries from pos0 onward (including 'for ...', 'Visibility rule', etc.)
+            prn_end = min(len(data) - 10, rule_strings[-1][0] + 64)
+            full_prn: List[Tuple[int, int, str]] = []
+            p_scan = pos0
+            while p_scan < prn_end:
+                if data[p_scan:p_scan+3] == b"\xc1\x8f\x01" and p_scan + 10 <= len(data):
+                    rid = struct.unpack(">H", data[p_scan+3:p_scan+5])[0]
+                    h_prn = None
+                    if data[p_scan + 6] == 0x8d and data[p_scan + 9] == 0xb0:
+                        sa = struct.unpack(">H", data[p_scan+7:p_scan+9])[0] * scale
+                        h_prn = all_strings.get(sa)
+                    elif data[p_scan + 6] == 0xb2:
+                        h_prn, _ = parser.decode_zstring(p_scan + 7)
+                    if h_prn:
+                        full_prn.append((rid, p_scan, h_prn))
+                elif data[p_scan:p_scan+2] == b"\x41\x01" and p_scan + 7 <= len(data):
+                    rid = data[p_scan+2]
+                    h_prn = None
+                    if data[p_scan + 4] == 0x8d and data[p_scan + 7] == 0xb0:
+                        sa = struct.unpack(">H", data[p_scan+5:p_scan+7])[0] * scale
+                        h_prn = all_strings.get(sa)
+                    elif data[p_scan + 4] == 0xb2:
+                        h_prn, _ = parser.decode_zstring(p_scan + 5)
+                    if h_prn:
+                        full_prn.append((rid, p_scan, h_prn))
+                p_scan += 1
 
-            unique_r = []
-            for p in matches:
-                r = _find_aligned_routine_start(p)
-                if r not in unique_r:
-                    unique_r.append(r)
+            # Check for explicit non-zero rule IDs in DebugRule calls first
+            rid_to_routine: Dict[int, int] = {}
+            da_starts: List[int] = []
+            for pat_op in (b"\xda\x1f" + dp_bytes, b"\xf9\x17" + dp_bytes):
+                p_c = 0
+                while True:
+                    p_c = data.find(pat_op, p_c)
+                    if p_c == -1:
+                        break
+                    arg_rid = data[p_c + 4]
+                    rs = _find_aligned_routine_start(p_c)
+                    if pat_op.startswith(b"\xda") and rs not in da_starts:
+                        da_starts.append(rs)
+                    if arg_rid > 0 and arg_rid not in rid_to_routine:
+                        rid_to_routine[arg_rid] = rs
+                    p_c += 1
 
-            for (pos_r, heading), r_addr in zip(rule_strings, unique_r):
-                rule_routines[heading] = r_addr
-                clean_h = re.sub(r"\b(Before|Instead of|After|Check|Carry out|Report)\s+trying\s+", r"\1 ", heading, flags=re.I)
-                if clean_h != heading:
-                    rule_routines[clean_h] = r_addr
+            if rid_to_routine and len(rid_to_routine) >= len(rule_strings) // 2:
+                for rid, pos_r, heading in full_prn:
+                    r_addr = rid_to_routine.get(rid)
+                    if r_addr:
+                        rule_routines[heading] = r_addr
+                        clean_h = re.sub(r"\b(Before|Instead of|After|Check|Carry out|Report)\s+trying\s+", r"\1 ", heading, flags=re.I)
+                        if clean_h != heading:
+                            rule_routines[clean_h] = r_addr
+            else:
+                # Release-stripped 060430/060503 (DebugRule called with 0):
+                # Combine da 1f callers + 0xffff-delimited RAM rulebook pointers in [first_rule, debug_rule_start)
+                cands_set: Set[int] = set(da_starts)
+                first_cand = min(da_starts) if da_starts else parser.high_mem
+                pos_rb_scan = 0x40
+                while pos_rb_scan < parser.static_mem - 4:
+                    if data[pos_rb_scan:pos_rb_scan+2] == b"\xff\xff":
+                        cur_rb = pos_rb_scan + 2
+                        lst_rb: List[int] = []
+                        while cur_rb < parser.static_mem - 2:
+                            w_rb = struct.unpack(">H", data[cur_rb:cur_rb+2])[0]
+                            if w_rb == 0xffff:
+                                if lst_rb:
+                                    cands_set.update(lst_rb)
+                                break
+                            addr_rb = w_rb * scale
+                            if first_cand <= addr_rb < debug_rule_start and data[addr_rb] <= 15:
+                                lst_rb.append(addr_rb)
+                                cur_rb += 2
+                            else:
+                                break
+                    pos_rb_scan += 1
+
+                cands = sorted(cands_set)
+                prn_align = full_prn if len(full_prn) >= len(rule_strings) else [(0, p0, h) for p0, h in rule_strings]
+
+                if cands and prn_align:
+                    # Build unique object name -> obj_index anchor map
+                    obj_name_counts: Dict[str, int] = {}
+                    obj_name_id: Dict[str, int] = {}
+                    for so in story_objects:
+                        if so.obj_index <= 15:
+                            continue
+                        names_for_obj = set()
+                        if so.short_name and len(so.short_name) >= 5 and not so.short_name.startswith(("(", "K")):
+                            names_for_obj.add(so.short_name.lower())
+                        for dw in so.dict_words:
+                            dw_l = dw.lower()
+                            if len(dw_l) >= 5 and dw_l not in ("object", "thing", "things", "rooms", "player"):
+                                names_for_obj.add(dw_l)
+                        for nm in names_for_obj:
+                            obj_name_counts[nm] = obj_name_counts.get(nm, 0) + 1
+                            obj_name_id[nm] = so.obj_index
+                    anchor_objs = [(nm, obj_name_id[nm]) for nm, cnt in obj_name_counts.items() if cnt == 1]
+
+                    cand_feats: List[Tuple[bool, Set[int], int]] = []
+                    for ci, ca in enumerate(cands):
+                        nxt_ca = cands[ci + 1] if ci + 1 < len(cands) else debug_rule_start
+                        chunk = data[ca:min(nxt_ca, ca + 120)]
+                        has_dr = dp_bytes in data[ca:nxt_ca]
+                        je_consts: Set[int] = set()
+                        for ck in range(len(chunk) - 4):
+                            if chunk[ck] in (0x41, 0x61):
+                                je_consts.add(chunk[ck + 2])
+                            elif chunk[ck] == 0xc1 and chunk[ck + 1] in (0x8f, 0xaf):
+                                je_consts.add((chunk[ck + 3] << 8) | chunk[ck + 4])
+                        cand_feats.append((has_dr, je_consts, nxt_ca - ca))
+
+                    N, M = len(prn_align), len(cands)
+                    NEG = -1e9
+                    dp = [[NEG] * (M + 1) for _ in range(N + 1)]
+                    back = [[0] * (M + 1) for _ in range(N + 1)]
+                    dp[0][0] = 0.0
+
+                    for ii in range(N + 1):
+                        for jj in range(M + 1):
+                            cur_v = dp[ii][jj]
+                            if cur_v <= NEG / 2:
+                                continue
+                            if ii < N and cur_v - 1.0 > dp[ii + 1][jj]:
+                                dp[ii + 1][jj] = cur_v - 1.0
+                                back[ii + 1][jj] = 1
+                            if jj < M and cur_v - 1.0 > dp[ii][jj + 1]:
+                                dp[ii][jj + 1] = cur_v - 1.0
+                                back[ii][jj + 1] = 2
+                            if ii < N and jj < M:
+                                hl = prn_align[ii][2].lower()
+                                has_dr, je_consts, sz = cand_feats[jj]
+                                sc = 0.5
+                                if sz <= 8 and not has_dr:
+                                    sc -= 3.0
+                                is_act_rule = hl.startswith((
+                                    "before ", "instead", "after ", "check ",
+                                    "carry out ", "report ", "when play begins", "every turn",
+                                ))
+                                if is_act_rule and has_dr:
+                                    sc += 1.0
+                                elif (not is_act_rule) and (not has_dr):
+                                    sc += 1.5
+                                elif is_act_rule and not has_dr:
+                                    sc -= 1.0
+                                for oname, oid in anchor_objs:
+                                    if oname in hl and oid in je_consts:
+                                        sc += 5.0
+                                s_ij = cur_v + sc
+                                if s_ij > dp[ii + 1][jj + 1]:
+                                    dp[ii + 1][jj + 1] = s_ij
+                                    back[ii + 1][jj + 1] = 3
+
+                    aligned_pairs: List[Tuple[str, int]] = []
+                    ii, jj = N, M
+                    while ii > 0 or jj > 0:
+                        bk = back[ii][jj]
+                        if bk == 3:
+                            aligned_pairs.append((prn_align[ii - 1][2], cands[jj - 1]))
+                            ii -= 1
+                            jj -= 1
+                        elif bk == 1:
+                            ii -= 1
+                        else:
+                            jj -= 1
+                    aligned_pairs.reverse()
+
+                    for heading, r_addr in aligned_pairs:
+                        if heading not in rule_routines:
+                            rule_routines[heading] = r_addr
+                        else:
+                            dup_idx = 2
+                            while f"{heading}#{dup_idx}" in rule_routines:
+                                dup_idx += 1
+                            rule_routines[f"{heading}#{dup_idx}"] = r_addr
+                        clean_h = re.sub(r"\b(Before|Instead of|After|Check|Carry out|Report)\s+trying\s+", r"\1 ", heading, flags=re.I)
+                        if clean_h != heading and clean_h not in rule_routines:
+                            rule_routines[clean_h] = r_addr
 
     # 9. Extract custom actions from high-memory strings
     from uninform.analyzer import STANDARD_ACTIONS
@@ -610,6 +767,8 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
 
     # 10. Extract custom verbs and GV2 grammar directives
     grammar_directives: List[Tuple[str, str, Optional[str]]] = []
+    action_arities: Dict[str, str] = {}
+    out_of_world_actions: List[str] = []
     dict_addr = parser.dict_addr
     if dict_addr and dict_addr < len(data) - 4:
         num_seps = data[dict_addr]
@@ -655,8 +814,6 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                         action_idx_to_name[int(parts[0][1:])] = raw_clean
 
                 action_id_to_name: Dict[int, str] = {}
-                action_arities: Dict[str, str] = {}
-                out_of_world_actions: List[str] = []
 
                 # Scan for ActionData table in dynamic RAM (step=1 to support odd-aligned Z-code arrays)
                 ram_end = min(parser.static_mem if parser.static_mem else len(data), len(data) - 100)

@@ -50,12 +50,14 @@ def _format_name(name: str, is_proper: bool = False, leading_the: bool = False) 
 
 def _safe_i7_string(s: str) -> str:
     """Format string for Inform 7 string literal.
-    Escapes double quotes to single quotes.
-    Escapes invalid or unbalanced bracketed sequences as [bracket] / [close bracket]
+    Escapes double quotes to single quotes, collapses blank lines to [paragraph break],
+    and escapes invalid or unbalanced bracketed sequences as [bracket] / [close bracket]
     so they are not misinterpreted as malformed Inform 7 text substitutions.
     """
     if not s:
         return ""
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = re.sub(r"\n{2,}", "[paragraph break]", s)
     s = s.replace('"', "'")
 
     res = []
@@ -1082,6 +1084,7 @@ class Inform7CodeGenerator:
             saying = rule.end_story_saying
             fin = " finally" if getattr(rule, "end_story_finally", False) else ""
             for i, line in enumerate(rule.multiline_body):
+                line = re.sub(r"\n{2,}", "[paragraph break]", line.replace("\r\n", "\n").replace("\r", "\n"))
                 if rule.end_story and i == len(rule.multiline_body) - 1 and not any("end the story" in l for l in rule.multiline_body):
                     l_clean = line.rstrip(";.")
                     self.lines.append(f"\t{l_clean};")
