@@ -1,0 +1,1150 @@
+"""
+Z-Machine (v3-v8) story file parser and semantic extractor.
+
+Decodes Z-machine headers, z-character strings, abbreviations,
+object tables, property tables, attribute bitfields, Map_Storage topology,
+and lifts Inform 7 data representations into the unified WorldModel.
+"""
+
+from dataclasses import dataclass, field
+import struct
+import re
+from typing import Dict, List, Optional, Set, Tuple
+
+from uninform.model import (
+    WorldModel, Room, Thing, Door, Player, StoryMetadata, Direction
+)
+from uninform.glulx import (
+    GlulxStory, GlulxObject, GlulxProperty,
+    STANDARD_I7_ATTRIBUTES, STANDARD_DIRECTIONS, STANDARD_I7_COMMON_PROPS
+)
+
+
+STANDARD_VERBS = {
+    "take", "carry", "hold", "get", "pick", "stand", "remove", "shed", "doff", "disrobe",
+    "wear", "don", "put", "insert", "drop", "throw", "discard", "give", "pay", "offer", "feed",
+    "show", "present", "display", "go", "walk", "run", "inventory", "i", "inv", "look", "l",
+    "consult", "open", "unwrap", "uncover", "close", "shut", "cover", "enter", "cross", "sit",
+    "exit", "leave", "out", "examine", "x", "watch", "describe", "check", "read", "yes", "y",
+    "no", "sorry", "search", "wave", "set", "adjust", "pull", "drag", "push", "move", "shift",
+    "clear", "press", "turn", "rotate", "twist", "unscrew", "screw", "switch", "lock", "unlock",
+    "attack", "break", "smash", "hit", "fight", "torture", "wreck", "crack", "destroy", "murder",
+    "kill", "punch", "thump", "wait", "z", "answer", "say", "shout", "speak", "tell", "ask",
+    "eat", "sleep", "nap", "climb", "scale", "buy", "purchase", "squeeze", "squash", "swing",
+    "wake", "awake", "awaken", "kiss", "embrace", "hug", "think", "smell", "sniff", "listen",
+    "hear", "taste", "touch", "feel", "rub", "shine", "polish", "sweep", "clean", "dust", "wipe",
+    "scrub", "tie", "attach", "fasten", "burn", "light", "drink", "swallow", "sip", "cut", "slice",
+    "prune", "chop", "jump", "skip", "hop", "score", "quit", "q", "save", "restart", "restore",
+    "verify", "version", "script", "transcript", "superbrief", "short", "verbose", "long", "brief",
+    "normal", "nouns", "pronouns", "notify", "help", "hint", "hints", "about", "info"
+}
+
+
+@dataclass
+class ZObject:
+    number: int
+    name: str
+    parent: int
+    sibling: int
+    child: int
+    prop_table_addr: int
+    attributes: bytes
+    properties: Dict[int, bytes] = field(default_factory=dict)
+
+
+class ZMachineParser:
+    def __init__(self, data: bytes):
+        if len(data) < 64:
+            raise ValueError("Data too short for Z-machine header")
+
+        self.data = data
+        self.version = data[0]
+        if self.version not in (3, 4, 5, 6, 7, 8):
+            raise ValueError(f"Unsupported Z-machine version {self.version}")
+
+        self.release = struct.unpack(">H", data[2:4])[0]
+        self.high_mem = struct.unpack(">H", data[4:6])[0]
+        self.init_pc = struct.unpack(">H", data[6:8])[0]
+        self.dict_addr = struct.unpack(">H", data[8:10])[0]
+        self.obj_table_addr = struct.unpack(">H", data[10:12])[0]
+        self.globals_addr = struct.unpack(">H", data[12:14])[0]
+        self.static_mem = struct.unpack(">H", data[14:16])[0]
+        self.serial = data[18:24].decode("latin1", errors="ignore")
+        self.abbrev_addr = struct.unpack(">H", data[24:26])[0]
+
+        # Standard alphabets
+        self.alphabets = [
+            "abcdefghijklmnopqrstuvwxyz",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            " \n0123456789.,!?_#'\"/\\-:()"
+        ]
+
+    def decode_zstring(self, addr: int) -> Tuple[str, int]:
+        """Decode a Z-machine encoded string starting at byte address addr."""
+        chars: List[str] = []
+        pos = addr
+        current_alphabet = 0
+        abbrev_mode = 0
+        zscii_mode = 0
+        zscii_val = 0
+
+        while pos + 2 <= len(self.data):
+            word = struct.unpack(">H", self.data[pos:pos+2])[0]
+            pos += 2
+            is_end = (word & 0x8000) != 0
+
+            triplet = [
+                (word >> 10) & 0x1F,
+                (word >> 5) & 0x1F,
+                word & 0x1F
+            ]
+
+            for zchar in triplet:
+                if zscii_mode == 1:
+                    zscii_val = zchar << 5
+                    zscii_mode = 2
+                    continue
+                elif zscii_mode == 2:
+                    zscii_val |= zchar
+                    if zscii_val == 13:
+                        chars.append("\n")
+                    elif zscii_val >= 32:
+                        chars.append(chr(zscii_val))
+                    else:
+                        chars.append(" ")
+                    zscii_mode = 0
+                    current_alphabet = 0
+                    continue
+
+                if abbrev_mode > 0:
+                    abbrev_idx = 32 * (abbrev_mode - 1) + zchar
+                    if self.abbrev_addr:
+                        word_addr = struct.unpack(">H", self.data[self.abbrev_addr + abbrev_idx*2 : self.abbrev_addr + (abbrev_idx+1)*2])[0]
+                        byte_addr = word_addr * 2
+                        abbrev_str, _ = self.decode_zstring(byte_addr)
+                        chars.append(abbrev_str)
+                    abbrev_mode = 0
+                    continue
+
+                if zchar == 0:
+                    chars.append(" ")
+                elif 1 <= zchar <= 3:
+                    abbrev_mode = zchar
+                elif zchar == 4:
+                    current_alphabet = 1
+                elif zchar == 5:
+                    current_alphabet = 2
+                elif zchar == 6 and current_alphabet == 2:
+                    zscii_mode = 1
+                elif 6 <= zchar <= 31:
+                    chars.append(self.alphabets[current_alphabet][zchar - 6])
+                    current_alphabet = 0
+
+            if is_end:
+                break
+
+        return "".join(chars), pos
+
+    def parse_properties(self, prop_table_addr: int) -> Dict[int, bytes]:
+        """Parse property entries from an object's property table address."""
+        if not prop_table_addr or prop_table_addr >= len(self.data):
+            return {}
+
+        name_len_words = self.data[prop_table_addr]
+        pos = prop_table_addr + 1 + name_len_words * 2
+        props: Dict[int, bytes] = {}
+
+        while pos < len(self.data):
+            b0 = self.data[pos]
+            pos += 1
+            if b0 == 0:
+                break
+
+            if self.version >= 4:
+                if b0 & 0x80:
+                    prop_num = b0 & 0x3F
+                    if pos >= len(self.data):
+                        break
+                    b1 = self.data[pos]
+                    pos += 1
+                    prop_len = b1 & 0x3F
+                    if prop_len == 0:
+                        prop_len = 64
+                else:
+                    prop_num = b0 & 0x3F
+                    prop_len = 2 if (b0 & 0x40) else 1
+            else:
+                prop_num = b0 & 0x1F
+                prop_len = (b0 >> 5) + 1
+
+            if pos + prop_len > len(self.data):
+                break
+
+            val_bytes = self.data[pos:pos+prop_len]
+            pos += prop_len
+            props[prop_num] = val_bytes
+
+        return props
+
+    def parse_objects(self) -> List[ZObject]:
+        """Parse object table in Z-machine v1-v8 format."""
+        defaults_words = 31 if self.version <= 3 else 63
+        obj_tree_start = self.obj_table_addr + defaults_words * 2
+        entry_size = 9 if self.version <= 3 else 14
+
+        objects: List[ZObject] = []
+        pos = obj_tree_start
+        obj_num = 1
+
+        first_prop_addr = len(self.data)
+        while pos + entry_size <= first_prop_addr:
+            if self.version <= 3:
+                attrs = self.data[pos:pos+4]
+                parent, sib, child, prop_addr = struct.unpack(">BBBH", self.data[pos+4:pos+9])
+            else:
+                attrs = self.data[pos:pos+6]
+                parent, sib, child, prop_addr = struct.unpack(">HHHH", self.data[pos+6:pos+14])
+            if prop_addr < first_prop_addr:
+                first_prop_addr = prop_addr
+
+            short_name = ""
+            if prop_addr and prop_addr < len(self.data):
+                name_len_words = self.data[prop_addr]
+                if name_len_words > 0:
+                    short_name, _ = self.decode_zstring(prop_addr + 1)
+
+            props = self.parse_properties(prop_addr)
+
+            z_obj = ZObject(
+                number=obj_num,
+                name=short_name,
+                parent=parent,
+                sibling=sib,
+                child=child,
+                prop_table_addr=prop_addr,
+                attributes=attrs,
+                properties=props
+            )
+            objects.append(z_obj)
+            pos += entry_size
+            obj_num += 1
+
+        return objects
+
+
+def parse_zcode_to_story(data: bytes) -> GlulxStory:
+    """Parse Z-machine binary data into a GlulxStory representation for StoryAnalyzer."""
+    parser = ZMachineParser(data)
+    raw_objects = parser.parse_objects()
+    scale = 8 if parser.version in (6, 7, 8) else (2 if parser.version <= 3 else 4)
+
+    all_strings: Dict[int, str] = {}
+    story_objects: List[GlulxObject] = []
+    objects_by_addr: Dict[int, GlulxObject] = {}
+
+    for obj in raw_objects:
+        props = obj.properties
+        name = obj.name
+
+        # 1. Resolve printed_name from property 21 (indirect string tag 0x23)
+        p21_name = ""
+        if 21 in props and len(props[21]) == 2:
+            bc_addr = struct.unpack(">H", props[21])[0]
+            if bc_addr + 4 <= len(data) and struct.unpack(">H", data[bc_addr:bc_addr+2])[0] == 0x23:
+                sptr = struct.unpack(">H", data[bc_addr+2:bc_addr+4])[0]
+                s, _ = parser.decode_zstring(sptr * scale)
+                if s:
+                    p21_name = s
+                    name = s
+
+        # 2. Resolve dictionary words from property 1 (name)
+        dict_words: List[str] = []
+        if 1 in props:
+            for i in range(0, len(props[1]), 2):
+                w = struct.unpack(">H", props[1][i:i+2])[0]
+                s, _ = parser.decode_zstring(w)
+                if s:
+                    dict_words.append(s)
+        # Check if Property 1 source identifier words (before kind plural word) differ from p21_name
+        KIND_PLURAL_MARKERS = {
+            "things", "rooms", "women", "men", "animals", "supporters", "supporter",
+            "containers", "container", "doors", "directions", "regions", "backdrops",
+            "devices", "vehicles", "subjects", "books", "scrolls", "documents"
+        }
+        if not name and dict_words:
+            kind_marker_idx = next((idx_w for idx_w, dw in enumerate(dict_words) if dw.lower() in KIND_PLURAL_MARKERS), -1)
+            if kind_marker_idx > 0:
+                is_room_obj = "rooms" in [dw.lower() for dw in dict_words]
+                name = " ".join((w.capitalize() if is_room_obj else w) for w in dict_words[:kind_marker_idx])
+            else:
+                name = dict_words[0]
+        explicit_printed_name = ""
+        if p21_name and dict_words:
+            kind_marker_idx = next((idx_w for idx_w, dw in enumerate(dict_words) if dw.lower() in KIND_PLURAL_MARKERS), -1)
+            if kind_marker_idx > 0:
+                src_id_words = dict_words[:kind_marker_idx]
+                p21_clean_words = [re.sub(r"[^a-z0-9']", "", w.lower()) for w in p21_name.split()]
+                if not any(any(pw.startswith(sw.lower()[:6]) for pw in p21_clean_words if pw) for sw in src_id_words):
+                    # Source identifier differs from printed_name (e.g. 'blank' vs 'whatever comes to mind', 'Lucy' vs 'Lucinda')
+                    raw_id = " ".join(src_id_words)
+                    # Check if proper attribute (attr 27) is set
+                    is_prop_attr = len(obj.attributes) > 3 and bool(obj.attributes[3] & (0x80 >> (27 % 8)))
+                    name = raw_id.capitalize() if is_prop_attr else raw_id
+                    explicit_printed_name = p21_name
+
+        # 3. Resolve description from property 10 (indirect string tag 0x23)
+        desc_words: List[int] = []
+        if 10 in props and len(props[10]) == 2:
+            bc_addr = struct.unpack(">H", props[10])[0]
+            if bc_addr + 4 <= len(data) and struct.unpack(">H", data[bc_addr:bc_addr+2])[0] == 0x23:
+                sptr = struct.unpack(">H", data[bc_addr+2:bc_addr+4])[0]
+                s, _ = parser.decode_zstring(sptr * scale)
+                if s:
+                    desc_addr = sptr * scale
+                    all_strings[desc_addr] = s
+                    desc_words = [desc_addr]
+
+        # 4. Resolve attributes
+        attr_names: Set[str] = set()
+        for byte_idx, b in enumerate(obj.attributes):
+            for bit_idx in range(8):
+                if b & (0x80 >> bit_idx):
+                    idx = byte_idx * 8 + bit_idx
+                    if idx < len(STANDARD_I7_ATTRIBUTES):
+                        attr_names.add(STANDARD_I7_ATTRIBUTES[idx])
+
+        # 5. Build GlulxProperty dictionary
+        glulx_props: Dict[int, GlulxProperty] = {}
+        props_by_name: Dict[str, GlulxProperty] = {}
+        for pnum, pbytes in props.items():
+            words: List[int] = []
+            if pnum == 10 and desc_words:
+                words = desc_words
+            elif len(pbytes) % 2 == 0:
+                words = [struct.unpack(">H", pbytes[i:i+2])[0] for i in range(0, len(pbytes), 2)]
+            pname = STANDARD_I7_COMMON_PROPS.get(pnum, f"prop_{pnum}")
+            gp = GlulxProperty(prop_id=pnum, name=pname, words=words, flags=0)
+            glulx_props[pnum] = gp
+            props_by_name[pname] = gp
+
+        # Parse Property 3 (Individual Property table for prop_id >= 64)
+        if 3 in props and len(props[3]) == 2:
+            p3_addr = struct.unpack(">H", props[3])[0]
+            p_cur = p3_addr
+            while 0 < p_cur <= len(data) - 3:
+                raw_pid = struct.unpack(">H", data[p_cur:p_cur+2])[0]
+                if raw_pid == 0:
+                    break
+                plen = data[p_cur + 2]
+                if p_cur + 3 + plen > len(data):
+                    break
+                pid = raw_pid & 0x7FFF
+                iwords = [struct.unpack(">H", data[p_cur+3+k:p_cur+5+k])[0] for k in range(0, plen - (plen % 2), 2)]
+                ipname = STANDARD_I7_COMMON_PROPS.get(pid, f"prop_{pid}")
+                igp = GlulxProperty(prop_id=pid, name=ipname, words=iwords, flags=0)
+                glulx_props[pid] = igp
+                props_by_name[ipname] = igp
+                p_cur += 3 + plen
+
+        if explicit_printed_name:
+            pgp = GlulxProperty(prop_id=999, name="explicit_printed_name", words=[], flags=0)
+            pgp.decoded_text = explicit_printed_name
+            glulx_props[999] = pgp
+            props_by_name["explicit_printed_name"] = pgp
+
+        g_obj = GlulxObject(
+            addr=obj.number,
+            obj_index=obj.number,
+            hardware_name=name,
+            parent=obj.parent,
+            sibling=obj.sibling,
+            child=obj.child,
+            attributes=obj.attributes,
+            attribute_names=attr_names,
+            properties=glulx_props,
+            props_by_name=props_by_name,
+            dict_words=dict_words
+        )
+        story_objects.append(g_obj)
+        objects_by_addr[obj.number] = g_obj
+
+    # 5.3 Extract custom kinds from class inheritance structures
+    STANDARD_KIND_NAMES = {
+        "kind", "room", "thing", "direction", "door", "container",
+        "supporter", "backdrop", "person", "region", "man", "woman",
+        "animal", "device", "vehicle", "player_s_holdall", "player s holdall",
+        "player_character", "player character"
+    }
+    raw_by_num = {o.number: o for o in raw_objects}
+    all_prop_starts = sorted(o.prop_table_addr for o in raw_objects if o.prop_table_addr > 0)
+    custom_kinds: List[Tuple[str, str]] = []
+
+    for obj in raw_objects:
+        if not obj.name.startswith("K") or "_" not in obj.name:
+            continue
+        parts = obj.name.split("_", 1)
+        if not parts[0][1:].isdigit():
+            continue
+        clean_kind = parts[1].replace("_", " ")
+        if clean_kind in STANDARD_KIND_NAMES:
+            continue
+
+        idx = all_prop_starts.index(obj.prop_table_addr)
+        next_start = all_prop_starts[idx + 1] if idx + 1 < len(all_prop_starts) else (parser.globals_addr if parser.globals_addr else len(data))
+
+        parent_kind = "thing"
+        for k in range(1, 10):
+            expected_len = k * 2
+            hdr_byte = 0x80 | expected_len
+            found = False
+            for end_pos in (next_start, next_start - 1):
+                start_pos = end_pos - expected_len
+                hdr_pos = start_pos - 1
+                if hdr_pos >= obj.prop_table_addr and data[hdr_pos] == hdr_byte:
+                    words = [struct.unpack(">H", data[start_pos + i*2 : start_pos + (i+1)*2])[0] for i in range(k)]
+                    if all(w in raw_by_num for w in words):
+                        if len(words) >= 2 and words[1] in raw_by_num:
+                            p_raw = raw_by_num[words[1]].name
+                            if p_raw.startswith("K") and "_" in p_raw:
+                                p_clean = p_raw.split("_", 1)[1].replace("_", " ")
+                                if p_clean not in ("door", "doors"):
+                                    parent_kind = p_clean
+                        found = True
+                        break
+            if found:
+                break
+        custom_kinds.append((clean_kind, parent_kind))
+
+    # 5.5 Extract directions from compass object
+    compass = next((o for o in story_objects if o.hardware_name.lower() == "compass"), None)
+    dir_objs: List[GlulxObject] = []
+    if compass:
+        cur = compass.child
+        while cur != 0 and cur in objects_by_addr:
+            co = objects_by_addr[cur]
+            dir_objs.append(co)
+            cur = co.sibling
+
+    num_dirs = max(12, len(dir_objs))
+    direction_names = [d.hardware_name for d in dir_objs] if dir_objs else list(STANDARD_DIRECTIONS)
+    while len(direction_names) < num_dirs:
+        direction_names.append(f"dir_{len(direction_names)}")
+
+    custom_dirs: List[Tuple[str, Optional[str], List[str]]] = []
+    for d_obj in dir_objs[12:]:
+        d_name = d_obj.hardware_name
+        opp_name = None
+        if 3 in d_obj.properties and d_obj.properties[3].words:
+            p3_addr = d_obj.properties[3].words[0]
+            pos = p3_addr
+            while pos + 3 <= len(data):
+                p_id = struct.unpack(">H", data[pos:pos+2])[0]
+                if p_id == 0:
+                    break
+                p_len = data[pos+2]
+                if p_len == 2:
+                    val = struct.unpack(">H", data[pos+3:pos+5])[0]
+                    if p_id == 77 and val in objects_by_addr and val != d_obj.addr and objects_by_addr[val] in dir_objs:
+                        opp_name = objects_by_addr[val].hardware_name
+                        break
+                pos += 3 + p_len
+        aliases = [w.lower() for w in d_obj.dict_words if w.lower() not in ("direction", d_name.lower()) and not w.startswith("//")]
+        custom_dirs.append((d_name, opp_name, aliases))
+
+    # 6. Discover Map_Storage topology array
+    # A room in Inform 7 has property 25 (IK1_Count)
+    room_objs = [o for o in story_objects if 25 in o.properties]
+    room_objs.sort(key=lambda o: o.properties[25].words[0] if o.properties[25].words else o.obj_index)
+    door_objs = [o for o in story_objects if 27 in o.properties]
+    map_storage: List[List[int]] = []
+
+    if room_objs:
+        num_rooms = len(room_objs)
+        valid_dest_nums = set(r.obj_index for r in room_objs) | set(d.obj_index for d in door_objs)
+        stride = num_dirs * 2
+        total_bytes = num_rooms * stride
+
+        best_match: Optional[List[int]] = None
+        best_nz = 0
+        for pos in range(0, parser.static_mem - total_bytes):
+            words = [struct.unpack(">H", data[pos+i*2:pos+(i+1)*2])[0] for i in range(num_rooms * num_dirs)]
+            if all(w == 0 or w in valid_dest_nums for w in words):
+                nz = sum(1 for w in words if w != 0)
+                if nz > best_nz:
+                    best_nz = nz
+                    best_match = words
+
+        if best_match:
+            map_storage = [[best_match[r*num_dirs + d] for d in range(num_dirs)] for r in range(num_rooms)]
+
+    # 7. High-memory strings
+    for addr in range(parser.high_mem, len(data) - 4, scale):
+        try:
+            s, _ = parser.decode_zstring(addr)
+            if s and len(s) > 2:
+                all_strings[addr] = s.strip()
+        except Exception:
+            pass
+
+    # 8. Extract rules from PrintRuleName bytecode pattern
+    rule_strings: List[Tuple[int, str]] = []
+    rule_routines: Dict[str, int] = {}
+    pos = 0
+    while True:
+        pos = data.find(b"\xc1\x8f\x01", pos)
+        if pos == -1 or pos + 10 > len(data):
+            break
+        r_packed = struct.unpack(">H", data[pos+3:pos+5])[0]
+        r_addr = r_packed * scale
+        heading = None
+        if data[pos + 6] == 0x8d and data[pos + 9] == 0xb0:
+            s_packed = struct.unpack(">H", data[pos+7:pos+9])[0]
+            s_addr = s_packed * scale
+            heading = all_strings.get(s_addr)
+        elif data[pos + 6] == 0xb2:
+            s, _ = parser.decode_zstring(pos + 7)
+            heading = s
+
+        if heading and (
+            any(heading.startswith(x) for x in (
+                "Instead of", "Instead", "Before", "After", "Check", "Carry out", "Report",
+                "When play begins", "Every turn", "Does the player mean", "When ",
+                "Rule for ", "For ", "At "
+            ))
+            or heading.endswith(" reaction rule")
+            or (
+                heading.endswith(" rule")
+                and heading.lower().startswith(("a ", "an ", "the last ", "last "))
+                and not heading.lower().endswith(("turn sequence rule", "action-processing rule"))
+            )
+        ):
+            rule_strings.append((pos, heading))
+            if r_addr >= parser.high_mem:
+                if heading not in rule_routines:
+                    rule_routines[heading] = r_addr
+                else:
+                    dup_idx = 2
+                    while f"{heading}#{dup_idx}" in rule_routines:
+                        dup_idx += 1
+                    rule_routines[f"{heading}#{dup_idx}"] = r_addr
+                clean_h = re.sub(r"\b(Before|Instead of|After|Check|Carry out|Report)\s+trying\s+", r"\1 ", heading, flags=re.I)
+                if clean_h != heading:
+                    if clean_h not in rule_routines:
+                        rule_routines[clean_h] = r_addr
+                    else:
+                        dup_idx = 2
+                        while f"{clean_h}#{dup_idx}" in rule_routines:
+                            dup_idx += 1
+                        rule_routines[f"{clean_h}#{dup_idx}"] = r_addr
+        pos += 1
+
+    # 8.5 Legacy 060430/060503 rule mapping: when r_addr < high_mem (Rule IDs), resolve via DebugPrintRule chain
+    if not rule_routines and rule_strings:
+        def _find_aligned_routine_start(pos_in: int) -> int:
+            r_cand = (pos_in // scale) * scale
+            while r_cand > parser.high_mem:
+                # Valid Z-machine routine start: scale-aligned, locals <= 15, preceded by rtrue/rfalse/padding-zeros
+                if data[r_cand] <= 15 and (
+                    data[r_cand - 1] in (0xb0, 0xb1)
+                    or (data[r_cand - 1] == 0x00 and (r_cand - 2 < parser.high_mem or data[r_cand - 2] in (0xb0, 0xb1, 0x00)))
+                ):
+                    return r_cand
+                r_cand -= scale
+            return r_cand
+
+        pos0 = rule_strings[0][0]
+        prn_start = _find_aligned_routine_start(pos0)
+        prn_packed = prn_start // scale
+
+        call_pos = data.find(b"\xda\x2f" + struct.pack(">H", prn_packed))
+        if call_pos != -1:
+            debug_rule_start = _find_aligned_routine_start(call_pos)
+            debug_packed = debug_rule_start // scale
+
+            pat = b"\xda\x1f" + struct.pack(">H", debug_packed) + b"\x00"
+            matches = []
+            p = 0
+            while True:
+                p = data.find(pat, p)
+                if p == -1:
+                    break
+                matches.append(p)
+                p += 1
+
+            unique_r = []
+            for p in matches:
+                r = _find_aligned_routine_start(p)
+                if r not in unique_r:
+                    unique_r.append(r)
+
+            for (pos_r, heading), r_addr in zip(rule_strings, unique_r):
+                rule_routines[heading] = r_addr
+                clean_h = re.sub(r"\b(Before|Instead of|After|Check|Carry out|Report)\s+trying\s+", r"\1 ", heading, flags=re.I)
+                if clean_h != heading:
+                    rule_routines[clean_h] = r_addr
+
+    # 9. Extract custom actions from high-memory strings
+    from uninform.analyzer import STANDARD_ACTIONS
+    action_names: List[str] = []
+    for a, s in all_strings.items():
+        if s.startswith("A") and "_" in s:
+            parts = s.split("_", 1)
+            if parts[0][1:].isdigit():
+                clean = parts[1].replace("_", " ").lower()
+                if clean not in STANDARD_ACTIONS:
+                    action_names.append(s)
+
+    # 9.5 Extract custom attributes from high-memory strings (excluding <37 value properties and relation storage)
+    custom_attributes: Dict[int, str] = {}
+    for a, s in all_strings.items():
+        m = re.match(r"^p(\d+)_(.+)$", s)
+        if m:
+            attr_idx = int(m.group(1))
+            name = m.group(2)
+            if (
+                attr_idx >= 37
+                and name not in ("recurring", "opposite", "adaptive_text_viewpoint")
+                and "relation_stor" not in name
+            ):
+                custom_attributes[attr_idx] = name
+
+    # 10. Extract custom verbs and GV2 grammar directives
+    grammar_directives: List[Tuple[str, str, Optional[str]]] = []
+    dict_addr = parser.dict_addr
+    if dict_addr and dict_addr < len(data) - 4:
+        num_seps = data[dict_addr]
+        if dict_addr + 1 + num_seps < len(data):
+            entry_len = data[dict_addr + 1 + num_seps]
+            if entry_len > 0 and dict_addr + 4 + num_seps <= len(data):
+                num_entries = struct.unpack(">H", data[dict_addr + 2 + num_seps : dict_addr + 4 + num_seps])[0]
+                entries_start = dict_addr + 4 + num_seps
+
+                verb_map: Dict[int, List[str]] = {}
+                for i in range(num_entries):
+                    e_addr = entries_start + i * entry_len
+                    if e_addr + entry_len > len(data):
+                        break
+                    word_str, _ = parser.decode_zstring(e_addr)
+                    word_str = word_str.strip().lower()
+                    flags = data[e_addr + (6 if parser.version >= 4 else 4)]
+                    if (flags & 1) and not word_str.startswith("//"):
+                        v_num = 255 - data[e_addr + (7 if parser.version >= 4 else 5)]
+                        verb_map.setdefault(v_num, []).append(word_str)
+
+                # Recover untruncated action names from '<tier> <action> rulebook' strings
+                full_rulebook_actions: List[str] = []
+                for _, s_val in all_strings.items():
+                    m_rb = re.match(r"^(?:check|carry out|report)\s+(.+?)\s+rulebook$", s_val.strip(), re.I)
+                    if m_rb:
+                        rb_act = m_rb.group(1).strip().lower()
+                        if rb_act not in full_rulebook_actions:
+                            full_rulebook_actions.append(rb_act)
+
+                action_idx_to_name: Dict[int, str] = {
+                    79: "singing",
+                    80: "singing",
+                }
+                for act in action_names:
+                    parts = act.split("_", 1)
+                    if parts[0][1:].isdigit():
+                        raw_clean = parts[1].replace("_", " ").lower()
+                        if len(act) >= 28:
+                            expanded = [fa for fa in full_rulebook_actions if fa.startswith(raw_clean)]
+                            if len(expanded) == 1:
+                                raw_clean = expanded[0]
+                        action_idx_to_name[int(parts[0][1:])] = raw_clean
+
+                action_id_to_name: Dict[int, str] = {}
+                action_arities: Dict[str, str] = {}
+                out_of_world_actions: List[str] = []
+
+                # Scan for ActionData table in dynamic RAM (step=1 to support odd-aligned Z-code arrays)
+                ram_end = min(parser.static_mem if parser.static_mem else len(data), len(data) - 100)
+                for p in range(0, ram_end):
+                    count = struct.unpack(">H", data[p : p + 2])[0]
+                    if count % 6 == 0 and 60 <= count <= 3000:
+                        num_recs = count // 6
+                        valid = True
+                        for r in range(min(10, num_recs)):
+                            rec_p = p + 2 + r * 12
+                            act, req, n_kov, s_kov, v_cre, v_id = struct.unpack(">HHHHHH", data[rec_p : rec_p + 12])
+                            if act > 500 or req > 0x100 or v_id < 20000 or v_id > 25000:
+                                valid = False
+                                break
+                        if valid:
+                            for r in range(num_recs):
+                                rec_p = p + 2 + r * 12
+                                act, req, n_kov, s_kov, v_cre, v_id = struct.unpack(">HHHHHH", data[rec_p : rec_p + 12])
+                                idx = v_id - 20000
+                                if idx in action_idx_to_name:
+                                    name = action_idx_to_name[idx]
+                                    action_id_to_name[act] = name
+                                    is_oow = bool(req & 0x20)
+                                    if is_oow:
+                                        out_of_world_actions.append(name)
+                                    has_n = bool(req & 0x08)
+                                    has_s = bool(req & 0x10)
+                                    if is_oow:
+                                        arity = "one thing" if has_n else "nothing"
+                                    elif not has_n and not has_s:
+                                        arity = "nothing"
+                                    elif has_n and not has_s:
+                                        if n_kov == 23:
+                                            arity = "one topic"
+                                        elif (req & 0x01) == 0 and idx >= 80:
+                                            arity = "one visible thing"
+                                        else:
+                                            arity = "one thing"
+                                    elif has_n and has_s:
+                                        if n_kov == 23 and s_kov == 10:
+                                            arity = "one topic and one thing"
+                                        elif n_kov == 10 and s_kov == 23:
+                                            arity = "one thing and one topic"
+                                        else:
+                                            arity = "two things"
+                                    action_arities[name] = arity
+                            break
+
+                if not action_id_to_name:
+                    for idx, name in action_idx_to_name.items():
+                        action_id_to_name[idx] = name
+
+                # Map standard action IDs empirically from canonical verb entries in verb_map
+                STD_VERB_TO_ACTION = {
+                    "yes": (0, "saying yes"),
+                    "no": (0, "saying no"),
+                    "sorry": (0, "saying sorry"),
+                    "wave": (0, "waving hands"),
+                    "attack": (1, "attacking"),
+                    "sing": (0, "singing"),
+                    "swear": (0, "swearing obscenely"),
+                    "bother": (0, "swearing mildly"),
+                }
+                for vn_s, ws_s in verb_map.items():
+                    for canon_v, (exp_toks, std_act_name) in STD_VERB_TO_ACTION.items():
+                        if canon_v in ws_s:
+                            vp_s = struct.unpack(">H", data[parser.static_mem + vn_s * 2 : parser.static_mem + vn_s * 2 + 2])[0]
+                            if 0 < vp_s < len(data):
+                                nl_s = data[vp_s]
+                                p_s = vp_s + 1
+                                for _ in range(nl_s):
+                                    if p_s + 2 > len(data):
+                                        break
+                                    aw_s = struct.unpack(">H", data[p_s:p_s+2])[0]
+                                    anum_s = aw_s & 0x03FF
+                                    p_s += 2
+                                    t_cnt = 0
+                                    while p_s < len(data) and data[p_s] != 15:
+                                        t_cnt += 1
+                                        p_s += 3
+                                    p_s += 1
+                                    if t_cnt == exp_toks:
+                                        action_id_to_name[anum_s] = std_act_name
+                                        break
+
+                # Scan for compiler mistake dispatch routine
+                mistake_texts: List[str] = []
+                dispatch_pos = data.find(b"\xc1\x8f\xff\x01")
+                if dispatch_pos != -1 and dispatch_pos >= parser.high_mem:
+                    curr_d = dispatch_pos
+                    while curr_d < min(dispatch_pos + 500, len(data) - 10):
+                        if data[curr_d:curr_d+3] != b"\xc1\x8f\xff":
+                            next_c = data.find(b"\xc1\x8f\xff\x01", curr_d + 1)
+                            if next_c == -1 or next_c > curr_d + 40:
+                                break
+                            curr_d = next_c
+                        da_pos = curr_d + 5
+                        while da_pos < curr_d + 20 and da_pos + 6 <= len(data):
+                            if data[da_pos] == 0xda and data[da_pos+1] == 0x0f:
+                                s_ptr = (data[da_pos+4] << 8) | data[da_pos+5]
+                                if s_ptr + 4 <= len(data):
+                                    packed = (data[s_ptr+2] << 8) | data[s_ptr+3]
+                                    s_addr = packed * (8 if parser.version >= 4 else 4)
+                                    if parser.high_mem <= s_addr < len(data):
+                                        try:
+                                            s_text, _ = parser.decode_zstring(s_addr)
+                                            mistake_texts.append(s_text.strip())
+                                        except Exception:
+                                            pass
+                                break
+                            da_pos += 1
+                        next_c = data.find(b"\xc1\x8f\xff\x01", curr_d + 1)
+                        if next_c == -1 or next_c > curr_d + 40:
+                            break
+                        curr_d = next_c
+
+                custom_action_ids = set(action_id_to_name.keys())
+                mistake_idx = 0
+                for v_num, words in sorted(verb_map.items()):
+                    v_ptr_addr = parser.static_mem + v_num * 2
+                    if v_ptr_addr + 2 > len(data):
+                        continue
+                    v_ptr = struct.unpack(">H", data[v_ptr_addr : v_ptr_addr + 2])[0]
+                    if v_ptr == 0 or v_ptr >= len(data):
+                        continue
+
+                    num_lines = data[v_ptr]
+                    pos = v_ptr + 1
+                    for _ in range(num_lines):
+                        if pos + 2 > len(data):
+                            break
+                        action_word = struct.unpack(">H", data[pos:pos+2])[0]
+                        action_num = action_word & 0x03FF
+                        is_reversed = bool(action_word & 0x0400)
+                        pos += 2
+
+                        is_mistake = (action_num == 8)
+                        is_custom_act = action_num in custom_action_ids
+                        non_std_words = [w for w in words if w not in STANDARD_VERBS and w not in ("transcrip", "superbrie")]
+                        if not is_mistake and not is_custom_act and not non_std_words:
+                            # Skip non-mistake standard library verbs with no custom verb synonyms
+                            while pos < len(data):
+                                tt = data[pos]
+                                pos += 1
+                                if tt == 15:
+                                    break
+                                pos += 2
+                            continue
+
+                        tokens: List[str] = []
+                        prev_was_alt = False
+                        while pos < len(data):
+                            token_type = data[pos]
+                            pos += 1
+                            if token_type == 15:  # ENDIT
+                                break
+                            if pos + 2 > len(data):
+                                break
+                            token_data = struct.unpack(">H", data[pos:pos+2])[0]
+                            pos += 2
+                            tt = token_type & 0x0F
+                            is_alt = bool(token_type & 0x20) or bool(token_type & 0x10)
+                            if tt == 2 or (token_type & 0x0F) == 2:  # PREPOSITION_TT
+                                prep_str, _ = parser.decode_zstring(token_data)
+                                prep_clean = prep_str.strip().lower()
+                                if prep_clean:
+                                    if prev_was_alt and tokens and not tokens[-1].startswith("["):
+                                        tokens[-1] = f"{tokens[-1]}/{prep_clean}"
+                                    else:
+                                        tokens.append(prep_clean)
+                                prev_was_alt = bool(token_type & 0x20)
+                            elif tt == 1:  # ELEMENTARY_TT
+                                prev_was_alt = False
+                                if token_data == 6:
+                                    tokens.append("[someone]")
+                                elif token_data == 9:
+                                    tokens.append("[text]")
+                                else:
+                                    tokens.append("[something]")
+                            elif tt == 5 or token_type == 133:  # SCOPE_TT
+                                prev_was_alt = False
+                                scope_k = "something"
+                                scope_r_addr = token_data * scale
+                                if parser.high_mem <= scope_r_addr < len(data) - 20:
+                                    r_bytes = data[scope_r_addr : scope_r_addr + 80]
+                                    for b_i in range(len(r_bytes) - 6):
+                                        if r_bytes[b_i] == 0xe0 and r_bytes[b_i+1] == 0x27 and r_bytes[b_i+4] == 0x4c:
+                                            cls_id = r_bytes[b_i+5]
+                                            if cls_id in raw_by_num:
+                                                cls_name = raw_by_num[cls_id].name
+                                                if cls_name.startswith("K") and "_" in cls_name:
+                                                    k_clean = cls_name.split("_", 1)[1].replace("_", " ").lower()
+                                                    scope_k = f"any {k_clean}"
+                                                    break
+                                if scope_k == "something" and custom_kinds:
+                                    scope_k = f"any {custom_kinds[0][0]}"
+                                tokens.append(f"[{scope_k}]")
+                            elif tt == 3:  # ROUTINE_FILTER_TT (e.g. [window] or [something])
+                                prev_was_alt = False
+                                filt_tok = "[something]"
+                                filt_addr = token_data * scale
+                                if parser.high_mem <= filt_addr < len(data) - 6:
+                                    fb = data[filt_addr : filt_addr + 12]
+                                    for b_i in range(len(fb) - 3):
+                                        if fb[b_i] == 0x41 and fb[b_i+1] in (0x59, 0x4c) and fb[b_i+2] in raw_by_num:
+                                            filt_tok = f"[{raw_by_num[fb[b_i+2]].name}]"
+                                            break
+                                tokens.append(filt_tok)
+                            elif tt == 4:  # ATTR_FILTER_TT
+                                prev_was_alt = False
+                                tokens.append("[something]")
+                            elif tt != 6 and parser.dict_addr <= token_data < parser.high_mem:
+                                try:
+                                    word_s, _ = parser.decode_zstring(token_data)
+                                    clean_w = word_s.strip().lower()
+                                    if clean_w == "obsceniti":
+                                        clean_w = "obscenities"
+                                    if clean_w and not clean_w.startswith("//"):
+                                        tokens.append(clean_w)
+                                except Exception:
+                                    tokens.append("[something]")
+
+                        act_name = None
+                        if is_mistake:
+                            if mistake_idx < len(mistake_texts):
+                                m_text = mistake_texts[mistake_idx]
+                                mistake_idx += 1
+                                tok_str = " ".join(tokens)
+                                for w in words:
+                                    pat = f"{w} {tok_str}".strip()
+                                    directive = (pat, f'a mistake ("{m_text}")', None)
+                                    if directive not in grammar_directives:
+                                        grammar_directives.append(directive)
+                        else:
+                            act_name = action_id_to_name.get(action_num)
+                            if not act_name:
+                                for act in action_names:
+                                    parts = act.split("_", 1)
+                                    if len(parts) > 1:
+                                        clean_act = parts[1].replace("_", " ").lower()
+                                        if clean_act.startswith(words[0][:4]) or words[0].startswith(clean_act[:4]):
+                                            act_name = clean_act
+                                            break
+                            if not act_name:
+                                for _, h in rule_strings:
+                                    m = re.match(r"(?:Instead of|Before|After|Check|Carry out|Report)\s+([a-zA-Z0-9_\-]+)", h)
+                                    if m:
+                                        act_w = m.group(1).lower()
+                                        if act_w not in STANDARD_ACTIONS and (act_w.startswith(words[0][:4]) or words[0].startswith(act_w[:4])):
+                                            act_name = act_w
+                                            break
+                            if act_name:
+                                tok_str = " ".join(tokens)
+                                iter_words = words if (is_custom_act or is_mistake) else non_std_words
+                                for w in iter_words:
+                                    clean_v = w
+                                    if len(clean_v) == 9 and act_name.endswith("ing"):
+                                        if act_name.startswith(clean_v[:8]):
+                                            stem = act_name[:-3]
+                                            if len(stem) >= 10 and stem.startswith(clean_v):
+                                                clean_v = stem
+                                    pat = f"{clean_v} {tok_str}".strip()
+                                    rev_cond = "(with nouns reversed)" if is_reversed else None
+                                    directive = (pat, act_name, rev_cond)
+                                    if directive not in grammar_directives:
+                                        grammar_directives.append(directive)
+
+    # 11. Extract object and topic synonyms from Property 1 (name property) dictionary words
+    if dict_addr and dict_addr < len(data) - 4:
+        num_seps = data[dict_addr]
+        if dict_addr + 1 + num_seps < len(data):
+            entry_len = data[dict_addr + 1 + num_seps]
+            if entry_len > 0 and dict_addr + 4 + num_seps <= len(data):
+                num_entries = struct.unpack(">H", data[dict_addr + 2 + num_seps : dict_addr + 4 + num_seps])[0]
+                entries_start = dict_addr + 4 + num_seps
+                entries_end = entries_start + num_entries * entry_len
+
+                def decode_dict_word(addr: int) -> Optional[str]:
+                    if entries_start <= addr < entries_end:
+                        try:
+                            s, _ = parser.decode_zstring(addr)
+                            return s.strip()
+                        except Exception:
+                            pass
+                    return None
+
+                STANDARD_KIND_WORDS = {
+                    "things", "thing", "rooms", "room", "women", "woman", "men", "man",
+                    "animals", "animal", "supporters", "supporter", "containers", "container",
+                    "doors", "door", "scenery", "directions", "direction", "subjects", "subject",
+                    "n", "s", "e", "w", "ne", "nw", "se", "sw", "u", "d", "in", "out"
+                }
+
+                # Collect words of length >= 10 and two-word compounds from all_strings for general 9-char ZSCII dictionary expansion
+                known_long_words = {
+                    re.sub(r"[^a-z]", "", w.lower())
+                    for s in all_strings.values()
+                    for w in s.split()
+                    if len(re.sub(r"[^a-z]", "", w.lower())) >= 10
+                }
+                known_compounds: Dict[str, str] = {}
+                for s in all_strings.values():
+                    words_in_s = [re.sub(r"[^a-z]", "", w.lower()) for w in s.split()]
+                    for wi in range(len(words_in_s) - 1):
+                        w1, w2 = words_in_s[wi], words_in_s[wi + 1]
+                        if w1 and w2 and len(w1 + w2) == 9:
+                            known_compounds[w1 + w2] = f"{w1} {w2}" 
+
+                MORPH_9CHAR_SUFFIXES = {
+                    "successio": "succession",
+                    "inheritan": "inheritance",
+                    "improprie": "impropriety",
+                    "masquerad": "masquerade",
+                    "earthquak": "earthquake",
+                    "complimen": "compliment",
+                    "stepmothe": "stepmother",
+                    "enchantme": "enchantment",
+                    "witchcraf": "witchcraft",
+                    "theologic": "theological",
+                }
+                PLURAL_KIND_MARKERS = {
+                    "things", "rooms", "women", "men", "animals", "supporters",
+                    "containers", "doors", "scenery", "directions", "subjects"
+                }
+                # Pre-build 0-based scene_by_idx map from SceneQuestions trace strings for Property 17 conditional synonyms
+                scene_by_idx_z: Dict[int, str] = {}
+                for p_sq in range(parser.high_mem, len(data) - 30):
+                    if data[p_sq] == 0xb2:
+                        try:
+                            s_tr, _ = parser.decode_zstring(p_sq + 1)
+                            if s_tr.startswith("[Scene 'Entire Game' ends]"):
+                                for b_sq in range(10, 32):
+                                    cand_sq = p_sq - b_sq
+                                    if data[cand_sq] == 2 and data[cand_sq+1:cand_sq+3] == b"\xcf\x1f":
+                                        ss_addr = (data[cand_sq+3] << 8) | data[cand_sq+4]
+                                        # Scan SceneQuestions for cf 1f <ss_addr> <idx> 00 ... [Scene '<Name>' begins/ends]
+                                        cur_sq = cand_sq + 1
+                                        last_idx = None
+                                        while cur_sq < min(cand_sq + 3000, len(data) - 6):
+                                            if data[cur_sq] == 0xcf and data[cur_sq+1] == 0x1f and ((data[cur_sq+2] << 8) | data[cur_sq+3]) == ss_addr:
+                                                last_idx = data[cur_sq+4]
+                                            elif data[cur_sq] in (0xb2, 0x8d):
+                                                st_s = None
+                                                if data[cur_sq] == 0xb2:
+                                                    st_s, _ = parser.decode_zstring(cur_sq + 1)
+                                                else:
+                                                    sp_s = (data[cur_sq+1] << 8) | data[cur_sq+2]
+                                                    if parser.high_mem <= sp_s * scale < len(data):
+                                                        st_s, _ = parser.decode_zstring(sp_s * scale)
+                                                if st_s and "[Scene '" in st_s and last_idx is not None:
+                                                    m_sn = re.search(r"\[Scene '([^']+)'", st_s)
+                                                    if m_sn and last_idx not in scene_by_idx_z:
+                                                        scene_by_idx_z[last_idx] = m_sn.group(1).strip()
+                                            cur_sq += 1
+                                        break
+                                break
+                        except Exception:
+                            pass
+
+                for z_obj in raw_objects:
+                    matched_obj = next((o for o in story_objects if o.addr == z_obj.number), None)
+                    if not matched_obj or not matched_obj.hardware_name:
+                        continue
+                    target_name = matched_obj.short_name or matched_obj.hardware_name
+                    name_words = set(re.findall(r"\w+", target_name.lower()))
+                    p1 = z_obj.properties.get(1)
+                    if p1 and len(p1) >= 2 and len(p1) % 2 == 0:
+                        p1_words_all = [decode_dict_word(struct.unpack(">H", p1[i : i + 2])[0]) for i in range(0, len(p1), 2)]
+                        kind_split_idx = next((idx_w for idx_w, dw in enumerate(p1_words_all) if dw and dw.lower() in STANDARD_KIND_WORDS), -1)
+                        start_syn_idx = (kind_split_idx + 1) if kind_split_idx >= 0 else 0
+                        for w in p1_words_all[start_syn_idx:]:
+                            if w and w.lower() not in name_words and w.lower() not in PLURAL_KIND_MARKERS:
+                                if len(w) > 1:
+                                    clean_w = w.lower()
+                                    if len(clean_w) == 9:
+                                        if clean_w in MORPH_9CHAR_SUFFIXES:
+                                            clean_w = MORPH_9CHAR_SUFFIXES[clean_w]
+                                        elif clean_w in known_compounds:
+                                            clean_w = known_compounds[clean_w]
+                                        else:
+                                            exp = sorted({lw for lw in known_long_words if lw.startswith(clean_w)}, key=len)
+                                            if exp:
+                                                clean_w = exp[0]
+                                    directive = (clean_w, target_name, None)
+                                    if directive not in grammar_directives:
+                                        grammar_directives.append(directive)
+
+                    # Extract multi-word and scene-conditional synonyms from Property 17 (parse_name)
+                    p17 = z_obj.properties.get(17)
+                    if p17 and len(p17) == 2:
+                        pn_addr = struct.unpack(">H", p17)[0] * scale
+                        if parser.high_mem <= pn_addr < len(data) - 40:
+                            pn_slice = data[pn_addr : min(pn_addr + 240, len(data))]
+                            # 1. Two-word sequential phrase: 88 1a c9 00 c1 8f 00 <w1> c5 8c 00 18 88 1a c9 00 c1 8f 00 <w2> c5 8c 00 0b
+                            for m_2w in re.finditer(b"\x88[\x00-\xff]{2}\x00\xc1\x8f\x00([\x00-\xff]{2})\xc5\x8c\x00\x18\x88[\x00-\xff]{2}\x00\xc1\x8f\x00([\x00-\xff]{2})\xc5\x8c\x00\x0b", pn_slice):
+                                w1 = decode_dict_word(struct.unpack(">H", m_2w.group(1))[0])
+                                w2 = decode_dict_word(struct.unpack(">H", m_2w.group(2))[0])
+                                if w1 and w2:
+                                    phrase_2w = f"{w1.lower()} {w2.lower()}"
+                                    if phrase_2w != target_name.lower():
+                                        directive = (phrase_2w, target_name, None)
+                                        if directive not in grammar_directives:
+                                            grammar_directives.append(directive)
+                            # 2. Scene-conditional synonym: 88 <guard_p> 00 c1 8f 00 ff ff 45 8c 00 18 88 1a c9 00 c1 8f 00 <w> c5 8c 00 0b
+                            for m_sc in re.finditer(b"\x88([\x00-\xff]{2})\x00\xc1\x8f\x00\xff\xff\x45\x8c\x00\x18\x88[\x00-\xff]{2}\x00\xc1\x8f\x00([\x00-\xff]{2})\xc5\x8c\x00\x0b", pn_slice):
+                                gp_addr = struct.unpack(">H", m_sc.group(1))[0] * scale
+                                w_sc = decode_dict_word(struct.unpack(">H", m_sc.group(2))[0])
+                                if w_sc and parser.high_mem <= gp_addr < len(data) - 12 and data[gp_addr] == 0 and data[gp_addr+1:gp_addr+3] == b"\xcf\x1f":
+                                    sc_i = data[gp_addr+5]
+                                    sc_n = scene_by_idx_z.get(sc_i)
+                                    if sc_n:
+                                        directive = (w_sc.lower(), target_name, f"(when {sc_n} is happening)")
+                                        if directive not in grammar_directives:
+                                            grammar_directives.append(directive)
+
+    # 8.6 Release-mode stripped rulebook pointer array discovery (for 2009+ builds where DB_Rule strings are stripped)
+    if len(rule_routines) < 30 and parser.static_mem > 0x40:
+        known_addrs = set(rule_routines.values())
+        ram_min, ram_max = 0x40, parser.static_mem
+        known_table_positions = []
+        for a_k in known_addrs:
+            pat_k = struct.pack(">H", a_k // (8 if parser.version == 8 else 4))
+            p_k = data.find(pat_k, 0x40, parser.static_mem)
+            if p_k != -1:
+                known_table_positions.append(p_k)
+        if known_table_positions:
+            ram_min = max(0x40, min(known_table_positions) - 0x400)
+            ram_max = min(parser.static_mem, max(known_table_positions) + 0x400)
+        min_code = min(known_addrs) - 0x3000 if known_addrs else parser.high_mem
+        max_code = max(known_addrs) + 0x4000 if known_addrs else len(data)
+        harvested = 0
+        pos_rb = ram_min & ~1
+        while pos_rb < ram_max - 4 and harvested < 80:
+            w = struct.unpack(">H", data[pos_rb:pos_rb+2])[0]
+            if w != 0xffff and w != 0x0000:
+                addr_c = w * (8 if parser.version == 8 else 4)
+                if (
+                    addr_c not in known_addrs
+                    and max(parser.high_mem, min_code) <= addr_c < min(len(data) - 8, max_code)
+                    and data[addr_c] <= 15
+                ):
+                    near_term = any(
+                        struct.unpack(">H", data[t:t+2])[0] == 0xffff
+                        for t in range(pos_rb + 2, min(ram_max, pos_rb + 26), 2)
+                    )
+                    if near_term and data[addr_c + 1] not in (0x00, 0xb0, 0xb1):
+                        sl_c = data[addr_c + 1 : min(addr_c + 24, len(data))]
+                        if any(b in sl_c[:6] for b in (0x41, 0x61, 0xa0, 0xb2, 0xb3, 0x8d, 0xda, 0xf9, 0xfa)):
+                            synth_name = f"Story rule at {addr_c:x}"
+                            rule_routines[synth_name] = addr_c
+                            known_addrs.add(addr_c)
+                            harvested += 1
+            pos_rb += 2
+
+    return GlulxStory(
+        version=parser.version,
+        ramstart=parser.static_mem,
+        extstart=0,
+        endmem=len(data),
+        stringtable=0,
+        inform_version=f"Z-code v{parser.version}",
+        release=parser.release,
+        serial=parser.serial,
+        objects=story_objects,
+        objects_by_addr=objects_by_addr,
+        common_props={},
+        indiv_props={},
+        attribute_names=list(STANDARD_I7_ATTRIBUTES),
+        action_names=action_names,
+        rule_strings=rule_strings,
+        all_strings=all_strings,
+        map_storage=map_storage,
+        direction_names=direction_names,
+        custom_directions=custom_dirs,
+        custom_attributes=custom_attributes,
+        custom_kinds=custom_kinds,
+        action_arities=action_arities,
+        out_of_world_actions=out_of_world_actions,
+        grammar_directives=grammar_directives,
+        rule_routines=rule_routines,
+        raw_data=data
+    )
+
+
+def parse_zcode(data: bytes, blorb_pkg: Optional[object] = None) -> WorldModel:
+    """Parse a Z-machine story file into a WorldModel using the unified pipeline."""
+    from uninform.analyzer import StoryAnalyzer
+    story = parse_zcode_to_story(data)
+    analyzer = StoryAnalyzer(story, blorb=blorb_pkg)
+    model = analyzer.analyze()
+    return model

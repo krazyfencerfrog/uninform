@@ -1,0 +1,2283 @@
+"""
+Story analyzer reconstructing Inform 7 domain abstractions from Glulx/Z-machine VM.
+
+Maps objects, attribute tables, and property tables to high-level Inform 7 constructs:
+Rooms, Topology, Doors, Things, Supporters, Containers, People, Player, and Rules.
+"""
+
+from collections import defaultdict
+from typing import Dict, List, Optional, Set, Tuple
+import re
+import struct
+
+from uninform.model import (
+    WorldModel, Room, Door, Thing, Player, Rule, StoryMetadata,
+    Direction, UnderstandDirective, Table, TableColumn, STANDARD_ACTIONS
+)
+from uninform.glulx import GlulxStory, GlulxObject, STANDARD_DIRECTIONS, OPPOSITE_DIRECTIONS
+from uninform.blorb import BlorbPackage
+from uninform.bytecode import GlulxLifter, ZCodeLifter
+
+
+STANDARD_RULES = {
+    "does the player mean taking off something worn",
+    "does the player mean taking something which is carried by the player",
+    "read the final answer rule",
+    "standard issuing the response text rule",
+    "quit the game rule", "save the game rule", "restore the game rule",
+    "restart the game rule", "verify the story file rule",
+    "switch the story transcript on rule", "switch the story transcript off rule",
+    "announce the story file version rule", "announce the score rule",
+    "prefer abbreviated room descriptions rule", "standard report preferring abbreviated room descriptions rule",
+    "prefer unabbreviated room descriptions rule", "standard report preferring unabbreviated room descriptions rule",
+    "prefer sometimes abbreviated room descriptions rule", "standard report preferring sometimes abbreviated room descriptions rule",
+    "switch score notification on rule", "standard report switching score notification on rule",
+    "switch score notification off rule", "standard report switching score notification off rule",
+    "announce the pronoun meanings rule", "a first turn sequence rule", "a last turn sequence rule",
+    "last specific action-processing rule", "setting action variables for exiting"
+}
+
+STANDARD_ADJS = {
+    "a", "an", "the", "in", "on", "not", "greater", "less",
+    "valid", "dead", "empty", "off", "open", "closed", "locked",
+    "unlocked", "lit", "lighted", "unlit", "switched", "wearable",
+    "worn", "scenery", "touchable", "proper", "static", "general",
+    "north", "south", "east", "west", "northeast", "northwest",
+    "southeast", "southwest", "up", "down", "inside", "outside",
+    "happening", "happens", "began", "ends",
+    "true", "false", "zero", "going towards", "going", "holder",
+    "built-in", "built in", "custom"
+}
+
+
+def _clean_entity_name(name: str, fallback_idx: int = 0) -> str:
+    name = name.rstrip(".").replace("(", "").replace(")", "").strip()
+    if not name:
+        return f"object_{fallback_idx}"
+    return name
+
+
+def _clean_rule_str(s: str) -> str:
+    s = s.strip()
+    if s.startswith('"') and s.endswith('"') and len(s) >= 2:
+        s = s[1:-1]
+    return s.replace('"', "'")
+
+
+class StoryAnalyzer:
+    def __init__(self, story: GlulxStory, blorb: Optional[BlorbPackage] = None):
+        self.story = story
+        self.blorb = blorb
+        self.objects_by_addr = story.objects_by_addr
+
+    def analyze(self) -> WorldModel:
+        """Run high-level semantic analysis to produce WorldModel."""
+        model = WorldModel()
+
+        # 1. Metadata
+        model.metadata = self._extract_metadata()
+        if self.blorb:
+            if self.blorb.cover_image:
+                model.has_cover_art = True
+            seen_figs, seen_snds = set(), set()
+            for res in self.blorb.resources:
+                if res.is_picture and res.number not in seen_figs:
+                    if self.blorb.frontispiece_num is not None and res.number == self.blorb.frontispiece_num and len([r for r in self.blorb.resources if r.is_picture]) == 1:
+                        continue
+                    seen_figs.add(res.number)
+                    model.figures.append((res.number, f"Figure {res.number}{res.extension}", res.description))
+                elif res.is_sound and res.number not in seen_snds:
+                    seen_snds.add(res.number)
+                    model.sounds.append((res.number, f"Sound {res.number}{res.extension}", res.description))
+
+        # 2. Custom Directions
+        for c_name, c_opp, c_aliases in self.story.custom_directions:
+            model.directions[c_name] = Direction(
+                name=c_name,
+                opposite=c_opp,
+                aliases=c_aliases
+            )
+
+        # 3. Classify raw objects
+        kind_addrs: Dict[str, int] = {}
+        for obj in self.story.objects:
+            name = obj.short_name or obj.hardware_name
+            if name.startswith("K") and "_" in name:
+                parts = name.split("_", 1)
+                if parts[0][1:].isdigit():
+                    kind_addrs[parts[1]] = obj.addr
+
+        def inherits_from(obj: GlulxObject, kind_name: str) -> bool:
+            target = kind_addrs.get(kind_name)
+            if not target:
+                return False
+            for pname in ("prop_2", "i7_kind"):
+                p = obj.props_by_name.get(pname)
+                if p and target in p.words:
+                    return True
+            return False
+
+        compass = next((o for o in self.story.objects if o.hardware_name == "compass" or o.short_name == "compass"), None)
+        compass_children = set()
+        if compass:
+            cur = compass.child
+            while cur != 0 and cur in self.objects_by_addr:
+                compass_children.add(cur)
+                cur = self.objects_by_addr[cur].sibling
+
+        raw_rooms: List[GlulxObject] = []
+        raw_doors: List[GlulxObject] = []
+        raw_things: List[GlulxObject] = []
+        raw_regions: List[GlulxObject] = []
+        player_obj: Optional[GlulxObject] = None
+
+        for obj in self.story.objects:
+            if obj.hardware_name in ("Class", "Object", "Routine", "String", "compass", "(darkness object)",
+                                     "(Inform Parser)", "(Inform Library)", "(Library Extensions)",
+                                     "(LibraryMessages)", "(I7_property_numberspace_forcer)", "(Value_Property_Holder)"):
+                continue
+            # Skip Kind prototype objects
+            if obj.short_name.startswith("K") and "_" in obj.short_name and obj.short_name.split("_")[0][1:].isdigit():
+                continue
+            if obj.hardware_name.startswith("K") and "_" in obj.hardware_name and obj.hardware_name.split("_")[0][1:].isdigit():
+                continue
+            # Skip compass directions
+            if obj.addr in compass_children or (compass and obj.addr == compass.addr):
+                continue
+            if obj.short_name.lower() in ("player", "yourself"):
+                player_obj = obj
+                continue
+
+            if ("mark_as_room" in obj.attribute_names or inherits_from(obj, "room")) and not (inherits_from(obj, "quip") or inherits_from(obj, "thing") or inherits_from(obj, "region")):
+                raw_rooms.append(obj)
+            elif ("door" in obj.attribute_names or inherits_from(obj, "door")) and not (inherits_from(obj, "quip") or inherits_from(obj, "region")):
+                raw_doors.append(obj)
+            elif inherits_from(obj, "region") or "regional_found_in" in obj.props_by_name:
+                raw_regions.append(obj)
+            elif "mark_as_thing" in obj.attribute_names or inherits_from(obj, "thing") or inherits_from(obj, "quip"):
+                raw_things.append(obj)
+
+        # Sort rooms by IK1_Count
+        def get_ik1(r: GlulxObject) -> int:
+            if "IK1_Count" in r.props_by_name:
+                w = r.props_by_name["IK1_Count"].words
+                if w:
+                    return w[0]
+            return r.obj_index
+
+        raw_rooms.sort(key=get_ik1)
+
+        # 4. Create Room domain models
+        for reg_obj in raw_regions:
+            reg_name = _clean_entity_name(reg_obj.short_name, reg_obj.obj_index)
+            if reg_name and reg_name not in model.regions:
+                model.regions.append(reg_name)
+
+        room_rename_map: Dict[str, str] = {}
+        for r_obj in raw_rooms:
+            orig_r_name = _clean_entity_name(r_obj.short_name, r_obj.obj_index)
+            clean_r_name = orig_r_name
+            if "," in clean_r_name:
+                clean_r_name = re.sub(r",\s*", "-", clean_r_name).replace(" ", "-")
+            if " and " in clean_r_name:
+                clean_r_name = clean_r_name.replace(" and ", "-and-")
+            printed_name = orig_r_name if clean_r_name != orig_r_name else ""
+            if clean_r_name != orig_r_name:
+                room_rename_map[orig_r_name] = clean_r_name
+            desc = self._get_text_prop(r_obj, "description")
+            is_proper = "proper" in r_obj.attribute_names
+            model.rooms[clean_r_name] = Room(name=clean_r_name, description=desc, is_proper_named=is_proper, printed_name=printed_name)
+
+        # Check for room-room, room-region, and room-adjective collisions
+        room_keys = list(model.rooms.keys())
+        reg_keys_lower = {reg.lower() for reg in model.regions}
+        for r1 in room_keys:
+            r1_l = r1.lower()
+            needs_rename = False
+            if r1_l in reg_keys_lower or r1_l in STANDARD_ADJS:
+                needs_rename = True
+            else:
+                for r2 in room_keys:
+                    if r1 != r2:
+                        r2_l = r2.lower()
+                        if r1_l == r2_l or r2_l.startswith(r1_l + " ") or r2_l.endswith(" " + r1_l) or r2_l.endswith(" - " + r1_l):
+                            needs_rename = True
+                            break
+            if needs_rename:
+                alias_r = f"{r1}-room"
+                room_rename_map[r1] = alias_r
+                room = model.rooms.pop(r1)
+                orig_pn = room.printed_name or room.name
+                room.name = alias_r
+                room.printed_name = orig_pn
+                model.rooms[alias_r] = room
+
+        # 5. Map connections from Map_Storage or directional properties
+        door_addrs = {d.addr: d for d in raw_doors}
+        door_connections: Dict[int, Dict[str, str]] = {d.addr: {} for d in raw_doors}
+        dir_names = self.story.direction_names if self.story.direction_names else STANDARD_DIRECTIONS
+
+        if self.story.map_storage:
+            for r_idx, row in enumerate(self.story.map_storage):
+                if r_idx < len(raw_rooms):
+                    raw_r_name = _clean_entity_name(raw_rooms[r_idx].short_name, raw_rooms[r_idx].obj_index)
+                    current_room_name = room_rename_map.get(raw_r_name, raw_r_name)
+                    if current_room_name not in model.rooms:
+                        continue
+                    current_room = model.rooms[current_room_name]
+                    for dir_idx, dest_addr in enumerate(row):
+                        if dest_addr != 0 and dir_idx < len(dir_names):
+                            dir_name = dir_names[dir_idx]
+                            if dest_addr in self.objects_by_addr:
+                                dest_obj = self.objects_by_addr[dest_addr]
+                                target_name = _clean_entity_name(dest_obj.short_name, dest_obj.obj_index)
+                                target_name = room_rename_map.get(target_name, target_name)
+                                current_room.exits[dir_name] = target_name
+
+                                if dest_addr in door_addrs:
+                                    door_connections[dest_addr][dir_name] = current_room.name
+        else:
+            dir_prop_map = {
+                "n_to": "north", "s_to": "south", "e_to": "east", "w_to": "west",
+                "ne_to": "northeast", "nw_to": "northwest", "se_to": "southeast", "sw_to": "southwest",
+                "u_to": "up", "d_to": "down", "in_to": "inside", "out_to": "outside"
+            }
+            for r_obj in raw_rooms:
+                if r_obj.short_name not in model.rooms:
+                    continue
+                current_room = model.rooms[r_obj.short_name]
+                for p_dir, dir_name in dir_prop_map.items():
+                    p = r_obj.props_by_name.get(p_dir)
+                    if p and p.words and p.words[0] != 0:
+                        dest_addr = p.words[0]
+                        if dest_addr in self.objects_by_addr:
+                            dest_obj = self.objects_by_addr[dest_addr]
+                            target_name = dest_obj.short_name
+                            current_room.exits[dir_name] = target_name
+                            if dest_addr in door_addrs:
+                                door_connections[dest_addr][dir_name] = current_room.name
+
+        # 6. Create Door domain models
+        for d_obj in raw_doors:
+            d_name = _clean_entity_name(d_obj.short_name, d_obj.obj_index)
+            door = Door(
+                name=d_name,
+                description=self._get_text_prop(d_obj, "description"),
+                is_proper_named="proper" in d_obj.attribute_names,
+                is_open="open" in d_obj.attribute_names,
+                is_openable="openable" in d_obj.attribute_names,
+                is_locked="locked" in d_obj.attribute_names,
+                is_lockable="lockable" in d_obj.attribute_names,
+            )
+
+            if "with_key" in d_obj.props_by_name:
+                kw = d_obj.props_by_name["with_key"].words
+                if kw and kw[0] in self.objects_by_addr:
+                    door.matching_key = _clean_entity_name(self.objects_by_addr[kw[0]].short_name, kw[0])
+
+            found_rooms = []
+            if "found_in" in d_obj.props_by_name:
+                for w in d_obj.props_by_name["found_in"].words:
+                    if w in self.objects_by_addr:
+                        found_rooms.append(_clean_entity_name(self.objects_by_addr[w].short_name, w))
+
+            if len(found_rooms) >= 2:
+                door.room_a = found_rooms[0]
+                door.room_b = found_rooms[1]
+                if "door_dir" in d_obj.props_by_name and d_obj.props_by_name["door_dir"].words:
+                    dd = d_obj.props_by_name["door_dir"].words[0]
+                    dirs_found = []
+                    data = self.story.raw_data
+                    for i in range(dd, min(dd + 80, len(data) - 4)):
+                        w = struct.unpack(">I", data[i:i+4])[0]
+                        if w in self.objects_by_addr:
+                            name = self.objects_by_addr[w].short_name.lower()
+                            if name in STANDARD_DIRECTIONS and name not in dirs_found:
+                                dirs_found.append(name)
+                    if len(dirs_found) >= 2:
+                        door.dir_from_a = dirs_found[0]
+                        door.dir_from_b = dirs_found[1]
+            elif d_obj.parent in self.objects_by_addr and "door_to" in d_obj.props_by_name:
+                parent_obj = self.objects_by_addr[d_obj.parent]
+                to_words = d_obj.props_by_name["door_to"].words
+                if to_words and to_words[0] in self.objects_by_addr:
+                    door.room_a = _clean_entity_name(parent_obj.short_name, parent_obj.obj_index)
+                    to_obj = self.objects_by_addr[to_words[0]]
+                    door.room_b = _clean_entity_name(to_obj.short_name, to_obj.obj_index)
+                    if "door_dir" in d_obj.props_by_name and d_obj.props_by_name["door_dir"].words:
+                        dd = d_obj.props_by_name["door_dir"].words[0]
+                        if dd in self.objects_by_addr:
+                            dname = self.objects_by_addr[dd].short_name.lower()
+                            if dname in STANDARD_DIRECTIONS:
+                                door.dir_from_a = dname
+                                door.dir_from_b = OPPOSITE_DIRECTIONS.get(dname, "")
+            elif d_obj.addr in door_connections and len(door_connections[d_obj.addr]) >= 2:
+                dirs = list(door_connections[d_obj.addr].keys())
+                door.room_a = door_connections[d_obj.addr][dirs[0]]
+                door.dir_from_a = dirs[0]
+                door.room_b = door_connections[d_obj.addr][dirs[1]]
+                door.dir_from_b = dirs[1]
+
+            if door.room_a and not door.dir_from_a and door.room_a in model.rooms:
+                for exit_dir, exit_target in model.rooms[door.room_a].exits.items():
+                    if exit_target == door.name:
+                        door.dir_from_a = exit_dir
+                        break
+
+            if door.room_b and not door.dir_from_b and door.room_b in model.rooms:
+                for exit_dir, exit_target in model.rooms[door.room_b].exits.items():
+                    if exit_target == door.name:
+                        door.dir_from_b = exit_dir
+                        break
+
+            if door.room_a and door.room_b:
+                model.doors[d_name] = door
+            else:
+                raw_things.append(d_obj)
+
+        # 7. Create Thing domain models
+        # Find owners of custom conditions
+        cond_owners: Dict[str, str] = {}
+        is_zcode = self.story.inform_version.startswith("Z-code")
+        scale = 8 if getattr(self.story, "version", 0) in (6, 7, 8) else 4
+        for attr_idx, cond_name in self.story.custom_attributes.items():
+            s_addrs = [a for a, s in self.story.all_strings.items() if s == cond_name]
+            for sa in s_addrs:
+                if is_zcode:
+                    needle = struct.pack(">H", sa // scale)
+                    stride = 2
+                else:
+                    needle = struct.pack(">I", sa)
+                    stride = 4
+                pos = 0
+                while True:
+                    idx = self.story.raw_data.find(needle, pos)
+                    if idx == -1:
+                        break
+                    pos = idx + 1
+                    if idx + stride * 2 <= len(self.story.raw_data):
+                        if is_zcode:
+                            next_w = struct.unpack(">H", self.story.raw_data[idx+stride:idx+stride*2])[0]
+                        else:
+                            next_w = struct.unpack(">I", self.story.raw_data[idx+stride:idx+stride*2])[0]
+                        if next_w in self.objects_by_addr:
+                            cond_owners[cond_name] = self.objects_by_addr[next_w].short_name
+                            break
+
+        all_rule_text = " ".join(s for _, s in self.story.rule_strings).lower()
+        rule_nouns = set()
+        explicit_rule_actions = set()
+        known_multi_acts = sorted(
+            [a for a in getattr(self.story, "action_arities", {}).keys() if " " in a],
+            key=lambda x: -len(x)
+        )
+        for pos, s in self.story.rule_strings:
+            norm_s = s.strip().lower()
+            if norm_s.endswith(" rulebook") or norm_s.endswith(" rule"):
+                continue
+            if not re.match(r"^(?:Instead of|Before|After|Check|Carry out|Report)\b", s, re.IGNORECASE):
+                continue
+            s_tail = re.sub(r"^(?:Instead of|Before|After|Check|Carry out|Report)\s+(?:trying\s+)?", "", s, flags=re.IGNORECASE).strip()
+            if s_tail.lower().startswith(("reading a command", "doing something", "doing anything")):
+                continue
+            matched_multi = None
+            for ma in known_multi_acts:
+                if s_tail.lower().startswith(ma) and (len(s_tail) == len(ma) or s_tail[len(ma)] in (" ", ":", ",", ";", ".")):
+                    matched_multi = ma
+                    break
+            if matched_multi:
+                explicit_rule_actions.add(matched_multi)
+                n = s_tail[len(matched_multi):].strip()
+                n = re.split(r"\b(?:when|while|for)\b", n)[0].strip()
+                if n and not n.endswith(" thing"):
+                    rule_nouns.add(n)
+                continue
+
+            m = re.match(r"^([a-zA-Z0-9_\-]+(?:\s+[a-z]+ly)?)(?:\s+(?:it\s+about\s+the\s+[a-zA-Z0-9_\-]+|it\s+about|it\s+for|it\s+to|to|about|for|from|with|at|on|upon|into|off|through|under|over|inside|behind)\b)?\s*(.*)", s_tail)
+            if m:
+                first_w = m.group(1).lower().strip()
+                all_obj_words = {w for t in self.story.objects for w in getattr(t, 'short_name', '').lower().split() if len(w) > 2}
+                all_obj_names = {getattr(t, 'short_name', '').lower() for t in self.story.objects if getattr(t, 'short_name', None)}
+                if (
+                    first_w in ("someone", "actor", "anyone", "anybody", "animal", "person", "player", "yourself", "the player", "current interlocutor", "doing", "reading")
+                    or first_w in all_obj_words
+                    or first_w in all_obj_names
+                    or any(name.startswith(first_w) for name in all_obj_names)
+                ):
+                    continue
+                act_name = m.group(1).lower().strip()
+                if act_name.split()[0] not in STANDARD_ACTIONS and act_name not in ("rulebook", "the", "a", "an", "doing", "reading"):
+                    explicit_rule_actions.add(act_name)
+                n = m.group(2).strip()
+                n = re.split(r"\b(?:when|while|for)\b", n)[0].strip()
+                if n and not n.endswith(" thing"):
+                    rule_nouns.add(n)
+
+        BUILTIN_NAMES = {
+            "door", "room", "thing", "container", "supporter", "backdrop",
+            "person", "man", "woman", "device", "vehicle", "region", "direction",
+            "north", "south", "east", "west", "northeast", "northwest", "southeast", "southwest", "up", "down", "inside", "outside",
+            "fixed thing", "scenery", "off something worn", "something", "scope",
+            "somewhere", "anywhere", "nowhere", "everywhere",
+            "noun", "second noun", "item", "actor", "player", "yourself", "location", "name",
+            "topic", "text", "number", "truth state", "time", "action", "storage", "variable", "condition", "phrase"
+        }
+        things_dict: Dict[int, Thing] = {}
+        thing_rename_map: Dict[str, str] = {}
+        seen_nouns = set()
+
+        for t_obj in raw_things:
+            orig_t_name = _clean_entity_name(t_obj.short_name, t_obj.obj_index)
+            t_name = orig_t_name
+            printed_name = self._get_text_prop(t_obj, "explicit_printed_name")
+            best_rn = None
+            for rn in rule_nouns:
+                words = rn.lower().split()
+                if len(words) >= len(t_name.split()) and all(w in t_obj.dict_words for w in words):
+                    if words[0] in ("my", "your") or any("'" in w for w in words) or len(words) > len(t_name.split()):
+                        if not best_rn or len(words) > len(best_rn.split()):
+                            best_rn = rn
+
+            if not printed_name and best_rn and best_rn.lower() != t_name.lower():
+                printed_name = t_name
+                t_name = best_rn
+
+            kind = self._determine_kind(t_obj)
+            clean_name = t_name
+            needs_alias = False
+
+            if " and " in clean_name:
+                clean_name = clean_name.replace(" and ", "-and-")
+                needs_alias = True
+
+            if kind == "quip" or (" " in clean_name and any(v in clean_name.lower().split() for v in ("is", "are", "was", "were", "called", "never", "has", "have", "not", "part"))):
+                clean_name = clean_name.strip().replace(" ", "-")
+                needs_alias = True
+
+            if clean_name.lower() in BUILTIN_NAMES:
+                clean_name = f"{clean_name}-item"
+                needs_alias = True
+
+            clean_low = clean_name.lower()
+            if clean_low.startswith("the "):
+                clean_low = clean_low[4:]
+            for r_name in model.rooms:
+                r_low = r_name.lower()
+                if r_low.startswith("the "):
+                    r_low = r_low[4:]
+                if clean_low == r_low:
+                    clean_name = f"{clean_name}-obj"
+                    needs_alias = True
+                    break
+
+            for reg_name in model.regions:
+                reg_low = reg_name.lower()
+                if reg_low.startswith("the "):
+                    reg_low = reg_low[4:]
+                if clean_low == reg_low:
+                    clean_name = f"{clean_name}-item"
+                    needs_alias = True
+                    break
+
+            if clean_name.lower() in seen_nouns:
+                idx = 2
+                disambig_name = f"{clean_name}-{idx}"
+                while disambig_name.lower() in seen_nouns:
+                    idx += 1
+                    disambig_name = f"{clean_name}-{idx}"
+                clean_name = disambig_name
+                needs_alias = True
+
+            if needs_alias:
+                thing_rename_map[orig_t_name] = clean_name
+                thing_rename_map[t_name] = clean_name
+                if not printed_name:
+                    printed_name = orig_t_name
+                model.understand_directives.append(UnderstandDirective(patterns=[orig_t_name.lower()], target=clean_name))
+                t_name = clean_name
+
+            seen_nouns.add(t_name.lower())
+
+            kind = self._determine_kind(t_obj)
+            is_proper = "proper" in t_obj.attribute_names
+            thing = Thing(
+                name=t_name,
+                kind=kind,
+                description=self._get_text_prop(t_obj, "description"),
+                initial_appearance=self._get_text_prop(t_obj, "initial"),
+                is_proper_named=is_proper,
+                is_enterable="enterable" in t_obj.attribute_names,
+                is_fixed_in_place="static" in t_obj.attribute_names,
+                is_open="open" in t_obj.attribute_names,
+                is_openable="openable" in t_obj.attribute_names,
+                is_locked="locked" in t_obj.attribute_names,
+                is_lockable="lockable" in t_obj.attribute_names,
+                is_lit="light" in t_obj.attribute_names,
+                is_scenery="scenery" in t_obj.attribute_names,
+                is_wearable="clothing" in t_obj.attribute_names,
+                is_worn="worn" in t_obj.attribute_names,
+                is_edible="edible" in t_obj.attribute_names,
+                printed_name=printed_name
+            )
+
+            # Custom conditions (Z-code stores custom either/or attributes at bit 37 + idx in the 48-bit header)
+            sorted_custom_attrs = sorted(self.story.custom_attributes.items())
+            for idx_ca, (attr_idx, cond_name) in enumerate(sorted_custom_attrs):
+                clean_cn = cond_name.replace("_", " ")
+                bit_num = (37 + idx_ca) if (is_zcode and attr_idx >= 48 and 37 + idx_ca < 48) else attr_idx
+                byte_offset = bit_num // 8
+                bit_idx = bit_num % 8
+                is_set = False
+                if byte_offset < len(t_obj.attributes):
+                    is_set = bool(t_obj.attributes[byte_offset] & (0x80 >> bit_idx)) if is_zcode else bool((t_obj.attributes[byte_offset] >> bit_idx) & 1)
+                # Compute majority default across raw_things for bit_num
+                maj_true = False
+                if is_zcode and len(raw_things) >= 4 and byte_offset < 6:
+                    true_cnt = sum(1 for rt in raw_things if byte_offset < len(rt.attributes) and bool(rt.attributes[byte_offset] & (0x80 >> bit_idx)))
+                    maj_true = (true_cnt > len(raw_things) // 2)
+
+                if (is_set != maj_true) or (cond_owners.get(cond_name) == t_name):
+                    if clean_cn not in thing.can_be_conditions:
+                        thing.can_be_conditions.append(clean_cn)
+                    thing.conditions_state[clean_cn] = is_set
+
+            things_dict[t_obj.addr] = thing
+            model.things[t_name] = thing
+
+        # Resolve thing containment locations and component part_of parents (Property 8)
+        for t_obj in raw_things:
+            thing = things_dict[t_obj.addr]
+            parent_addr = t_obj.parent
+            if parent_addr == 0 and 8 in t_obj.properties and t_obj.properties[8].words and t_obj.properties[8].words[0] in self.objects_by_addr:
+                comp_parent = self.objects_by_addr[t_obj.properties[8].words[0]]
+                cp_name = _clean_entity_name(comp_parent.short_name, comp_parent.addr)
+                cp_name = thing_rename_map.get(cp_name, cp_name)
+                if comp_parent.addr in things_dict:
+                    cp_name = things_dict[comp_parent.addr].name
+                thing.part_of = cp_name
+            if parent_addr in self.objects_by_addr:
+                parent_obj = self.objects_by_addr[parent_addr]
+                parent_name = _clean_entity_name(parent_obj.short_name, parent_addr)
+                parent_name = room_rename_map.get(parent_name, parent_name)
+                parent_name = thing_rename_map.get(parent_name, parent_name)
+                if parent_addr in things_dict:
+                    parent_name = things_dict[parent_addr].name
+                if parent_name.lower() != thing.name.lower():
+                    thing.location = parent_name
+                    if parent_name in model.rooms:
+                        model.rooms[parent_name].things.append(thing)
+                    elif parent_addr in things_dict:
+                        things_dict[parent_addr].contents.append(thing)
+
+        # 8. Player position
+        if player_obj and player_obj.parent in self.objects_by_addr:
+            parent_name = _clean_entity_name(self.objects_by_addr[player_obj.parent].short_name, player_obj.parent)
+            parent_name = room_rename_map.get(parent_name, parent_name)
+            parent_name = thing_rename_map.get(parent_name, parent_name)
+            model.player.start_location = parent_name
+        elif raw_rooms:
+            raw_first_room = _clean_entity_name(raw_rooms[0].short_name, raw_rooms[0].obj_index)
+            model.player.start_location = room_rename_map.get(raw_first_room, raw_first_room)
+
+        # 9. Understand directives
+        grouped_directives = defaultdict(list)
+        for phrase, target, cond_room in self.story.grammar_directives:
+            if phrase not in grouped_directives[(target, cond_room)]:
+                grouped_directives[(target, cond_room)].append(phrase)
+
+        for (target, cond_room), phrases in grouped_directives.items():
+            if cond_room and cond_room.startswith("(") and cond_room.endswith(")"):
+                cond_str = cond_room
+            elif cond_room:
+                cond_str = f"when location is {cond_room}"
+            else:
+                cond_str = None
+            model.understand_directives.append(UnderstandDirective(
+                patterns=phrases,
+                target=target,
+                condition=cond_str
+            ))
+
+        # 10. Rules deferred until all custom actions, kinds, and entities are analyzed
+
+        # 11. Custom kinds
+        custom_kinds = list(self.story.custom_kinds)
+        STANDARD_BASE_KINDS = {
+            "thing", "things", "door", "doors", "room", "rooms", "container", "containers",
+            "supporter", "supporters", "person", "persons", "people", "man", "men",
+            "woman", "women", "animal", "animals", "backdrop", "backdrops", "device", "devices",
+            "vehicle", "vehicles", "region", "regions", "direction", "directions", "item", "items",
+            "kind", "kinds", "player s holdall", "player's holdall", "player holdall"
+        }
+        if is_zcode:
+            for obj in self.story.objects:
+                m_k = re.match(r"^K\d+_([a-zA-Z0-9_\-]+)$", getattr(obj, "short_name", ""))
+                if m_k:
+                    k_name = m_k.group(1).lower().replace("_", " ")
+                    if k_name not in STANDARD_BASE_KINDS and not any(k_name == ck[0] for ck in custom_kinds):
+                        custom_kinds.append((k_name, "thing"))
+
+        if not custom_kinds:
+            discovered = {}
+            for pos, s in self.story.rule_strings:
+                for m in re.finditer(r"\bAfter printing the name of (?:a|an)\s+([a-zA-Z0-9_\-\s]+?)(?:\s*\(|\s+when|\s+while|:|$|\.)", s):
+                    raw = m.group(1).strip()
+                    words = raw.split()
+                    if words:
+                        k = words[-1] if len(words) == 1 or words[-1] != "container" else " ".join(words[-2:])
+                        k_low = k.lower()
+                        if k_low not in STANDARD_BASE_KINDS and len(k_low) > 2:
+                            parent = "container" if "container" in k_low else ("supporter" if any(w in k_low for w in ["supporter", "bed", "display", "floor"]) else "thing")
+                            discovered[k_low] = parent
+                for m in re.finditer(r"\b(?:Instead of|Before|Carry out)\s+(?:attacking|looking under|filling|locking|unlocking|touching)\s+(?:a|an)\s+([a-zA-Z0-9_\-\s]+?)(?:\s+when|\s+while|\s+in|:|$|\.)", s):
+                    raw = m.group(1).strip()
+                    words = raw.split()
+                    if words and len(words) <= 2:
+                        k_low = words[-1].lower()
+                        if k_low not in STANDARD_BASE_KINDS and len(k_low) > 2:
+                            parent = "container" if "container" in k_low else ("supporter" if any(w in k_low for w in ["supporter", "bed", "display", "floor"]) else "thing")
+                            discovered[k_low] = parent
+            for k, p in sorted(discovered.items()):
+                custom_kinds.append((k, p))
+        model.custom_kinds = custom_kinds
+
+        # 11b. Extract kinds of value (KOV)
+        BUILTIN_KOVS = {
+            "scene", "figure name", "sound name", "external file", "natural language",
+            "command parser error", "grammatical tense", "narrative viewpoint",
+            "grammatical case", "grammatical gender", "object number", "relation",
+            "verbosity", "truth state", "number", "text", "unicode character", "time", "real number"
+        }
+        raw_data = getattr(self.story, "raw_data", None)
+        raw_kovs: Dict[str, List[str]] = {}
+        if raw_data:
+            hdr = bytes([0xc1, 0x04, 0x01, 0x00, 0x00])
+            for pos, s in sorted(self.story.all_strings.items()):
+                m = re.match(r"^<illegal\s+([a-zA-Z0-9_\-\s]+)>$", s.strip())
+                if not m:
+                    continue
+                kov_name = m.group(1).strip()
+                if kov_name in BUILTIN_KOVS or kov_name.endswith(" condition"):
+                    continue
+                pos_bytes = pos.to_bytes(4, "big")
+                ref_idx = raw_data.find(pos_bytes)
+                if ref_idx == -1:
+                    continue
+                func_start = raw_data.rfind(hdr, 0, ref_idx)
+                if func_start == -1 or ref_idx - func_start > 4096:
+                    continue
+                vals = []
+                i = func_start
+                while i < ref_idx:
+                    if raw_data[i] == 0x72 and raw_data[i+1] == 0x03:
+                        s_addr = int.from_bytes(raw_data[i+2:i+6], "big")
+                        val_str = self.story.all_strings.get(s_addr)
+                        if val_str and not val_str.startswith("<illegal"):
+                            vals.append(val_str)
+                        i += 6
+                    else:
+                        i += 1
+                if vals:
+                    raw_kovs[kov_name] = vals
+
+        active_kovs: Dict[str, List[str]] = {}
+        all_kov_values = set()
+        # Discover KOVs used in rule actions or properties
+        for kname, kvals in raw_kovs.items():
+            is_used = False
+            for val in kvals:
+                if any(re.search(rf"\b[a-zA-Z0-9_\-]+ing\s+(?:the\s+|a\s+|an\s+|some\s+)?{re.escape(val)}\s+(?:with|to|at|on|from)\b", s, re.I) for _, s in self.story.rule_strings):
+                    is_used = True
+                    break
+                if any(re.search(rf"\bof\s+.+?\s+is\s+{re.escape(val)}\b", s, re.I) for _, s in self.story.rule_strings):
+                    is_used = True
+                    break
+            if is_used:
+                active_kovs[kname] = kvals
+                all_kov_values.update(v.lower() for v in kvals)
+        model.kinds_of_value = active_kovs
+
+        # 12. Extract scenes
+        scenes = set()
+        for pos, s in self.story.rule_strings:
+            m = re.match(r"When\s+(.*?)\s+(?:begins|ends)", s, re.IGNORECASE)
+            if m:
+                sc = m.group(1).strip()
+                if sc.lower() != "play":
+                    scenes.add(sc)
+            for m in re.finditer(r"\b([a-zA-Z0-9_\-\s]+?)\s+is\s+happening\b", s):
+                raw = m.group(1).strip()
+                sc = re.split(r"\b(?:when|while|for|if|and|or)\b|:|,|\.", raw)[-1].strip()
+                if sc and sc.lower() != "play" and len(sc.split()) <= 4:
+                    scenes.add(sc)
+            for m in re.finditer(r"\bduring\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+)", s):
+                raw = m.group(1).strip()
+                sc = re.split(r"\b(?:when|while|for|if|and|or)\b|:|,|\.", raw)[0].strip()
+                if sc and sc.lower() not in ("play", "taking", "dropping", "entering", "going", "examining", "looking") and not sc.lower().endswith("ing") and len(sc.split()) <= 4:
+                    scenes.add(sc)
+        # Deduplicate scenes case-insensitively, preferring properly cased version
+        scene_map: Dict[str, str] = {}
+        for sc in scenes:
+            k = sc.lower()
+            if k == "the prologue":
+                k = "prologue"
+            if k not in scene_map:
+                scene_map[k] = sc
+            else:
+                existing = scene_map[k]
+                if sum(1 for c in sc if c.isupper()) > sum(1 for c in existing if c.isupper()):
+                    scene_map[k] = sc
+        final_scenes = []
+        for k, sc in scene_map.items():
+            if k == "prologue":
+                final_scenes.append("The Prologue")
+            else:
+                final_scenes.append(sc)
+        model.scenes = sorted(final_scenes)
+
+        # 13. Extract quips
+        quips = set()
+        for pos, s in self.story.rule_strings:
+            for m in re.finditer(r"\b(?:current|previous)\s+quip\s+is\s+(?:not\s+)?([a-zA-Z0-9_\-\s]+)", s):
+                raw_q = m.group(1).strip()
+                cand = re.split(r"\b(?:or|and|while|when|if|during|before|after)\b|:|,|\.", raw_q)[0].strip()
+                if cand.lower().startswith("not "):
+                    cand = cand[4:].strip()
+                if cand and not cand.endswith("-ended") and cand.lower() not in ("restrictive", "dead-ended", "weak") and cand.lower() not in all_kov_values and len(cand.split()) <= 6:
+                    quips.add(cand)
+            for m in re.finditer(r"\b([a-zA-Z0-9_\-]+)\s+is\s+flagged-ready\b", s):
+                if m.group(1).lower() not in all_kov_values:
+                    quips.add(m.group(1))
+            for m in re.finditer(r"\b(?:knows|recollects|directly-follow)\s+([a-zA-Z0-9_\-]+)", s):
+                cand = m.group(1)
+                if cand.lower() not in all_kov_values and cand not in ("the", "a", "an", "noun", "second noun", "item", "player", "yourself", "what", "how", "if", "why", "that", "whether", "when", "where", "someone", "not"):
+                    quips.add(cand)
+        model.custom_quips = sorted(quips)
+
+        # 14. Extract active flags (excluding words that already match a declared thing such as 'old lady')
+        active_flags = set()
+        thing_words_end = {t.lower().split()[-1] for t in model.things if t.strip()}
+        for pos, s in self.story.rule_strings:
+            for f in re.findall(r"\b([A-Za-z0-9_\-]+)\s+is active\b", s):
+                if f not in scenes and f.lower() not in thing_words_end:
+                    active_flags.add(f)
+        model.active_flags = sorted(active_flags)
+
+        # 15. Extract either-or properties
+        quips_lower = {q.lower() for q in quips}
+        scenes_lower = {sc.lower() for sc in scenes}
+        active_lower = {f.lower() for f in active_flags}
+        things_lower = {t.lower() for t in model.things}
+        rooms_lower = {r.lower() for r in model.rooms}
+        doors_lower = {d.lower() for d in model.doors}
+        kinds_lower = {k[0].lower() for k in model.custom_kinds}
+
+        BAD_ADJ_WORD = re.compile(
+            r"\b(which|that|who|whom|whose|what|where|when|why|how|is|are|was|were|"
+            r"has|have|had|do|does|did|not|no|never|into|called|named)\b",
+            re.IGNORECASE,
+        )
+        BAD_ADJ_PREFIX = re.compile(
+            r"^(a|an|the|some|in|on|at|to|from|with|by|under|over|behind|through|about|for|"
+            r"against|between|off|out|outside|carrying|wearing|holding|enclosed|other than|part of|new)\b",
+            re.IGNORECASE,
+        )
+
+        def is_valid_adjective(cand: str) -> bool:
+            cand = cand.strip()
+            if not (len(cand) > 2 and 1 <= len(cand.split()) <= 5):
+                return False
+            if cand[0].isdigit() or re.search(r"\b(?:minute|second|hour|turn|day)s?\b", cand, re.IGNORECASE):
+                return False
+            if BAD_ADJ_WORD.search(cand) or BAD_ADJ_PREFIX.search(cand) or " by " in cand.lower():
+                return False
+            cand_low = cand.lower()
+            if cand_low in STANDARD_ADJS or cand_low in STANDARD_ACTIONS:
+                return False
+            if cand_low in quips_lower or cand_low in scenes_lower or cand_low in active_lower:
+                return False
+            if cand_low in things_lower or cand_low in rooms_lower or cand_low in doors_lower or cand_low in kinds_lower:
+                return False
+            if cand_low in all_kov_values:
+                return False
+            return True
+
+        either_or = set()
+        for attr in self.story.custom_attributes.values():
+            clean_attr = attr.replace("_", " ")
+            if clean_attr not in ("ambiguously plural",) and not clean_attr.startswith(("new-", "new ")) and is_valid_adjective(clean_attr):
+                either_or.add(clean_attr)
+
+        for pos, s in self.story.rule_strings:
+            for m in re.finditer(r"\b(?:is|is not|which is not|that is not)\s+([a-zA-Z0-9_\-]+able)\b", s):
+                adj = m.group(1).lower()
+                if adj not in ("wearable", "lockable", "openable", "enterable") and is_valid_adjective(adj):
+                    either_or.add(adj)
+            for m in re.finditer(r"\b(?:current\s+quip\s+is|quip\s+is)\s+(?:not\s+)?([a-zA-Z0-9_\-]+)\b", s):
+                adj = m.group(1).lower()
+                if adj.endswith("-ended") or adj in ("restrictive", "dead-ended", "weak"):
+                    if is_valid_adjective(adj):
+                        either_or.add(adj)
+            for m in re.finditer(r"\b(?:discussing|examining)\s+(?:a|an)\s+([a-zA-Z0-9_\-]+(?:\s+[a-zA-Z0-9_\-]+)*)\s+quip\b", s):
+                for word in m.group(1).lower().split():
+                    if is_valid_adjective(word):
+                        either_or.add(word)
+
+        for pos, s in self.story.rule_strings:
+            clauses = re.split(r"\b(?:when|while|for|if|and|or|during|before|after)\b|:|,|\.", s)
+            for cl in clauses:
+                cl = cl.strip()
+                m = re.search(r"\b(?:is not|is)\s+([a-zA-Z0-9_\-\s]+)", cl)
+                if m:
+                    rest = m.group(1).strip()
+                    before = cl[:m.start()].strip().lower()
+                    if before.endswith(("direction", "time", "number", "score")):
+                        continue
+                    if is_valid_adjective(rest):
+                        either_or.add(rest)
+
+            for m in re.finditer(r"\b(?:who is|which is|that is)\s+([a-zA-Z0-9_\-\s]+)", s):
+                raw = m.group(1).strip()
+                rest = re.split(r"\b(?:when|while|where|during|before|after)\b|:|,|\.", raw)[0].strip()
+                if is_valid_adjective(rest):
+                    either_or.add(rest)
+
+            # Adjectives before kind nouns: e.g. "a werespider-infested room", "an ascending labyrinth room"
+            for k_name in kinds_lower | {"room", "door", "person", "man", "woman", "thing", "container", "supporter", "monster", "hazard", "weapon", "armour"}:
+                if k_name in s.lower():
+                    for m in re.finditer(rf"\b(?:a|an)\s+([a-zA-Z0-9_\-]+)\s+{re.escape(k_name)}\b", s, re.IGNORECASE):
+                        adj = m.group(1).lower()
+                        if is_valid_adjective(adj):
+                            either_or.add(adj)
+
+            # Adjectives preceding known things: e.g. "the wakeful green-scaled wyvern"
+            for t_lower in things_lower:
+                if len(t_lower) >= 4 and t_lower in s.lower():
+                    for m in re.finditer(rf"\b(?:the|a|an)\s+([a-zA-Z0-9_\-]+)\s+{re.escape(t_lower)}\b", s, re.IGNORECASE):
+                        adj = m.group(1).lower()
+                        if is_valid_adjective(adj):
+                            either_or.add(adj)
+
+            for m in re.finditer(r"\bsomething\s+([a-zA-Z0-9_\-\s]+)", s):
+                raw = m.group(1).strip()
+                rest = re.split(r"\b(?:while|when|where|during|in|on|at|before|after|with|to|from|by|for)\b|:|,|\.", raw)[0].strip()
+                if is_valid_adjective(rest):
+                    either_or.add(rest)
+
+        model.either_or_properties = sorted({p for p in either_or if is_valid_adjective(p)})
+
+        # Extract decision phrases from "when [phrase]"
+        cond_phrases = set()
+        for pos, s in self.story.rule_strings:
+            for m in re.finditer(r"\bwhen\s+([a-zA-Z0-9_\-\s]+)", s):
+                raw = m.group(1).strip()
+                phrase = re.split(r"\b(?:and|or|while|during|before|after)\b|:|,|\.", raw)[0].strip()
+                words = phrase.lower().split()
+                if (
+                    2 <= len(words) <= 5
+                    and words[0] not in ("in", "on", "at", "we")
+                    and "is" not in words
+                    and "was" not in words
+                    and "carries" not in words
+                    and "carried" not in words
+                    and "has" not in words
+                    and phrase.lower() not in scenes_lower
+                    and phrase.lower() not in things_lower
+                    and phrase.lower() not in rooms_lower
+                ):
+                    cond_phrases.add(phrase)
+
+            for m in re.finditer(r"\bthe\s+player\s+knows\s+([a-zA-Z0-9_\-]+)\b", s):
+                target = m.group(1).strip()
+                cond_phrases.add(f"the player knows {target}")
+                if target.lower() not in things_lower and target.lower() not in kinds_lower and target.lower() not in all_kov_values:
+                    model.things[target] = Thing(name=target, kind="thing")
+
+        model.condition_phrases = sorted(cond_phrases)
+
+        # 16. Extract player & thing numeric properties
+        player_props = set()
+        thing_props = set()
+        thing_obj_props = set()
+        has_rating = False
+        for pos, s in self.story.rule_strings:
+            if re.search(r"\brating of (?:the player|yourself)\b", s):
+                has_rating = True
+            for m in re.finditer(r"\b([a-zA-Z_]+)\s+of\s+(?:the\s+player|yourself)\b", s):
+                prop = m.group(1).lower()
+                if prop not in ["location", "rating", "holder", "parent", "child", "sibling", "name", "possessions", "number", "list"]:
+                    player_props.add(prop)
+            clauses = re.split(r"\b(?:when|while|and|or)\b", s)
+            for cl in clauses:
+                m = re.search(r"\b([a-zA-Z_]+)\s+of\s+(.+?)\s+(?:is|is not|>|<|is greater than|is less than)\s+\d+", cl)
+                if m:
+                    prop = m.group(1).lower()
+                    subj = m.group(2).strip().lower()
+                    if subj in ["the player", "yourself"]:
+                        if prop not in ["location", "rating", "holder", "parent", "child", "sibling", "name", "possessions", "number", "list"]:
+                            player_props.add(prop)
+                    elif prop not in ["location", "rating", "holder", "parent", "child", "sibling", "name", "possessions", "number", "list"]:
+                        thing_props.add(prop)
+                m2 = re.search(r"\b([a-zA-Z_]+(?:\s+[a-zA-Z_]+)?)\s+of\s+(.+?)\s+is\s+([a-zA-Z0-9_\-\s]+)", cl)
+                if m2:
+                    prop = m2.group(1).lower().strip()
+                    if prop.startswith("the "):
+                        prop = prop[4:].strip()
+                    subj = m2.group(2).strip().lower()
+                    if subj in ["the player", "yourself", "player"]:
+                        continue
+                    if prop in ("instead", "before", "after", "check", "carry out", "report", "rule", "out", "none", "front", "ahead", "kind", "part", "not part", "location", "description", "holder", "parent", "child", "sibling", "printed name", "initial appearance", "capacity", "matching key", "name", "rating"):
+                        continue
+                    val_str = m2.group(3).strip()
+                    if val_str.lower().startswith(("less than", "greater than", "at least", "at most", "not ")):
+                        continue
+                    val = re.split(r"\b(?:for|when|while|if|which|that|who)\b|:|,|\.", val_str)[0].strip()
+                    val_low = val.lower()
+                    if val_low.startswith(("not ", "in ", "on ", "at ", "to ", "from ", "with ", "into ", "part of ")):
+                        continue
+                    if val_low in STANDARD_ADJS or val_low in STANDARD_ACTIONS:
+                        continue
+                    val_kov = None
+                    for kname, kvals in model.kinds_of_value.items():
+                        if any(val.lower() == kv.lower() for kv in kvals):
+                            val_kov = kname
+                            break
+                    if val_kov:
+                        model.thing_kov_properties[prop] = val_kov
+                    elif not val.isdigit() and 1 <= len(val.split()) <= 4:
+                        if val.lower().startswith("part of "):
+                            continue
+                        thing_obj_props.add(prop)
+                        either_or_lower = {p.lower() for p in either_or}
+                        if val.lower() not in things_lower and val.lower() not in kinds_lower and val.lower() not in either_or_lower and val.lower() not in all_kov_values and val.lower() not in ["nothing", "it", "them"]:
+                            model.things[val] = Thing(name=val, kind="thing")
+                m3 = re.search(r"\b(?:is|is not)\s+(?:the\s+)?([a-zA-Z_]+(?:\s+[a-zA-Z_]+)?)\s+of\s+(.+?)\b", cl)
+                if m3:
+                    prop = m3.group(1).lower().strip()
+                    subj = m3.group(2).strip().lower()
+                    if subj in ["the player", "yourself", "player"]:
+                        continue
+                    if prop not in ["part", "not part", "location", "description", "holder", "parent", "child", "sibling", "printed name", "initial appearance", "capacity", "matching key", "name", "kind", "rating"]:
+                        thing_obj_props.add(prop)
+        thing_obj_props = {
+            p for p in thing_obj_props
+            if p not in player_props and p not in thing_props and p not in ("rating", "score", "time", "location")
+        }
+        model.player_properties = sorted(player_props)
+        model.thing_properties = sorted(thing_props)
+        model.thing_object_properties = sorted(thing_obj_props)
+        model.has_rating_property = has_rating
+        val_props_lower = {p.lower() for p in (player_props | thing_props | thing_obj_props)}
+        model.either_or_properties = [p for p in model.either_or_properties if p.lower() not in val_props_lower]
+
+        # 17. Extract variables
+        var_names = set()
+        truth_var_names = set()
+        thing_var_names = set()
+        RESERVED_VAR_NAMES = {
+            "player", "yourself", "location", "item", "noun", "second noun",
+            "score", "time of day", "turn count", "here", "it", "they", "them",
+            "him", "her", "nothing", "true", "false", "story", "headline", "current quip", "holder",
+            "current action", "action", "action name", "began", "started", "ended", "time since",
+            "count", "letter", "turn", "message"
+        }
+        for pos, s in self.story.rule_strings:
+            clauses = re.split(r"\b(?:when|while|and|or)\b", s)
+            for cl in clauses:
+                if "time since" in cl.lower():
+                    continue
+                # Truth state variables
+                for m in re.finditer(r"\b(?:the\s+)?([a-zA-Z0-9_\-]+(?:\s+[a-zA-Z0-9_\-]+)?)\s+is\s+(true|false)\b", cl, re.IGNORECASE):
+                    v = m.group(1).strip()
+                    if (
+                        v not in scenes and v not in quips and v not in active_flags and v not in either_or
+                        and v.lower() not in RESERVED_VAR_NAMES
+                        and v.lower() not in things_lower and v.lower() not in rooms_lower and v.lower() not in kinds_lower
+                    ):
+                        truth_var_names.add(v)
+
+                # Number variables
+                for m in re.finditer(r"\b(?:the\s+)?([a-zA-Z0-9_\-]+(?:\s+[a-zA-Z0-9_\-]+)?)\s+(?:is|is not|>|<|is greater than|is less than)\s+(\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten)\b", cl, re.IGNORECASE):
+                    v = m.group(1).strip()
+                    if (
+                        v not in scenes and v not in quips and v not in active_flags and v not in either_or
+                        and v.lower() not in RESERVED_VAR_NAMES
+                        and v.lower() not in things_lower and v.lower() not in rooms_lower and v.lower() not in kinds_lower
+                    ):
+                        var_names.add(v)
+
+                for m in re.finditer(r"\bthe\s+([a-zA-Z0-9_\-\s]+?)\s+(?:is|is not|>|<|is greater than|is less than)\s+(\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten)\b", cl, re.IGNORECASE):
+                    v = m.group(1).strip()
+                    if " of " in v:
+                        continue
+                    v_words = v.lower().split()
+                    if not any(w in ("player", "yourself", "location", "rating", "score", "time", "holder", "of") for w in v_words):
+                        if (
+                            v not in scenes and v not in quips and v not in active_flags and v not in either_or
+                            and v.lower() not in RESERVED_VAR_NAMES
+                            and v.lower() not in things_lower and v.lower() not in rooms_lower and v.lower() not in kinds_lower
+                        ):
+                            var_names.add(v)
+            for m in re.finditer(r"\bthe\s+(current|target|last)\s+([a-zA-Z0-9_\-]+)\s+is\b", s, re.IGNORECASE):
+                cv = f"{m.group(1).lower()} {m.group(2).lower()}"
+                if cv not in RESERVED_VAR_NAMES:
+                    thing_var_names.add(cv)
+
+        table_var_names = set()
+
+        vars_list = [(v, "number that varies", "0") for v in sorted(var_names)]
+        for tv in sorted(truth_var_names):
+            vars_list.append((tv, "truth state that varies", "false"))
+        for tv in sorted(thing_var_names):
+            vars_list.append((tv, "thing that varies", "nothing"))
+        for tb in sorted(table_var_names):
+            vars_list.append((tb, "table-name that varies", ""))
+        model.variables = vars_list
+
+        # 18. Extract custom actions
+        custom_acts = dict(getattr(self.story, "action_arities", {}))
+        model.out_of_world_actions = list(getattr(self.story, "out_of_world_actions", []))
+        # From action_names
+        for act in self.story.action_names:
+            if act.startswith("A") and "_" in act:
+                parts = act.split("_", 1)
+                if parts[0][1:].isdigit():
+                    clean = parts[1].replace("_", " ").lower()
+                    if clean not in STANDARD_ACTIONS and clean not in custom_acts:
+                        if re.search(r"\bit\s+(?:at|to|with|on|upon|into|from|for|under|behind)\b", clean):
+                            custom_acts[clean] = "two things"
+                        elif "it" in clean or "on" in clean or "to" in clean or "about" in clean or "for" in clean:
+                            custom_acts[clean] = "one thing"
+                        else:
+                            custom_acts[clean] = "nothing"
+
+        # Collect dynamically referenced NPC actors (e.g. from "asking <NPC> to try ...")
+        npc_actors = set()
+        for _, s in self.story.rule_strings:
+            m_ask = re.search(r"\basking\s+(?:the\s+)?([a-zA-Z0-9_\-]+)\s+to\s+try\b", s, re.IGNORECASE)
+            if m_ask:
+                cand_npc = m_ask.group(1).strip()
+                if cand_npc.lower() not in ("someone", "anyone", "anybody", "player", "yourself", "actor"):
+                    npc_actors.add(cand_npc)
+        for npc in npc_actors:
+            if npc.lower() not in {t.lower() for t in model.things}:
+                model.things[npc] = Thing(name=npc, kind="person")
+
+        # Dynamic universe of known actor phrases
+        obj_names = {getattr(t, "short_name", "").lower() for t in self.story.objects if getattr(t, "short_name", None)}
+        the_obj_names = {"the " + name for name in obj_names}
+        thing_names = {t.lower() for t in model.things}
+        the_thing_names = {"the " + t for t in thing_names}
+        the_npc = {"the " + a.lower() for a in npc_actors}
+        known_actors = sorted(
+            {"the player", "player", "yourself", "someone", "anyone", "anybody", "actor", "an actor",
+             "an animal", "a animal", "an person", "a person", "an man", "a man", "an woman", "a woman",
+             "the current interlocutor", "current interlocutor"}
+            | obj_names
+            | the_obj_names
+            | thing_names
+            | the_thing_names
+            | {a.lower() for a in npc_actors}
+            | the_npc
+            | {k[0].lower() for k in model.custom_kinds}
+            | {f"an {k[0].lower()}" for k in model.custom_kinds}
+            | {f"a {k[0].lower()}" for k in model.custom_kinds},
+            key=len,
+            reverse=True
+        )
+        known_actors = [p for p in known_actors if p and p not in STANDARD_ACTIONS]
+
+        # From rule_strings
+        for pos, s in self.story.rule_strings:
+            norm_s = s.strip().lower()
+            if norm_s.endswith(" rulebook") or norm_s.endswith(" rule"):
+                continue
+            m_special = re.match(r"^(?:Instead of|Before|After|Check|Carry out|Report)\s+(?:trying\s+)?(a\s+[a-zA-Z0-9_\-]+(?:\s+[a-zA-Z0-9_\-]+)?|making\s+a\s+rumpus)\b", s, re.IGNORECASE)
+            if m_special:
+                act_special = m_special.group(1).strip()
+                custom_acts[act_special] = "nothing"
+                continue
+
+            m_rule_start = re.match(r"^(?:Instead of|Before|After|Check|Carry out|Report|Does the player mean)\s+(?:trying\s+)?", s, re.IGNORECASE)
+            if not m_rule_start:
+                continue
+
+            rule_tail = s[m_rule_start.end():].strip()
+            tail_low = rule_tail.lower()
+
+            for cand in known_actors:
+                if tail_low == cand or tail_low.startswith(cand + " "):
+                    rule_tail = rule_tail[len(cand):].strip()
+                    break
+
+            if rule_tail.lower().startswith("trying "):
+                rule_tail = rule_tail[7:].strip()
+
+            tail_act_low = rule_tail.lower()
+            if tail_act_low.startswith(("reading a command", "doing something", "doing anything")):
+                continue
+
+            matched_custom = None
+            for c_act in sorted(custom_acts.keys(), key=len, reverse=True):
+                if tail_act_low == c_act or tail_act_low.startswith(c_act + " ") or tail_act_low.startswith(c_act + ":"):
+                    matched_custom = c_act
+                    break
+
+            if matched_custom:
+                w = matched_custom
+                base_w = matched_custom
+                after = rule_tail[len(matched_custom):].strip()
+            else:
+                m_act = re.match(r"^([a-zA-Z0-9_\-]+)", rule_tail)
+                if not m_act:
+                    continue
+
+                base_w = m_act.group(1).lower()
+                after = rule_tail[m_act.end():].strip()
+
+                if base_w in ("something", "anything", "nothing", "everything", "during", "rulebook", "the", "a", "an", "trying", "doing", "reading", "speech", "aimed", "directed", "jungle"):
+                    continue
+                if any(c.startswith(base_w + " ") for c in custom_acts):
+                    continue
+
+                if base_w == "saying":
+                    m_say = re.match(r"^(hello\s+to|goodbye\s+to)\b", after)
+                    if m_say:
+                        w = f"saying {m_say.group(1)}"
+                        custom_acts[w] = "one thing"
+                        continue
+                w = base_w
+            m_turn = re.match(r"^([a-zA-Z0-9_\-]+)\s+for\s+the\s+[a-z0-9_\-]+\s+(?:turn|time)\b", after)
+            if m_turn:
+                if base_w in STANDARD_ACTIONS:
+                    continue
+                cand_sub = m_turn.group(1).lower()
+                all_obj_words = {w for t in self.story.objects for w in getattr(t, 'short_name', '').lower().split() if len(w) > 2}
+                all_obj_names = {getattr(t, 'short_name', '').lower() for t in self.story.objects if getattr(t, 'short_name', None)}
+                if cand_sub not in things_lower and cand_sub not in all_obj_words and cand_sub not in all_obj_names:
+                    w = f"{w} {m_turn.group(1)}"
+                    after = after[len(m_turn.group(1)):].strip()
+                    if w not in STANDARD_ACTIONS:
+                        custom_acts[w] = "nothing"
+                    continue
+
+            prep_m = re.match(r"^(?:(it)\s+)?(to|about|for|from|with|at|on|upon|into|off|through|under|over|inside|behind|out|[a-z]+ly)\b", after)
+            if prep_m:
+                matched_prep = prep_m.group(2)
+                if base_w in STANDARD_ACTIONS and not matched_prep.endswith("ly"):
+                    continue
+                it_str = "it " if prep_m.group(1) else ""
+                w = f"{w} {it_str}{matched_prep}"
+                after = after[prep_m.end():].strip()
+            elif base_w in STANDARD_ACTIONS:
+                continue
+
+            if w in STANDARD_ACTIONS:
+                continue
+
+            if w not in ["rulebook", "the", "a", "an", "all", "some"]:
+                if " it " in w:
+                    custom_acts[w] = "two things"
+                else:
+                    has_arg = bool(after and not after.startswith(("when", "while", "where", "during", "in ", "for ", ":", ",", ".")))
+                    if w not in custom_acts:
+                        custom_acts[w] = "one thing" if has_arg else "nothing"
+                    elif has_arg and custom_acts[w] == "nothing":
+                        custom_acts[w] = "one thing"
+
+        # Actions applying to two things (e.g. using it with, igniting it with, cutting it with, feeding it to)
+        STANDARD_VERB_PARTICIPLES = {
+            "taking", "dropping", "wearing", "looking", "examining",
+            "searching", "opening", "closing", "locking", "unlocking",
+            "switching", "asking", "saying", "listening", "smelling", "tasting",
+            "entering", "exiting", "going", "reaching", "beginning", "ending",
+            "trying", "doing", "quipping", "getting"
+        }
+        for _, s in self.story.rule_strings:
+            if not re.match(r"^(?:Instead of|Before|After|Check|Carry out|Report)\b", s, re.IGNORECASE):
+                continue
+            head = re.split(r"\b(?:when|while|where|during|if|for the)\b|:|,|\.", s)[0].strip()
+            for m in re.finditer(r"\b([a-zA-Z0-9_\-]+ing)\s+(?:the\s+|a\s+|an\s+|some\s+)?([a-zA-Z0-9_\-\'\s]+?)\s+\b(with|to|at|on|from|into)\b\s*(?:the\s+|a\s+|an\s+|some\s+)?([a-zA-Z0-9_\-]*)", head):
+                verb = m.group(1).lower()
+                first_noun = m.group(2).strip().lower()
+                prep = m.group(3).lower()
+                if verb in STANDARD_VERB_PARTICIPLES or verb.startswith("quip-"):
+                    continue
+                if re.search(r"\b(when|while|where|during|if|is|are|was|were|rule|rulebook|activity)\b", first_noun):
+                    continue
+                two_act = f"{verb} it {prep}"
+                if two_act not in STANDARD_ACTIONS:
+                    matched_kov = None
+                    for kname, kvals in model.kinds_of_value.items():
+                        if any(first_noun == kv.lower() for kv in kvals):
+                            matched_kov = kname
+                            break
+                    if matched_kov:
+                        custom_acts[two_act] = f"one {matched_kov} and one thing"
+                        if verb in custom_acts and verb not in explicit_rule_actions:
+                            custom_acts[verb] = f"one {matched_kov}"
+                    else:
+                        if two_act not in custom_acts or custom_acts[two_act] == "two things":
+                            custom_acts[two_act] = "two things"
+                    if verb in custom_acts and verb not in explicit_rule_actions and not matched_kov:
+                        del custom_acts[verb]
+
+        # Untying action
+        if any(re.search(r"\buntying\b", s) for _, s in self.story.rule_strings):
+            custom_acts["untying"] = "one thing"
+
+        # Explicit digit-prefixed custom actions from rule headings (e.g. 2talking to)
+        for pos, s in self.story.rule_strings:
+            m = re.match(r"(?:Instead of|Before|After|Check|Carry out|Report)\s+(?:trying\s+)?([a-zA-Z0-9_\-]+(?:\s+(?:to|about|for|from|with|at|on|upon|into|off|through|under|over|inside|behind)\b)?)", s)
+            if m:
+                act_c = m.group(1).strip()
+                if act_c and act_c[0].isdigit():
+                    custom_acts[act_c] = "one thing"
+
+        # Specific compound and special actions found in rules
+        for special_act, arity in [
+            ("asking for help", "nothing"),
+            ("turning on tutorial mode", "nothing"),
+            ("finding critical facts", "nothing"),
+            ("swearing mildly", "nothing"),
+            ("swearing obscenely", "nothing"),
+            ("going nowhere", "nothing"),
+            ("going home", "nothing"),
+            ("going onward to", "one thing"),
+        ]:
+            if any(special_act in s.lower() for _, s in self.story.rule_strings):
+                custom_acts[special_act] = arity
+
+        # Remove any action names that are actually entities, actors, or grammar keywords
+        entity_names_lower = {t.lower() for t in model.things}
+        for act in list(custom_acts.keys()):
+            if (act in entity_names_lower and not act.endswith("ing")) or act in ("trying", "listing", "someone", "actor", "person", "the", "a", "an", "reading", "doing"):
+                del custom_acts[act]
+
+        # Restore explicit single-word actions if used directly in rules
+        for act in explicit_rule_actions:
+            if act not in STANDARD_ACTIONS and act not in custom_acts and act not in ("reading", "doing"):
+                if act.endswith("ing") or act not in entity_names_lower:
+                    if act not in ("trying", "listing", "someone", "actor", "person", "the", "a", "an", "reading", "doing"):
+                        custom_acts[act] = "nothing"
+
+        # Remove single-word action if prepositional or compound variant exists (unless explicitly targeted in grammar)
+        for act in list(custom_acts.keys()):
+            if " " in act:
+                base = act.split()[0]
+                if base in custom_acts and not any(t == base for _, t, _ in self.story.grammar_directives):
+                    del custom_acts[base]
+
+        # Reconcile truncated symbol table action names with rule headings
+        for pos, s in self.story.rule_strings:
+            m = re.match(r"(?:Instead of|Before|After|Check|Carry out|Report)\s+(?:trying\s+)?([a-zA-Z0-9_\-]+(?:\s+(?:it\s+about\s+the\s+[a-zA-Z0-9_\-]+|it\s+about|it\s+for|it\s+to|to|about|for|from|with|at|on|upon|into|off|through|under|over|inside|behind)\b)?)", s)
+            if m:
+                full_act = m.group(1).lower().strip()
+                for cand in list(custom_acts.keys()):
+                    if cand != full_act and full_act.startswith(cand) and cand not in explicit_rule_actions:
+                        orig_arity = custom_acts.pop(cand)
+                        if full_act not in custom_acts:
+                            custom_acts[full_act] = orig_arity
+                        elif orig_arity != "nothing" and custom_acts[full_act] == "nothing":
+                            custom_acts[full_act] = orig_arity
+                        for u in model.understand_directives:
+                            if u.target.lower() == cand.lower():
+                                u.target = full_act
+
+        # Arity refinement for topic actions and visible thing actions
+        for act in list(custom_acts.keys()):
+            base = act.split()[0]
+            if any(re.search(rf"\b{re.escape(base)}\s+\"[^\"]+\"", s, re.IGNORECASE) for _, s in self.story.rule_strings):
+                if " " in act:
+                    custom_acts[act] = "one topic and one thing"
+                else:
+                    custom_acts[act] = "one topic"
+            elif any(re.search(rf"\b{re.escape(act)}\s+(?:a\s+)?topic\b", s, re.IGNORECASE) for _, s in self.story.rule_strings):
+                custom_acts[act] = "one topic"
+            elif any(re.search(rf"\b{re.escape(act)}\s+the\s+current\b", s, re.IGNORECASE) for _, s in self.story.rule_strings):
+                custom_acts[act] = "one visible thing"
+            elif any(re.search(rf"\b{re.escape(act)}\s+(?:the\s+|a\s+|an\s+)?([A-Z][a-zA-Z0-9_\-\'\s]+)", s) for _, s in self.story.rule_strings):
+                for _, s in self.story.rule_strings:
+                    m = re.search(rf"\b{re.escape(act)}\s+(?:the\s+|a\s+|an\s+)?([A-Z][a-zA-Z0-9_\-\'\s]+)", s)
+                    if m:
+                        cand = m.group(1).split()[0].lower()
+                        if any(cand == r.lower() or r.lower().startswith(cand) for r in model.rooms):
+                            custom_acts[act] = "one visible thing"
+                            break
+
+        if model.custom_quips:
+            custom_acts["quipping"] = "nothing"
+        if "listing" in custom_acts:
+            del custom_acts["listing"]
+
+        # Reconcile custom action arity from grammar directives
+        target_max_args = {}
+        target_has_text = set()
+        for phrase, raw_target, cond in self.story.grammar_directives:
+            target = raw_target
+            for cand in custom_acts:
+                if cand.startswith(raw_target) or raw_target.startswith(cand):
+                    target = cand
+                    break
+            if target in custom_acts:
+                num_args = len(re.findall(r"\[.*?\]", phrase))
+                target_max_args[target] = max(target_max_args.get(target, 0), num_args)
+                if "[text]" in phrase.lower():
+                    target_has_text.add(target)
+
+        # Collect actions that are used with an argument in rule headings
+        actions_with_rule_args = set()
+        for pos, s in self.story.rule_strings:
+            for act in custom_acts:
+                if re.match(
+                    rf"^(?:Instead of|Before|After|Check|Carry out|Report)\s+(?:trying\s+)?{re.escape(act)}\s+(?:the\s+|a\s+|an\s+|some\s+|someone\b|something\b|[A-Z])",
+                    s,
+                    re.IGNORECASE,
+                ):
+                    actions_with_rule_args.add(act.lower())
+
+        story_arities = getattr(self.story, "action_arities", {})
+        for target, max_args in target_max_args.items():
+            if target in story_arities:
+                custom_acts[target] = story_arities[target]
+                continue
+            if max_args == 0:
+                if target not in actions_with_rule_args and custom_acts[target] not in ("one topic", "one topic and one thing"):
+                    custom_acts[target] = "nothing"
+            elif max_args == 1:
+                if target in target_has_text:
+                    custom_acts[target] = "one topic"
+                elif custom_acts[target] not in ("one topic", "one topic and one thing") and " and one " not in custom_acts[target]:
+                    custom_acts[target] = "one thing"
+            elif max_args >= 2:
+                if target in target_has_text:
+                    custom_acts[target] = "one topic and one thing"
+                elif custom_acts[target] != "one topic and one thing" and " and one " not in custom_acts[target]:
+                    custom_acts[target] = "two things"
+
+        model.custom_actions = sorted(custom_acts.items())
+
+
+        # 19. Synthesize missing rooms referenced in rules
+        regions_lower = {reg.lower() for reg in model.regions}
+        all_kinds_lower = {k[0].lower() for k in model.custom_kinds} | {"room", "labyrinth room", "marsh room", "shoreline room"}
+
+        def _add_or_upgrade_room(clean_r: str) -> None:
+            if is_zcode and model.rooms:
+                return
+            if not clean_r or clean_r in ["the", "a", "an", "here", "room", "location", "it", "them"] or clean_r in {t.lower() for t in model.things} or clean_r in regions_lower or clean_r in STANDARD_ADJS or clean_r in all_kinds_lower:
+                return
+            words = clean_r.split()
+            if len(words) > 5 or any(w in ["is", "was", "are", "were", "closed", "open", "locked"] for w in words):
+                return
+            for existing_rm in list(model.rooms.keys()):
+                ex_low = existing_rm.lower()
+                if clean_r.lower() == ex_low:
+                    return
+                if clean_r.lower() == f"{ex_low} room" or clean_r.lower().startswith(ex_low + " ") or (len(ex_low) >= 7 and clean_r.lower().startswith(ex_low)):
+                    if len(clean_r) > len(existing_rm):
+                        rm_obj = model.rooms.pop(existing_rm)
+                        rm_obj.name = clean_r
+                        model.rooms[clean_r] = rm_obj
+                        if model.player and model.player.start_location == existing_rm:
+                            model.player.start_location = clean_r
+                        for d in model.doors.values():
+                            if d.room_a == existing_rm:
+                                d.room_a = clean_r
+                            if d.room_b == existing_rm:
+                                d.room_b = clean_r
+                        for ro in model.rooms.values():
+                            for edir, edest in list(ro.exits.items()):
+                                if edest == existing_rm:
+                                    ro.exits[edir] = clean_r
+                        for th in model.things.values():
+                            if th.location == existing_rm:
+                                th.location = clean_r
+                    return
+            model.rooms[clean_r] = Room(name=clean_r)
+            for t_name in list(model.things.keys()):
+                if t_name.lower() == clean_r.lower():
+                    del model.things[t_name]
+
+        for pos, s in self.story.rule_strings:
+            for m in re.finditer(r"\bplayer is in\s+([a-zA-Z0-9_\-\'\s]+)", s):
+                raw = m.group(1).strip()
+                r = re.split(r"\b(?:when|while|for|if|and|or|with)\b|:|,|\.|\(", raw)[0].strip()
+                clean_r = r.lower()
+                if clean_r.startswith(("the ", "a ", "an ")):
+                    clean_r = clean_r.split(" ", 1)[1]
+                _add_or_upgrade_room(clean_r)
+
+            for m in re.finditer(r"\bgoing\s+(?:[a-zA-Z_\-]+\s+)?(?:to|from)\s+([a-zA-Z0-9_\-\'\s]+)", s):
+                raw = m.group(1).strip()
+                r = re.split(r"\b(?:when|while|for|if|and|or|with|from|to)\b|:|,|\.|\(", raw)[0].strip()
+                is_indefinite = r.lower().startswith(("a ", "an "))
+                clean_r = r.lower()
+                if clean_r.startswith(("the ", "a ", "an ")):
+                    clean_r = clean_r.split(" ", 1)[1]
+                if is_indefinite and any(clean_r == k or clean_r.endswith(" " + k) for k in all_kinds_lower):
+                    continue
+                _add_or_upgrade_room(clean_r)
+
+            for m in re.finditer(r"\bfrom\s+the\s+([A-Z][a-zA-Z0-9_\-\'\s]+)", s):
+                raw = m.group(1).strip()
+                r = re.split(r"\b(?:when|while|for|if|and|or|with)\b|:|,|\.|\(", raw)[0].strip()
+                clean_r = r.lower()
+                _add_or_upgrade_room(clean_r)
+
+            for m in re.finditer(r"\bin\s+(?:the\s+)?([A-Za-z0-9_\-\'\s]+?\broom\b)", s):
+                raw = m.group(1).strip()
+                r = re.split(r"\b(?:when|while|for|if|and|or|with)\b|:|,|\.|\(", raw)[0].strip()
+                clean_r = r.lower()
+                if clean_r not in ("a dark room", "a lit room", "a visited room", "an unvisited room", "a room", "the room", "dark room", "lit room", "visited room", "unvisited room"):
+                    _add_or_upgrade_room(clean_r)
+
+            for m in re.finditer(r"\bgoing\s+(?:up|down|north|south|east|west|northeast|northwest|southeast|southwest|in|out|inside|outside)\s+in\s+(?:the\s+)?([A-Z][a-zA-Z0-9_\-\'\s]+)", s):
+                raw = m.group(1).strip()
+                r = re.split(r"\b(?:when|while|for|if|and|or|with)\b|:|,|\.|\(", raw)[0].strip()
+                clean_r = r.lower()
+                _add_or_upgrade_room(clean_r)
+
+            for m in re.finditer(r"\bthe\s+([a-zA-Z0-9_\-]+)\s+door\b", s, re.IGNORECASE):
+                cand_door = f"{m.group(1).lower()} door"
+                if cand_door not in ("closed door", "open door", "locked door", "unlocked door"):
+                    if not any(cand_door == d.lower() or cand_door.replace("-", " ") in d.lower().replace("-", " ") or d.lower().replace("-", " ") in cand_door.replace("-", " ") for d in model.doors):
+                        model.doors[cand_door] = Door(name=cand_door)
+                        for t_name in list(model.things.keys()):
+                            if t_name.lower() == cand_door:
+                                del model.things[t_name]
+
+            for m in re.finditer(r"\bgoing through\s+(?:the\s+|a\s+|an\s+)?([a-zA-Z0-9_\-\'\s]+)", s):
+                raw = m.group(1).strip()
+                d_name = re.split(r"\b(?:when|while|for|if|and|or|with|during|where)\b|:|,|\.|\(", raw)[0].strip()
+                if d_name:
+                    clean_d = d_name.lower()
+                    if clean_d.startswith(("the ", "a ", "an ")):
+                        clean_d = clean_d.split(" ", 1)[1]
+                    if clean_d in ("door", "doors", "closed door", "open door", "locked door", "unlocked door") or (clean_d.endswith(" door") and clean_d.split()[0] in ("closed", "open", "locked", "unlocked")):
+                        continue
+                    if not any(clean_d == d.lower() or clean_d.replace("-", " ") in d.lower().replace("-", " ") or d.lower().replace("-", " ") in clean_d.replace("-", " ") for d in model.doors):
+                        model.doors[d_name] = Door(name=d_name)
+                    for t_name in list(model.things.keys()):
+                        if t_name.lower() == clean_d:
+                            del model.things[t_name]
+
+            # Location clauses like "Instead of swimming in the Deep Pool Environs"
+            for m in re.finditer(r"\b(?:in|into)\s+the\s+([A-Z][a-zA-Z0-9_\-\'\s]+)", s):
+                raw = m.group(1).strip()
+                r = re.split(r"\b(?:when|while|for|if|and|or|in the presence)\b|:|,|\.", raw)[0].strip()
+                clean_r = r.strip()
+                clean_r_low = clean_r.lower()
+                things_lower = {t.lower() for t in model.things}
+                rooms_lower = {rm.lower() for rm in model.rooms}
+                doors_lower = {d.lower() for d in model.doors}
+                regions_lower = {reg.lower() for reg in model.regions}
+                all_kinds_lower = {k[0].lower() for k in model.custom_kinds} | {"room", "labyrinth room", "marsh room", "shoreline room"}
+                if (
+                    clean_r_low
+                    and not clean_r_low.startswith("table of")
+                    and clean_r_low not in ["the", "a", "an", "here", "room", "location", "it", "them", "presence"]
+                    and clean_r_low not in rooms_lower
+                    and clean_r_low not in things_lower
+                    and clean_r_low not in doors_lower
+                    and clean_r_low not in regions_lower
+                    and clean_r_low not in STANDARD_ADJS
+                    and clean_r_low not in all_kinds_lower
+                ):
+                    words = clean_r_low.split()
+                    if 1 <= len(words) <= 5 and not any(w in ["is", "was", "are", "were", "closed", "open", "locked", "presence"] for w in words):
+                        model.rooms[clean_r] = Room(name=clean_r)
+
+            for m in re.finditer(r"\blocation is\s+(?:the\s+)?([a-zA-Z0-9_\-\'\s]+)", s):
+                raw = m.group(1).strip()
+                r = re.split(r"\b(?:when|while|for|if|and|or|during)\b|:|,|\.", raw)[0].strip()
+                clean_r = r.lower()
+                if clean_r.startswith(("the ", "a ", "an ")):
+                    clean_r = clean_r.split(" ", 1)[1]
+                things_lower = {t.lower() for t in model.things}
+                rooms_lower = {rm.lower() for rm in model.rooms}
+                all_kinds_lower = {k[0].lower() for k in model.custom_kinds} | {"room", "labyrinth room", "marsh room", "shoreline room"}
+                if clean_r not in all_kinds_lower and clean_r not in rooms_lower and clean_r not in things_lower and clean_r not in regions_lower:
+                    words = clean_r.split()
+                    if 1 <= len(words) <= 5 and not any(w in ["is", "was", "are", "were", "closed", "open", "locked"] for w in words):
+                        model.rooms[clean_r] = Room(name=clean_r)
+
+        # 20. Synthesize missing things referenced in rules
+        kinds_lower = {k[0].lower() for k in model.custom_kinds}
+        I7_KINDS = {
+            "thing", "things", "door", "doors", "room", "rooms", "container", "containers",
+            "supporter", "supporters", "person", "persons", "people", "man", "men",
+            "woman", "women", "animal", "animals", "backdrop", "backdrops", "device", "devices",
+            "vehicle", "vehicles", "region", "regions", "direction", "directions", "quip", "quips",
+            "object", "objects", "item", "items"
+        }
+        all_dict_words = {w.lower() for o in getattr(self.story, "objects", []) for w in getattr(o, "dict_words", [])}
+        either_or_prefixes = tuple(f"{p.lower()} " for p in model.either_or_properties) + tuple(f"{c.lower()} " for c in self.story.custom_attributes.values())
+        standard_meta_nouns = {"inventory", "command", "score", "turns", "wait", "look", "rules", "objects", "transcript", "room", "thing", "fixed", "present", "absent", "location"}
+        for pos, s in self.story.rule_strings:
+            for pat in [
+                r"\b(?:taking or pushing or pulling or turning|switching on or switching off|switching off or switching on|opening or closing|closing or opening|locking or unlocking|unlocking or locking|pushing or pulling|pulling or pushing|pushing or turning|turning or pushing|taking or pushing|eating or drinking|switching on|switching off|taking off|hinting about|looking toward|looking under|taking|examining|giving|climbing|using|opening|closing|locking|unlocking|touching|dropping|putting|inserting|removing|searching|wearing|fitting|eating|drinking|tasting|consuming|smelling|burning|attacking|rubbing|pulling|pushing|turning|entering|filling|consulting|scrying|reading|blowing|switching|mentioning)\s+(?:the\s+|a\s+|an\s+|some\s+)?([a-zA-Z0-9_\-\'\s]+)",
+                r"\bto try\s+(?:consuming|drinking|eating|taking|examining|touching|kissing|rubbing)\s+(?:the\s+|a\s+|an\s+|some\s+)?([a-zA-Z0-9_\-\'\s]+)",
+                r"\bin the presence of\s+(?:the\s+|a\s+|an\s+|some\s+)?([a-zA-Z0-9_\-\'\s]+)",
+                r"\b(?:with|to|into|on)\s+(?:the\s+|a\s+|an\s+|some\s+)?([a-zA-Z0-9_\-\'\s]+)",
+                r"\bthe\s+current\s+[a-zA-Z0-9_\-]+\s+is\s+([a-zA-Z0-9_\-\'\s]+)"
+            ]:
+                for m in re.finditer(pat, s):
+                    raw = m.group(1).strip()
+                    raw_clean = raw.split('"')[0].strip()
+                    item = re.split(r"\b(?:when|while|during|where|for|if|and|or|with|to|into|on|from|in|by|at|that|about|which|who|whom|through|listed)\b|:|,|\.", raw_clean)[0].strip()
+                    if item.lower().startswith(("the ", "a ", "an ", "some ")):
+                        item = item.split(" ", 1)[1]
+                    if item.lower().startswith("trying "):
+                        item = item[7:].strip()
+                    if (
+                        any(item.lower().startswith(p) for p in ("under ", "behind ", "inside ", "outside ", "part of ", "trying ", "try ", "not ", "something", "someone", "anything", "everything", "nothing", "scope"))
+                        or any(item.lower().endswith(p) for p in (" something", " someone", " nothing", " anything", " everything", " worn", " held", " carried", " enclosed", " touched", " scope"))
+                        or " to try " in raw_clean.lower()
+                        or "asking someone to try" in raw_clean.lower()
+                    ):
+                        continue
+                    item_clean_low = item.lower()
+                    if item_clean_low.startswith("the "):
+                        item_clean_low = item_clean_low[4:]
+                    if item_clean_low.startswith(("try ", "trying ", "ask ", "asking ", "say ", "saying ", "tell ", "telling ", "answer ", "answering ", "swear ", "swearing ", "do ", "doing ")):
+                        continue
+                    # Skip if item is already a multi-word suffix/substring of an existing thing or vice versa
+                    if any(item_clean_low in t.lower().split() or item_clean_low in t.lower() for t in model.things):
+                        continue
+                    words = item_clean_low.split()
+                    if not words:
+                        continue
+                    if words[-1] in I7_KINDS or words[-1] in kinds_lower:
+                        if "'s " not in item and (len(words) > 1 or words[-1] in ("thing", "things", "item", "items", "door", "room", "direction")):
+                            continue
+                    if any(item_clean_low.startswith(p) for p in ("closed ", "open ", "locked ", "unlocked ", "dark ", "lit ", "lighted ", "empty ", "other than ", "trying ", "part of ", "carried by ", "worn by ", "such as ")):
+                        continue
+                    if any(item_clean_low.startswith(p) for p in either_or_prefixes):
+                        continue
+                    if item_clean_low in standard_meta_nouns:
+                        continue
+                    if item_clean_low.endswith("ing") or item_clean_low in STANDARD_ACTIONS:
+                        continue
+                    if any(item_clean_low == (r[4:].lower() if r.lower().startswith("the ") else r.lower()) for r in model.rooms):
+                        continue
+                    rooms_lower = {r.lower() for r in model.rooms}
+                    things_lower = {t.lower() for t in model.things}
+                    doors_lower = {d.lower() for d in model.doors}
+                    regions_lower = {reg.lower() for reg in model.regions}
+                    if (
+                        item and len(words) <= 4
+                        and item.lower() not in ["it", "them", "nothing", "something", "someone", "anything", "everything", "yourself", "player", "storage"]
+                        and item.lower() not in BUILTIN_NAMES
+                        and item.lower() not in things_lower
+                        and item.lower() not in kinds_lower
+                        and item.lower() not in rooms_lower
+                        and item.lower() not in doors_lower
+                        and item.lower() not in regions_lower
+                        and item_clean_low not in regions_lower
+                        and item.lower() not in all_kov_values
+                        and not any(item_clean_low == (reg[4:].lower() if reg.lower().startswith("the ") else reg.lower()) for reg in regions_lower)
+                        and item.lower() not in {p.lower() for p in model.either_or_properties}
+                        and not any(r == item.lower() or r.replace("-", " ") == item.lower().replace("-", " ") for r in rooms_lower)
+                        and not any(d == item.lower() or d.replace("-", " ") == item.lower().replace("-", " ") or item.lower() in d for d in doors_lower)
+                        and not any(item.lower() == a[0].lower() or a[0].lower().endswith(" " + item.lower()) for a in model.custom_actions)
+                        and not any(item.lower() == d for d in STANDARD_DIRECTIONS)
+                        and not item.lower().endswith(" room")
+                        and item.split()[0].lower() not in {p.lower() for p in model.either_or_properties} | {"ruined", "whole", "snoring", "silent", "lit", "unlit"}
+                    ):
+                        matched_verb = m.group(0).split()[0].lower()
+                        if "switch" in matched_verb:
+                            kind = "device"
+                        elif "on " in s and (f"on the {item}" in s or f"on {item}" in s):
+                            kind = "supporter"
+                        else:
+                            kind = "thing"
+                        is_proper = not raw.lower().startswith(("the ", "a ", "an ", "some ")) and not item.lower().startswith(("the ", "a ", "an ", "some "))
+                        model.things[item] = Thing(name=item, kind=kind, is_proper_named=is_proper)
+
+        # 21. Extract author-defined tables
+        try:
+            raw = getattr(self.story, "raw_data", b"")
+            if len(raw) > 64 and raw[0] in (3, 4, 5, 6, 7, 8):
+                from uninform.tables import extract_tables_from_zcode
+                model.tables = extract_tables_from_zcode(self.story)
+            else:
+                from uninform.tables import extract_tables_from_glulx
+                model.tables = extract_tables_from_glulx(self.story)
+        except Exception:
+            pass
+
+        # Reconcile table column names from rule references like "a display listed in the Table of Archivist Reactions"
+        for pos, s in self.story.rule_strings:
+            for m in re.finditer(r"\b(?:a|an)\s+([a-zA-Z0-9_\-]+)\s+(?:listed\s+in|in)\s+(?:the\s+)?(Table\s+of\s+[a-zA-Z0-9_\-\s]+)", s, re.IGNORECASE):
+                col_name = m.group(1).strip().lower()
+                raw_tbl = m.group(2).strip()
+                tbl_name = re.split(r"\b(?:to|about|for|from|with|at|when|while|if)\b|:|,|\.", raw_tbl)[0].strip()
+                matched_tbl = None
+                for tbl in model.tables:
+                    if tbl.name.lower() == tbl_name.lower():
+                        matched_tbl = tbl
+                        break
+                if not matched_tbl:
+                    col_type = "topic" if col_name == "topic" else ("a thing" if col_name == "display" else "text")
+                    val = '"something"' if col_type in ("topic", "text") else "the player"
+                    matched_tbl = Table(name=tbl_name, columns=[TableColumn(name=col_name, col_type=col_type, values=[val])])
+                    model.tables.append(matched_tbl)
+                if matched_tbl.columns:
+                    matched_tbl.columns[0].name = col_name
+                    if col_name == "topic":
+                        matched_tbl.columns[0].col_type = "topic"
+                        matched_tbl.columns[0].values = [f'"topic-{i+1}"' if not str(v).startswith('"') else v for i, v in enumerate(matched_tbl.columns[0].values)]
+                    elif col_name == "display":
+                        matched_tbl.columns[0].col_type = "a thing"
+                        matched_tbl.columns[0].values = [str(v).strip('"') for v in matched_tbl.columns[0].values]
+
+        # 21b. Extract custom relations from Rel_Record structures in RAM
+        if is_zcode and self.story.raw_data:
+            raw_b = self.story.raw_data
+            rel_sig = b"\x05\x0d\x00\x1e\x7f\xff\xff\xff\xff\xff"
+            r_pos = 0
+            rel_idx = 0
+            while True:
+                r_pos = raw_b.find(rel_sig, r_pos)
+                if r_pos == -1 or r_pos + 22 > len(raw_b):
+                    break
+                if rel_idx >= 17:  # After the 17 built-in Standard Rules relations
+                    name_p = struct.unpack(">H", raw_b[r_pos+10:r_pos+12])[0]
+                    data_addr = struct.unpack(">H", raw_b[r_pos+14:r_pos+16])[0]
+                    decl_p = struct.unpack(">H", raw_b[r_pos+20:r_pos+22])[0]
+                    rel_name = self.story.all_strings.get(name_p * scale, "")
+                    decl_str = self.story.all_strings.get(decl_p * scale, "")
+                    edges: List[Tuple[str, str]] = []
+                    if 0 < data_addr < 256:
+                        for o in self.story.objects:
+                            if data_addr in o.properties and o.properties[data_addr].words:
+                                rhs_id = o.properties[data_addr].words[0]
+                                if rhs_id in self.objects_by_addr:
+                                    rhs_name = self.objects_by_addr[rhs_id].short_name or self.objects_by_addr[rhs_id].hardware_name
+                                    lhs_name = o.short_name or o.hardware_name
+                                    if lhs_name and rhs_name and rhs_name.lower() != "blank":
+                                        edges.append((lhs_name, rhs_name))
+                    elif data_addr >= 256 and data_addr + 14 < len(raw_b):
+                        ik_prop = struct.unpack(">H", raw_b[data_addr:data_addr+2])[0]
+                        ik2_prop = struct.unpack(">H", raw_b[data_addr+2:data_addr+4])[0]
+                        dom1 = struct.unpack(">H", raw_b[data_addr+4:data_addr+6])[0]
+                        dom2 = struct.unpack(">H", raw_b[data_addr+6:data_addr+8])[0]
+                        idx1_to_obj = {}
+                        idx2_to_obj = {}
+                        for o in self.story.objects:
+                            if ik_prop in o.properties and o.properties[ik_prop].words:
+                                idx1_to_obj[o.properties[ik_prop].words[0]] = o.short_name or o.hardware_name
+                            if ik2_prop in o.properties and o.properties[ik2_prop].words:
+                                idx2_to_obj[o.properties[ik2_prop].words[0]] = o.short_name or o.hardware_name
+                        is_sym = "each other" in decl_str.lower()
+                        for i1 in range(dom1):
+                            for i2 in range((i1 + 1) if is_sym else 0, dom2):
+                                bit_num = i1 * dom2 + i2
+                                w_off = data_addr + 16 + (bit_num // 16) * 2
+                                if w_off + 2 <= len(raw_b):
+                                    w_val = struct.unpack(">H", raw_b[w_off:w_off+2])[0]
+                                    if w_val & (1 << (bit_num % 16)):
+                                        if i1 in idx1_to_obj and i2 in idx2_to_obj:
+                                            l_n = "the player" if idx1_to_obj[i1] == "yourself" else idx1_to_obj[i1]
+                                            r_n = "the player" if idx2_to_obj[i2] == "yourself" else idx2_to_obj[i2]
+                                            edges.append((l_n, r_n))
+                    if decl_str:
+                        model.custom_relations.append((rel_name, decl_str, edges))
+                rel_idx += 1
+                r_pos += 22
+
+        # Rules extraction with fully populated domain model
+        model.rules = self._extract_rules(model)
+
+        # Extract SceneQuestions triggers and helper decision phrases in Z-code stories
+        if is_zcode and self.story.raw_data:
+            try:
+                z_lifter = ZCodeLifter(self.story, model)
+                sc_triggers, sc_phrases = z_lifter.extract_scene_triggers()
+                model.scene_triggers = sc_triggers
+                for scp in sc_phrases:
+                    if scp not in model.condition_phrases:
+                        model.condition_phrases.append(scp)
+                for apb in getattr(z_lifter, "author_phrase_blocks", []):
+                    if apb not in model.condition_phrases:
+                        model.condition_phrases.append(apb)
+                for adef in getattr(z_lifter, "author_definitions", []):
+                    if adef not in model.condition_phrases:
+                        model.condition_phrases.append(adef)
+                # Upgrade dynamic tag == 0x0061 text properties on rooms and things (description, initial_appearance, printed_name)
+                raw_b = self.story.raw_data
+                for r_obj in raw_rooms:
+                    r_key = room_rename_map.get(_clean_entity_name(r_obj.short_name, r_obj.obj_index), _clean_entity_name(r_obj.short_name, r_obj.obj_index))
+                    if r_key in model.rooms:
+                        for pid, attr_f in ((10, "description"), (21, "printed_name")):
+                            if pid in r_obj.properties and r_obj.properties[pid].words:
+                                w_p = r_obj.properties[pid].words[0]
+                                if 0 < w_p < len(raw_b) - 4:
+                                    tag_w, ptr_w = struct.unpack(">HH", raw_b[w_p:w_p+4])
+                                    if tag_w == 0x0061 and self.story.ramstart <= ptr_w * scale < len(raw_b):
+                                        l_res = z_lifter.lift_rule(f"{r_key}_p{pid}", ptr_w * scale)
+                                        if l_res and l_res.body_text:
+                                            setattr(model.rooms[r_key], attr_f, l_res.body_text)
+                model.custom_text_props = []
+                # Dynamically discover custom text properties from Z-machine #identifiers_table (anchored on description=10, initial=14)
+                custom_tp_map: Dict[int, str] = {}
+                desc_addrs = [a for a, s in self.story.all_strings.items() if s == "description"]
+                init_addrs = [a for a, s in self.story.all_strings.items() if s == "initial"]
+                prop_base = None
+                for da in desc_addrs:
+                    pk_d = struct.pack(">H", da // scale)
+                    p_scan = 0
+                    while True:
+                        p_scan = raw_b.find(pk_d, p_scan)
+                        if p_scan == -1:
+                            break
+                        if p_scan + 8 < len(raw_b):
+                            w_init = struct.unpack(">H", raw_b[p_scan+8:p_scan+10])[0] * scale
+                            if w_init in init_addrs:
+                                prop_base = p_scan - 2 * 10
+                                break
+                        p_scan += 1
+                    if prop_base is not None:
+                        break
+                if prop_base is not None:
+                    for pid_c in range(64, 128):
+                        off_c = prop_base + 2 * pid_c
+                        if off_c + 2 <= len(raw_b):
+                            s_a = struct.unpack(">H", raw_b[off_c:off_c+2])[0] * scale
+                            s_v = self.story.all_strings.get(s_a)
+                            if s_v and re.match(r"^p\d+_", s_v) and not any(k in s_v for k in ("recurring", "adaptive_text", "opposite", "relation_stor")):
+                                clean_p = re.sub(r"^p\d+_", "", s_v).replace("_", " ").strip()
+                                custom_tp_map[pid_c] = clean_p
+                self.story.custom_text_prop_names = custom_tp_map
+                # Emit declarations & defaults for discovered custom text properties
+                tp_defaults: Dict[int, str] = {}
+                for pid_c, p_label in sorted(custom_tp_map.items()):
+                    # Check class/default object properties first
+                    def_val_c = None
+                    owner_kind = "thing"
+                    for obj_c in self.story.objects:
+                        if pid_c in obj_c.properties and obj_c.properties[pid_c].words:
+                            sn_c = (obj_c.short_name or "")
+                            if sn_c.startswith("K") and "_" in sn_c:
+                                k_nm = sn_c.split("_", 1)[1].replace("_", " ").lower()
+                                w_c = obj_c.properties[pid_c].words[0]
+                                if 0 < w_c < len(raw_b) - 4:
+                                    tw_c, pw_c = struct.unpack(">HH", raw_b[w_c:w_c+4])
+                                    if tw_c == 0x0061 and self.story.ramstart <= pw_c * scale < len(raw_b):
+                                        lr_c = z_lifter.lift_rule(f"{k_nm}_p{pid_c}", pw_c * scale)
+                                        v_c = lr_c.body_text if lr_c else None
+                                    else:
+                                        v_c = z_lifter.resolve_string_block(w_c)
+                                    if v_c:
+                                        def_val_c = v_c
+                                        owner_kind = k_nm
+                                        break
+                    if def_val_c:
+                        tp_defaults[pid_c] = def_val_c
+                        model.custom_text_props.append(f'A {owner_kind} has some text called {p_label}. The {p_label} of a {owner_kind} is usually "{def_val_c}".')
+                has_custom_tp = bool(custom_tp_map)
+                for t_obj in raw_things:
+                    if t_obj.addr not in things_dict:
+                        continue
+                    th_m = things_dict[t_obj.addr]
+                    for pid, attr_f in ((10, "description"), (14, "initial_appearance")):
+                        if pid in t_obj.properties and t_obj.properties[pid].words:
+                            w_p = t_obj.properties[pid].words[0]
+                            if 0 < w_p < len(raw_b) - 4:
+                                tag_w, ptr_w = struct.unpack(">HH", raw_b[w_p:w_p+4])
+                                if tag_w == 0x0061 and self.story.ramstart <= ptr_w * scale < len(raw_b):
+                                    l_res = z_lifter.lift_rule(f"{th_m.name}_p{pid}", ptr_w * scale)
+                                    if l_res and l_res.body_text:
+                                        setattr(th_m, attr_f, l_res.body_text)
+                                elif tag_w == 0x0023 and pid == 14:
+                                    val_s = z_lifter.resolve_string_block(w_p)
+                                    if val_s:
+                                        setattr(th_m, attr_f, val_s)
+                    if has_custom_tp:
+                        for pid, p_label in sorted(custom_tp_map.items()):
+                            def_val = tp_defaults.get(pid)
+                            if pid in t_obj.properties and t_obj.properties[pid].words:
+                                w_p = t_obj.properties[pid].words[0]
+                                val_s = z_lifter.resolve_string_block(w_p)
+                                if val_s and val_s != def_val:
+                                    model.custom_text_props.append(f'The {p_label} of {th_m.name} is "{val_s}".')
+                if player_obj and has_custom_tp:
+                    for pid, p_label in sorted(custom_tp_map.items()):
+                        def_val = tp_defaults.get(pid)
+                        if pid in player_obj.properties and player_obj.properties[pid].words:
+                            p_val = z_lifter.resolve_string_block(player_obj.properties[pid].words[0])
+                            if p_val and p_val != def_val:
+                                model.custom_text_props.append(f'The {p_label} of the player is "{p_val}".')
+                # Check Global_Vars slot 3 (initial time of day) at gv_base + 6
+                g_addr = struct.unpack(">H", raw_b[12:14])[0]
+                gv_hdr = struct.pack(">HHH", player_obj.addr if player_obj else 44, 0, raw_rooms[0].addr if raw_rooms else 49)
+                gv_pos = raw_b.find(gv_hdr, g_addr)
+                if gv_pos != -1 and gv_pos + 8 <= len(raw_b):
+                    t_mins = struct.unpack(">H", raw_b[gv_pos + 6 : gv_pos + 8])[0]
+                    if 0 < t_mins < 1440 and t_mins != 540:
+                        hr24, mn = divmod(t_mins, 60)
+                        ampm = "AM" if hr24 < 12 else "PM"
+                        hr12 = hr24 % 12 or 12
+                        model.initial_time_of_day = f"{hr12}:{mn:02d} {ampm}"
+            except Exception:
+                pass
+
+        # Filter out 'when <action> <noun>' and relation clauses from condition_phrases
+        known_act_First = {a[0].lower().split()[0] for a in model.custom_actions} | {sa.lower().split()[0] for sa in STANDARD_ACTIONS}
+        rel_verbs = {"affects", "protects", "resembles", "mentions", "underlies", "suggests"}
+        model.condition_phrases = [
+            cp for cp in model.condition_phrases
+            if cp.startswith(("To ", "Definition:"))
+            or cp.endswith(" is speech.")
+            or (cp.split()[0].lower() not in known_act_First and not any(rv in cp.lower().split() for rv in rel_verbs))
+        ]
+
+        # Dynamic variable discovery from lifted rule mutations
+        known_vars = {v[0].lower() for v in model.variables}
+        for r in model.rules:
+            all_lines = list(r.code_actions) + (r.multiline_body or [])
+            for line in all_lines:
+                m_tbl = re.search(r"\bnow\s+([a-zA-Z0-9_\-\s]+?)\s+is\s+(Table\s+of\s+[a-zA-Z0-9_\-]+)", line)
+                if m_tbl:
+                    v_name = m_tbl.group(1).strip()
+                    if v_name.lower().startswith("the "):
+                        v_name = v_name[4:].strip()
+                    if v_name.lower() not in known_vars:
+                        model.variables.append((v_name, "table-name that varies", ""))
+                        known_vars.add(v_name.lower())
+                m_subj = re.search(r"\bnow\s+(?:the\s+)?(target\s+subject|last\s+subject)\s+is\b", line)
+                if m_subj:
+                    v_name = m_subj.group(1).strip()
+                    if v_name.lower() not in known_vars:
+                        model.variables.append((v_name, "thing that varies", "nothing"))
+                        known_vars.add(v_name.lower())
+                m_txt = re.search(r'\bnow\s+(?:the\s+)?(current\s+action)\s+is\s+"', line)
+                if m_txt:
+                    v_name = m_txt.group(1).strip()
+                    if v_name.lower() not in known_vars:
+                        model.variables.append((v_name, "text that varies", '""'))
+                        known_vars.add(v_name.lower())
+                m_inc = re.search(r"\bincrease\s+([a-zA-Z0-9_\-]+)\s+by\s+1\b", line)
+                if m_inc:
+                    v_name = m_inc.group(1).strip()
+                    if v_name.lower() not in known_vars:
+                        model.variables.append((v_name, "number that varies", "0"))
+                        known_vars.add(v_name.lower())
+
+        # Resolve initial values of Global_Vars in Z-code RAM (slots 10..14)
+        if is_zcode and self.story.raw_data:
+            raw_b = self.story.raw_data
+            # Find Global_Vars base address from cf 1f <gv_hi> <gv_lo> 0a
+            m_gv = re.search(b"\xcf\x1f([\x00-\xff]{2})\x0a", raw_b[self.story.ramstart:])
+            if m_gv:
+                gv_base = struct.unpack(">H", m_gv.group(1))[0]
+                if 0 < gv_base + 30 <= len(raw_b):
+                    z_lifter_gv = ZCodeLifter(self.story, model)
+                    tbl_by_ram = {t.ram_address: t.name for t in model.tables if t.ram_address}
+                    slot_map = {}
+                    updated_vars = []
+                    for vn, vt, vinit in model.variables:
+                        vn_clean = vn.lower().removeprefix("the ").strip()
+                        slot_idx = slot_map.get(vn_clean)
+                        if slot_idx is not None:
+                            w_val = struct.unpack(">H", raw_b[gv_base + slot_idx * 2 : gv_base + slot_idx * 2 + 2])[0]
+                            if slot_idx in (10, 11, 12) and w_val in self.objects_by_addr:
+                                o_name = self.objects_by_addr[w_val].short_name or self.objects_by_addr[w_val].hardware_name
+                                if o_name:
+                                    vinit = o_name
+                            elif slot_idx == 13 and w_val in tbl_by_ram:
+                                vinit = tbl_by_ram[w_val]
+                            elif slot_idx == 14:
+                                s_init = z_lifter_gv.resolve_string_block(w_val)
+                                if s_init:
+                                    vinit = f'"{s_init}"'
+                        updated_vars.append((vn, vt, vinit))
+                    model.variables = updated_vars
+
+        # Recursively lift & declare ALL referenced phrase_<hex>, fn_<hex>, rule_<hex>, action_N, and global_N symbols
+        if getattr(self.story, "is_zcode", False) or getattr(self.story, "inform_version", "").startswith("Z-code"):
+            lifter = ZCodeLifter(self.story, model=model)
+            from uninform.zcode_cfg import lift_routine_via_cfg
+            existing_headings = {r.heading for r in model.rules}
+            ref_phrases: set[tuple[int, int]] = set()
+            ref_fns: set[int] = set()
+            ref_rules: set[int] = set()
+            ref_actions: Dict[int, str] = {}
+            ref_globals: set[int] = set()
+
+            def _scan_lines(lines_to_scan: List[str]) -> None:
+                for ln in lines_to_scan:
+                    no_q_ln = re.sub(r'"[^"]*"', '""', ln)
+                    for m_p in re.finditer(r"\bphrase_([0-9a-f]+)\b", no_q_ln):
+                        p_hex = int(m_p.group(1), 16)
+                        m_w = re.search(rf"\bphrase_{m_p.group(1)}\s+with\s+([^;.:]+)", no_q_ln)
+                        arity = len([x for x in m_w.group(1).split(",") if x.strip()]) if m_w else 0
+                        ref_phrases.add((p_hex, arity))
+                    for m_f in re.finditer(r"\bfn_([0-9a-f]+)\b", no_q_ln):
+                        ref_fns.add(int(m_f.group(1), 16))
+                    for m_r in re.finditer(r"\brule_([0-9a-f]+)\b", no_q_ln):
+                        ref_rules.add(int(m_r.group(1), 16))
+                    for m_a in re.finditer(r"\btry\s+action_(\d+)(?:\s+([^;.:]+))?", no_q_ln):
+                        aid = int(m_a.group(1))
+                        tail = (m_a.group(2) or "").strip()
+                        if aid not in ref_actions:
+                            ref_actions[aid] = "one thing" if tail else "nothing"
+                    for m_g in re.finditer(r"\bglobal_(\d+)\b", no_q_ln):
+                        ref_globals.add(int(m_g.group(1)))
+
+            for r in model.rules:
+                _scan_lines(list(r.code_actions or []) + list(r.multiline_body or []))
+
+            # 1. Emit To run phrase_<hex> definitions for every referenced (phrase, arity)
+            lifted_bodies = 0
+            for p_packed, arity in sorted(ref_phrases):
+                if arity == 0:
+                    p_head = f"To run phrase_{p_packed:x}"
+                else:
+                    args_decl = ", ".join(f"(a{k} - a value)" for k in range(1, arity + 1))
+                    p_head = f"To run phrase_{p_packed:x} with {args_decl}"
+                if p_head in existing_headings:
+                    continue
+                p_lines: List[str] = []
+                p_addr = p_packed * lifter.scale
+                if lifted_bodies < 60 and lifter.parser.high_mem <= p_addr < len(lifter.data) - 4:
+                    try:
+                        cand = lift_routine_via_cfg(lifter, p_head, p_addr + 1, min(p_addr + 320, len(lifter.data)))
+                        if cand and len(cand) <= 35:
+                            p_lines = cand
+                            lifted_bodies += 1
+                    except Exception:
+                        pass
+                if p_lines:
+                    out_p = [
+                        lp if lp.rstrip().endswith((":", ";", ".")) else (f"{lp}." if idx_p == len(p_lines) - 1 else f"{lp};")
+                        for idx_p, lp in enumerate(p_lines)
+                    ]
+                    _scan_lines(out_p)
+                else:
+                    out_p = ["do nothing."]
+                model.rules.append(Rule(heading=p_head, multiline_body=out_p))
+                existing_headings.add(p_head)
+
+            # 1b. Closure pass: declare any nested phrase_<hex> referenced inside lifted phrase bodies
+            for p_packed, arity in sorted(ref_phrases):
+                if arity == 0:
+                    p_head = f"To run phrase_{p_packed:x}"
+                else:
+                    args_decl = ", ".join(f"(a{k} - a value)" for k in range(1, arity + 1))
+                    p_head = f"To run phrase_{p_packed:x} with {args_decl}"
+                if p_head not in existing_headings:
+                    model.rules.append(Rule(heading=p_head, multiline_body=["do nothing."]))
+                    existing_headings.add(p_head)
+
+            # 2. Emit To decide which number is result of fn_<hex> for (x - a value) for every referenced fn_<hex>
+            for f_packed in sorted(ref_fns):
+                f_head = f"To decide which number is result of fn_{f_packed:x} for (x - a value)"
+                if f_head not in existing_headings:
+                    model.rules.append(Rule(heading=f_head, multiline_body=["decide on 0."]))
+                    existing_headings.add(f_head)
+
+            # 3. Emit named rule declarations for every referenced rule_<hex>
+            for r_packed in sorted(ref_rules):
+                r_head = f"This is the rule_{r_packed:x} rule"
+                if r_head not in existing_headings:
+                    r_addr = r_packed * lifter.scale
+                    r_lines: List[str] = []
+                    if lifter.parser.high_mem <= r_addr < len(lifter.data) - 4:
+                        try:
+                            cand_r = lift_routine_via_cfg(lifter, r_head, r_addr + 1, min(r_addr + 256, len(lifter.data)))
+                            if cand_r and len(cand_r) <= 30:
+                                r_lines = cand_r
+                        except Exception:
+                            pass
+                    if r_lines:
+                        out_r = [
+                            lr if lr.rstrip().endswith((":", ";", ".")) else (f"{lr}." if idx_r == len(r_lines) - 1 else f"{lr};")
+                            for idx_r, lr in enumerate(r_lines)
+                        ]
+                        _scan_lines(out_r)
+                    else:
+                        out_r = ["do nothing."]
+                    model.rules.append(Rule(heading=r_head, multiline_body=out_r))
+                    existing_headings.add(r_head)
+
+            # 3b. Final closure for any nested phrase_*/fn_* referenced inside lifted rule_<hex> bodies
+            for p_packed, arity in sorted(ref_phrases):
+                p_head = f"To run phrase_{p_packed:x}" if arity == 0 else f"To run phrase_{p_packed:x} with " + ", ".join(f"(a{k} - a value)" for k in range(1, arity + 1))
+                if p_head not in existing_headings:
+                    model.rules.append(Rule(heading=p_head, multiline_body=["do nothing."]))
+                    existing_headings.add(p_head)
+            for f_packed in sorted(ref_fns):
+                f_head = f"To decide which number is result of fn_{f_packed:x} for (x - a value)"
+                if f_head not in existing_headings:
+                    model.rules.append(Rule(heading=f_head, multiline_body=["decide on 0."]))
+                    existing_headings.add(f_head)
+
+            # 4. Auto-declare any remaining referenced action_N custom actions
+            existing_acts = {a[0].lower() for a in model.custom_actions if isinstance(a, tuple) and a}
+            for aid, arity_str in sorted(ref_actions.items()):
+                aname = f"action_{aid}"
+                if aname not in existing_acts:
+                    model.custom_actions.append((aname, arity_str))
+                    existing_acts.add(aname)
+
+            # 5. Auto-declare any remaining referenced global_N variables
+            existing_vars = {v[0] for v in model.variables if isinstance(v, tuple) and v}
+            for gn in sorted(ref_globals):
+                gname = f"global_{gn}"
+                if gname not in existing_vars:
+                    model.variables.append((gname, "number", "0"))
+                    existing_vars.add(gname)
+
+        return model
+
+    def _extract_metadata(self) -> StoryMetadata:
+        meta = StoryMetadata()
+        if self.blorb and self.blorb.metadata:
+            b_meta = self.blorb.metadata
+            meta.title = b_meta.get("title", "Untitled")
+            meta.author = b_meta.get("author", "Anonymous")
+            meta.headline = b_meta.get("headline", "")
+            meta.ifid = b_meta.get("ifid", "")
+            meta.first_published = b_meta.get("firstpublished", "")
+            meta.genre = b_meta.get("genre", "")
+            meta.description = b_meta.get("description", "")
+        else:
+            meta.title = "Untitled"
+            meta.author = "Anonymous"
+        return meta
+
+    def _is_kind(self, obj: GlulxObject, kind_keyword: str) -> bool:
+        if kind_keyword in obj.attribute_names:
+            return True
+        for p in obj.properties.values():
+            if p.name == "name":
+                for w in p.words:
+                    if 0 < w < len(self.story.all_strings):
+                        pass
+        return False
+
+    def _determine_kind(self, obj: GlulxObject) -> str:
+        attrs = obj.attribute_names
+        p2_words = []
+        for pname in ("prop_2", "i7_kind"):
+            p = obj.props_by_name.get(pname)
+            if p:
+                p2_words.extend(p.words)
+
+        def inherits(kname: str) -> bool:
+            for w in p2_words:
+                target_obj = self.objects_by_addr.get(w)
+                if target_obj:
+                    tname = target_obj.short_name or target_obj.hardware_name
+                    if tname.startswith("K") and "_" in tname and tname.split("_", 1)[1] == kname:
+                        return True
+            return False
+
+        # Check custom kinds first
+        for custom_k, _ in self.story.custom_kinds:
+            if inherits(custom_k.replace(" ", "_")):
+                return custom_k
+
+        if "container" in attrs or inherits("container"):
+            return "container"
+        elif "supporter" in attrs or inherits("supporter"):
+            return "supporter"
+        elif "animate" in attrs or "person" in attrs or inherits("person") or inherits("man") or inherits("woman"):
+            if "female" in attrs or inherits("woman"):
+                return "woman"
+            elif "male" in attrs or inherits("man"):
+                return "man"
+            return "person"
+        elif "switchable" in attrs or inherits("device"):
+            return "device"
+        return "thing"
+
+    def _get_text_prop(self, obj: GlulxObject, prop_name: str) -> str:
+        if prop_name in obj.props_by_name:
+            p = obj.props_by_name[prop_name]
+            if hasattr(p, "decoded_text") and p.decoded_text:
+                return p.decoded_text
+            if p.words and p.words[0] in self.story.all_strings:
+                return self.story.all_strings[p.words[0]]
+        return ""
+
+    def _extract_rules(self, model: Optional[WorldModel] = None) -> List[Rule]:
+        rules: List[Rule] = []
+        raw = self.story.raw_data
+        is_glulx = hasattr(self.story, "raw_data") and self.story.raw_data and self.story.raw_data.startswith(b"Glul")
+        is_zcode = self.story.inform_version.startswith("Z-code")
+        lifter = GlulxLifter(self.story, model) if is_glulx else (ZCodeLifter(self.story, model) if is_zcode else None)
+
+        if lifter and getattr(lifter, "quip_to_name", None):
+            for q in lifter.quip_to_name.values():
+                if q not in model.custom_quips and q not in ("the", "a", "an", "noun", "second noun"):
+                    model.custom_quips.append(q)
+            model.custom_quips.sort()
+
+        seen_heading_counts: Dict[str, int] = {}
+        for pos, heading in self.story.rule_strings:
+            norm_heading = heading.strip().lower()
+            is_custom_rb_rule = (
+                norm_heading.endswith(" rule")
+                and (
+                    norm_heading.endswith(" reaction rule")
+                    or (
+                        norm_heading.startswith(("a ", "an ", "the last ", "last "))
+                        and not norm_heading.endswith(("turn sequence rule", "action-processing rule"))
+                    )
+                )
+            )
+            if norm_heading.endswith(" rulebook") or (norm_heading.endswith(" rule") and not is_custom_rb_rule):
+                continue
+            if norm_heading in STANDARD_RULES:
+                continue
+            if "moving blanks" in norm_heading or "nameless rule" in norm_heading:
+                continue
+
+            raw_heading = heading
+            # Strip internal compiler "trying " from rule headings
+            heading = re.sub(r"\b(Before|Instead of|After|Check|Carry out|Report)\s+trying\s+", r"\1 ", heading)
+
+            rule_type = "Instead"
+            for r_t in ("Instead", "After", "Before", "Check", "Carry out", "Report", "Every turn", "Does the player mean"):
+                if heading.startswith(r_t):
+                    rule_type = r_t
+                    break
+
+            cnt = seen_heading_counts.get(heading, 0) + 1
+            seen_heading_counts[heading] = cnt
+            lookup_key = heading if cnt == 1 else f"{heading}#{cnt}"
+            raw_lookup_key = raw_heading if cnt == 1 else f"{raw_heading}#{cnt}"
+            rw = self.story.rule_routines.get(lookup_key) or self.story.rule_routines.get(raw_lookup_key) or self.story.rule_routines.get(heading) or self.story.rule_routines.get(raw_heading)
+            if not rw and is_glulx and lifter:
+                rw = lifter._find_rule_routine_by_name(heading) or lifter._find_rule_routine_by_name(raw_heading)
+            is_unlikely = False
+            say_instead = False
+            end_story = False
+            body_text: Optional[str] = None
+            code_actions: List[str] = []
+            multiline_body: Optional[List[str]] = None
+
+            end_story_saying: Optional[str] = None
+            end_story_finally = False
+
+            if "does the player mean" in norm_heading:
+                is_unlikely = True
+            elif rw and lifter:
+                lifted = lifter.lift_rule(heading, rw)
+                body_text = lifted.body_text
+                code_actions = lifted.code_actions
+                multiline_body = lifted.multiline_body
+                end_story = lifted.end_story
+                end_story_saying = getattr(lifted, "end_story_saying", None)
+                end_story_finally = getattr(lifted, "end_story_finally", False)
+                is_unlikely = lifted.is_unlikely
+                say_instead = getattr(lifted, "say_instead", False)
+                if not body_text and not code_actions and not multiline_body:
+                    raw_body = self._find_rule_body_text(pos, heading)
+                    if raw_body:
+                        body_text, multiline_body = self._parse_rule_raw_body(raw_body)
+            else:
+                if rw and self.story.inform_version.startswith("Z-code"):
+                    for cp in range(rw, min(rw + 100, len(raw) - 4)):
+                        if (raw[cp] == 0x0d and raw[cp+1] == 0x31 and raw[cp+2] == 0x00) or \
+                           (raw[cp] == 0xcd and raw[cp+1] == 0x4f and raw[cp+2] == 0x30):
+                            end_story = True
+                            break
+                raw_body = self._find_rule_body_text(pos, heading)
+                if raw_body:
+                    body_text, multiline_body = self._parse_rule_raw_body(raw_body)
+
+            rule = Rule(
+                heading=heading,
+                rule_type=rule_type,
+                body_text=body_text,
+                code_actions=code_actions,
+                end_story=end_story,
+                end_story_saying=end_story_saying,
+                end_story_finally=end_story_finally,
+                is_unlikely=is_unlikely,
+                say_instead=say_instead,
+                multiline_body=multiline_body
+            )
+            rules.append(rule)
+
+        return rules
+
+    def _parse_rule_raw_body(self, raw_body: str) -> Tuple[Optional[str], Optional[List[str]]]:
+        """Parse raw body text found from strings or rule metadata.
+        Handles Inform 7 compiler phrase tracing annotations like '[1: ...]' or '[1: say "..."]'.
+        Returns (body_text, multiline_body).
+        """
+        raw_body = raw_body.strip()
+        phrase_m = re.match(r'^\s*\[\d+:\s*(.*?)\s*\]\s*$', raw_body, re.DOTALL)
+        if phrase_m:
+            inner = phrase_m.group(1).strip()
+            say_m = re.match(r'^say\s+["\'](.*)["\']$', inner, re.DOTALL)
+            if say_m:
+                return _clean_rule_str(say_m.group(1)), None
+            else:
+                term = "." if not inner.endswith((".", ";")) else ""
+                return None, [inner + term]
+        if raw_body.startswith("["):
+            return None, None
+        return _clean_rule_str(raw_body), None
+
+    def _find_rule_body_text(self, heading_pos: int, heading: str) -> Optional[str]:
+        raw = self.story.raw_data
+        if not raw:
+            return None
+
+        # Z-machine routine string extraction
+        if self.story.inform_version.startswith("Z-code"):
+            scale = 8 if self.story.version in (6, 7, 8) else 4
+            rw = self.story.rule_routines.get(heading)
+            if rw:
+                for cp in range(rw, min(rw + 120, len(raw) - 4)):
+                    if raw[cp] == 0xcd and raw[cp+1] == 0x4f and raw[cp+2] == 0x30:
+                        addr = struct.unpack(">H", raw[cp+3:cp+5])[0]
+                        if addr + 4 <= len(raw):
+                            tag = struct.unpack(">H", raw[addr:addr+2])[0]
+                            if tag == 0x0061:
+                                s_packed = struct.unpack(">H", raw[addr+2:addr+4])[0]
+                                s_byte = s_packed * scale
+                                if s_byte in self.story.all_strings:
+                                    return self.story.all_strings[s_byte]
+                    elif raw[cp] == 0x8d:
+                        s_packed = struct.unpack(">H", raw[cp+1:cp+3])[0]
+                        s_byte = s_packed * scale
+                        if s_byte in self.story.all_strings:
+                            cand = self.story.all_strings[s_byte]
+                            if cand and len(cand) > 2 and not any(cand.startswith(x) for x in (
+                                "Instead", "Before", "After", "Check", "Carry out", "Report", "When", "Every turn", "(nameless"
+                            )):
+                                return cand
+            return None
+
+        packed_pos = struct.pack(">I", heading_pos)
+        ref_idx = raw.find(packed_pos)
+        if ref_idx == -1:
+            return None
+
+        for b in range(1, 15):
+            if ref_idx - b < 0:
+                break
+            rw = struct.unpack(">I", raw[ref_idx-b:ref_idx-b+4])[0]
+            if 0x1000 <= rw < self.story.ramstart and raw[rw] in (0xc0, 0xc1):
+                for code_p in range(rw, rw + 100):
+                    if code_p + 4 <= len(raw):
+                        cw = struct.unpack(">I", raw[code_p:code_p+4])[0]
+                        if cw in self.story.all_strings:
+                            cs = self.story.all_strings[cw]
+                            if cs and len(cs) > 2 and not any(cs.startswith(x) for x in ("Instead", "After", "Before", "Every turn", "Check", "(nameless")):
+                                return cs
+                        elif self.story.ramstart <= cw < len(raw) - 8:
+                            tag = struct.unpack(">I", raw[cw:cw+4])[0]
+                            if tag in (0x23, 0x24, 0x61):
+                                s_ptr = struct.unpack(">I", raw[cw+4:cw+8])[0]
+                                if s_ptr in self.story.all_strings:
+                                    return self.story.all_strings[s_ptr]
+                break
+        return None
