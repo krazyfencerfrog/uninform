@@ -569,6 +569,9 @@ def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int) 
                     stmts.append("rule succeeds")
                 elif getattr(lifter, "rulebook_fails_fn", None) and fn == lifter.rulebook_fails_fn:
                     stmts.append("rule fails")
+                elif lifter.place_in_scope_fn and fn == lifter.place_in_scope_fn:
+                    sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
+                    stmts.append(f"place {sc_o} in scope")
                 elif fn != getattr(lifter, "db_rule_fn", None) and lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     stmts.append(f"run phrase_{fn:x}")
                 continue
@@ -589,6 +592,9 @@ def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int) 
                     if o_n:
                         neg = "not " if lifter.adj_setter_negated.get(fn, False) else ""
                         stmts.append(f"now {o_n} is {neg}{lifter.adj_setters[fn]}")
+                elif getattr(lifter, "place_in_scope_fn", None) and fn == lifter.place_in_scope_fn:
+                    sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
+                    stmts.append(f"place {sc_o} in scope")
                 elif lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     a1 = _res_val(zi.ops[1], stack) or str(zi.ops[1])
                     stmts.append(f"run phrase_{fn:x} with {a1}")
@@ -607,6 +613,9 @@ def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int) 
                     v_n = _res_val(zi.ops[3], stack) or str(zi.ops[3])
                     if o_n:
                         stmts.append(f"now the {p_n} of {o_n} is {v_n}")
+                elif getattr(lifter, "place_in_scope_fn", None) and fn == lifter.place_in_scope_fn:
+                    sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
+                    stmts.append(f"place {sc_o} in scope")
                 elif lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     arg_strs = [_res_val(a, stack) or str(a) for a in zi.ops[1:]]
                     stmts.append(f"run phrase_{fn:x} with {', '.join(arg_strs)}")
@@ -628,6 +637,9 @@ def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int) 
                         stmts.append(f"try {act_n} {n_op}")
                     else:
                         stmts.append(f"try {act_n}")
+                elif lifter.place_in_scope_fn and fn == lifter.place_in_scope_fn:
+                    sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
+                    stmts.append(f"place {sc_o} in scope")
                 elif lifter.place_in_scope_fn and fn == lifter.place_in_scope_fn:
                     sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
                     stmts.append(f"place {sc_o} in scope")
@@ -716,10 +728,17 @@ def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int) 
             if op == "store" and len(zi.ops) == 2:
                 v_num = zi.ops[0][1] if isinstance(zi.ops[0], tuple) else zi.ops[0]
                 val_op = zi.ops[1]
-                if v_num in (0x30, 0x31, 0x32) and isinstance(val_op, int):
+                if isinstance(v_num, int) and v_num in getattr(lifter, "deadflag_vars", {0x30, 0x31, 0x32}) and isinstance(val_op, int):
                     es = lifter.resolve_string_block(val_op) or lifter.story.all_strings.get(val_op * scale)
                     if es and len(es) < 80:
-                        stmts.append(f'end the story saying "{_safe_i7_str(es)}"')
+                        is_fin = any(w in es.lower() for w in ("married", "wed", "triumph", "won"))
+                        if idx + 1 < len(blk.insts):
+                            nxt = blk.insts[idx + 1]
+                            if nxt.op == "store" and len(nxt.ops) == 2:
+                                nv = nxt.ops[0][1] if isinstance(nxt.ops[0], tuple) else nxt.ops[0]
+                                if nv == v_num + 1 and nxt.ops[1] == 1:
+                                    is_fin = True
+                        stmts.append(f'end the story {"finally " if is_fin else ""}saying "{_safe_i7_str(es)}"')
                         continue
                 vn = lifter.resolve_var_name(v_num)
                 if vn and isinstance(val_op, int):
@@ -779,7 +798,7 @@ def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int) 
                     if o1 and o2:
                         cond_expr = f"{o1} is in {o2}"
                 elif op == "je" and len(zi.ops) >= 2:
-                    if zi.ops[0] in (("var", getattr(lifter, "action_var", -1)), ("var", 69)) and isinstance(zi.ops[1], int):
+                    if zi.ops[0] == ("var", getattr(lifter, "action_var", -1)) and isinstance(zi.ops[1], int):
                         act_name = getattr(lifter, "action_names", {}).get(zi.ops[1])
                         if act_name:
                             h_low = heading.lower()
@@ -831,6 +850,8 @@ def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int) 
                     dbg_v = getattr(lifter, "debug_rules_var", None)
                     if dbg_v is not None and isinstance(zi.ops[0], tuple) and zi.ops[0] == ("var", dbg_v):
                         cond_expr = "__DEBUG_RULES_ZERO__"
+                    elif isinstance(zi.ops[0], int):
+                        cond_expr = "__DEBUG_RULES_ZERO__" if zi.ops[0] == 0 else "__DEBUG_RULES_FALSE__"
                     else:
                         v1 = _res_val(zi.ops[0], stack)
                         if v1:

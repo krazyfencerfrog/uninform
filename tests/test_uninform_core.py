@@ -357,3 +357,91 @@ def test_solver_uses_custom_rule_verb_to_open_door():
     assert walks
     assert "push crate" in walks[0].commands
     assert "open crate" not in walks[0].commands
+
+
+def test_zcode_direct_packed_props_and_dynamic_deadflag():
+    """Verify Z-code direct packed short_name/description/initial strings and dynamic deadflag global lifting."""
+    from uninform.zcode import ZMachineParser, parse_zcode_to_story
+    from uninform.bytecode import ZCodeLifter
+
+    def encode_zstring(text: str) -> bytes:
+        alpha0 = "abcdefghijklmnopqrstuvwxyz"
+        zchars = []
+        for ch in text:
+            if ch == " ":
+                zchars.append(0)
+            elif ch in alpha0:
+                zchars.append(6 + alpha0.index(ch))
+            elif ch.lower() in alpha0:
+                zchars.extend([4, 6 + alpha0.index(ch.lower())])
+        while len(zchars) % 3 != 0 or not zchars:
+            zchars.append(5)
+        out = bytearray()
+        for i in range(0, len(zchars), 3):
+            w = (zchars[i] << 10) | (zchars[i + 1] << 5) | zchars[i + 2]
+            if i + 3 >= len(zchars):
+                w |= 0x8000
+            out.extend(w.to_bytes(2, "big"))
+        return bytes(out)
+
+    raw = bytearray(0x2800)
+    raw[0] = 8  # v8 (scale = 8)
+    struct.pack_into(">H", raw, 0x04, 0x1000)  # high_mem
+    struct.pack_into(">H", raw, 0x0A, 0x0200)  # obj_table_addr
+    struct.pack_into(">H", raw, 0x0C, 0x0180)  # globals_addr
+    struct.pack_into(">H", raw, 0x0E, 0x0900)  # static_mem
+
+    # Pack direct strings at 0x1800, 0x1840, 0x1880, 0x18C0 (packed = addr // 8)
+    s_short = encode_zstring("lantern")
+    s_desc = encode_zstring("Bright lamp")
+    s_init = encode_zstring("On shelf")
+    s_win = encode_zstring("Victory achieved")
+    s_rule = encode_zstring("Instead of sleeping")
+    raw[0x1800:0x1800 + len(s_short)] = s_short
+    raw[0x1840:0x1840 + len(s_desc)] = s_desc
+    raw[0x1880:0x1880 + len(s_init)] = s_init
+    raw[0x18C0:0x18C0 + len(s_win)] = s_win
+    raw[0x1900:0x1900 + len(s_rule)] = s_rule
+
+    # Minimal object 1 after 63*2 = 126-byte property defaults table at 0x200 + 126 = 0x27E
+    obj_entry = 0x200 + 126
+    prop_tbl = 0x0600
+    struct.pack_into(">HHHH", raw, obj_entry + 6, 0, 0, 0, prop_tbl)
+    raw[prop_tbl] = 0  # empty header short name
+    p_cur = prop_tbl + 1
+    # prop 21 (len 2), prop 10 (len 2), prop 14 (len 2)
+    for pid, packed_val in ((21, 0x1800 // 8), (10, 0x1840 // 8), (14, 0x1880 // 8)):
+        raw[p_cur] = 0x40 | pid
+        struct.pack_into(">H", raw, p_cur + 1, packed_val)
+        p_cur += 3
+    raw[p_cur] = 0
+
+    # PrintRuleName call at 0x1100: c1 8f 01 <r_packed> <branch> 8d <s_rule_packed> b0
+    r_addr = 0x1200
+    raw[0x1100:0x1103] = b"\xc1\x8f\x01"
+    struct.pack_into(">H", raw, 0x1103, r_addr // 8)
+    raw[0x1105] = 0x45  # 1-byte branch
+    raw[0x1106] = 0x8d
+    struct.pack_into(">H", raw, 0x1107, 0x1900 // 8)
+    raw[0x1109] = 0xb0
+
+    # Routine at r_addr (0x1200): num_locals=0, store G40=s_win_packed (cd 4f 28 ...), store G41=1 (0d 29 01), rtrue (b0)
+    raw[r_addr] = 0x00
+    raw[r_addr + 1:r_addr + 3] = b"\xcd\x4f"
+    raw[r_addr + 3] = 40
+    struct.pack_into(">H", raw, r_addr + 4, 0x18C0 // 8)
+    raw[r_addr + 6:r_addr + 9] = b"\x0d\x29\x01"
+    raw[r_addr + 9] = 0xb0
+
+    story = parse_zcode_to_story(bytes(raw))
+    obj1 = story.objects[0]
+    assert obj1.hardware_name == "lantern"
+    assert story.all_strings.get(obj1.properties[10].words[0]) == "Bright lamp"
+    assert story.all_strings.get(obj1.properties[14].words[0]) == "On shelf"
+
+    lifter = ZCodeLifter(story)
+    assert 40 in lifter.deadflag_vars
+    lifted = lifter.lift_rule("Instead of sleeping", r_addr)
+    assert lifted.end_story is True
+    assert lifted.end_story_finally is True
+    assert lifted.end_story_saying == "Victory achieved"

@@ -246,16 +246,41 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
         props = obj.properties
         name = obj.name
 
-        # 1. Resolve printed_name from property 21 (indirect string tag 0x23)
-        p21_name = ""
-        if 21 in props and len(props[21]) == 2:
-            bc_addr = struct.unpack(">H", props[21])[0]
-            if bc_addr + 4 <= len(data) and struct.unpack(">H", data[bc_addr:bc_addr+2])[0] == 0x23:
+        def _resolve_prop_string(pbytes: bytes) -> Tuple[str, int]:
+            if len(pbytes) != 2:
+                return ("", 0)
+            bc_addr = struct.unpack(">H", pbytes)[0]
+            if bc_addr == 0:
+                return ("", 0)
+            if bc_addr < parser.high_mem and bc_addr + 4 <= len(data) and struct.unpack(">H", data[bc_addr:bc_addr+2])[0] == 0x23:
                 sptr = struct.unpack(">H", data[bc_addr+2:bc_addr+4])[0]
-                s, _ = parser.decode_zstring(sptr * scale)
-                if s:
-                    p21_name = s
-                    name = s
+                s_addr = sptr * scale
+                s_dec, _ = parser.decode_zstring(s_addr)
+                return (s_dec, s_addr) if s_dec else ("", 0)
+            p_addr = bc_addr * scale
+            if parser.high_mem <= p_addr < len(data):
+                # Z-routines always start with local count byte 0x00..0x0f; byte < 0x04 starts Z-string with leading space.
+                b0 = data[p_addr]
+                if b0 >= 0x04:
+                    s_dec, _ = parser.decode_zstring(p_addr)
+                    if s_dec and "\x00" not in s_dec:
+                        if b0 >= 0x10 or (
+                            len(s_dec) >= 2
+                            and s_dec == s_dec.lstrip()
+                            and "   " not in s_dec
+                            and sum(c.isalpha() or c == " " for c in s_dec) >= len(s_dec) * 0.6
+                        ):
+                            return (s_dec, p_addr)
+            return ("", 0)
+
+        # 1. Resolve printed_name from property 21 (indirect string tag 0x23 or direct packed Z-string)
+        p21_name = ""
+        if 21 in props:
+            s_21, s21_addr = _resolve_prop_string(props[21])
+            if s_21:
+                all_strings[s21_addr] = s_21
+                p21_name = s_21
+                name = s_21
 
         # 2. Resolve dictionary words from property 1 (name)
         dict_words: List[str] = []
@@ -279,7 +304,10 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
             else:
                 name = dict_words[0]
         explicit_printed_name = ""
-        if p21_name and dict_words:
+        if p21_name:
+            if p21_name.endswith((".", "!", "?")):
+                explicit_printed_name = p21_name
+                name = p21_name.rstrip(".!?").strip() or obj.name or p21_name
             kind_marker_idx = next((idx_w for idx_w, dw in enumerate(dict_words) if dw.lower() in KIND_PLURAL_MARKERS), -1)
             if kind_marker_idx > 0:
                 src_id_words = dict_words[:kind_marker_idx]
@@ -291,18 +319,38 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                     is_prop_attr = len(obj.attributes) > 3 and bool(obj.attributes[3] & (0x80 >> (27 % 8)))
                     name = raw_id.capitalize() if is_prop_attr else raw_id
                     explicit_printed_name = p21_name
+            elif base_src := (obj.name or " ".join(dict_words[:2])):
+                # Check release-mode object short_name / dict_words against p21_name
+                obj_stems = [w for w in re.findall(r"[a-z0-9]+", base_src.lower().replace("-", "")) if len(w) >= 3]
+                p21_clean_words = [re.sub(r"[^a-z0-9]", "", w.lower()) for w in p21_name.split()]
+                shares_stem = any(
+                    any(pw.startswith(st[:6]) for pw in p21_clean_words if pw)
+                    for st in obj_stems
+                )
+                if obj_stems and not shares_stem:
+                    is_prop_attr = len(obj.attributes) > 3 and bool(obj.attributes[3] & (0x80 >> (27 % 8)))
+                    # Preserve multi-word dict_words identifier when matching base_src (e.g. two-word room names)
+                    if dict_words and len(dict_words) <= 3 and base_src.lower().startswith(dict_words[0].lower()[:4]):
+                        raw_id = " ".join(dict_words)
+                        name = raw_id.title() if is_prop_attr else raw_id
+                    else:
+                        name = obj.name or dict_words[0]
+                    explicit_printed_name = p21_name
 
-        # 3. Resolve description from property 10 (indirect string tag 0x23)
+        # 3. Resolve description from property 10 and initial from property 14
         desc_words: List[int] = []
-        if 10 in props and len(props[10]) == 2:
-            bc_addr = struct.unpack(">H", props[10])[0]
-            if bc_addr + 4 <= len(data) and struct.unpack(">H", data[bc_addr:bc_addr+2])[0] == 0x23:
-                sptr = struct.unpack(">H", data[bc_addr+2:bc_addr+4])[0]
-                s, _ = parser.decode_zstring(sptr * scale)
-                if s:
-                    desc_addr = sptr * scale
-                    all_strings[desc_addr] = s
-                    desc_words = [desc_addr]
+        if 10 in props:
+            s_10, desc_addr = _resolve_prop_string(props[10])
+            if s_10 and desc_addr:
+                all_strings[desc_addr] = s_10
+                desc_words = [desc_addr]
+
+        init_words: List[int] = []
+        if 14 in props:
+            s_14, init_addr = _resolve_prop_string(props[14])
+            if s_14 and init_addr:
+                all_strings[init_addr] = s_14
+                init_words = [init_addr]
 
         # 4. Resolve attributes
         attr_names: Set[str] = set()
@@ -320,6 +368,8 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
             words: List[int] = []
             if pnum == 10 and desc_words:
                 words = desc_words
+            elif pnum == 14 and init_words:
+                words = init_words
             elif len(pbytes) % 2 == 0:
                 words = [struct.unpack(">H", pbytes[i:i+2])[0] for i in range(0, len(pbytes), 2)]
             pname = STANDARD_I7_COMMON_PROPS.get(pnum, f"prop_{pnum}")
@@ -933,15 +983,19 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                         while da_pos < curr_d + 20 and da_pos + 6 <= len(data):
                             if data[da_pos] == 0xda and data[da_pos+1] == 0x0f:
                                 s_ptr = (data[da_pos+4] << 8) | data[da_pos+5]
-                                if s_ptr + 4 <= len(data):
+                                s_addr = 0
+                                if s_ptr < parser.high_mem and s_ptr + 4 <= len(data) and data[s_ptr:s_ptr+2] == b"\x00\x23":
                                     packed = (data[s_ptr+2] << 8) | data[s_ptr+3]
-                                    s_addr = packed * (8 if parser.version >= 4 else 4)
-                                    if parser.high_mem <= s_addr < len(data):
-                                        try:
-                                            s_text, _ = parser.decode_zstring(s_addr)
+                                    s_addr = packed * scale
+                                elif parser.high_mem <= s_ptr * scale < len(data) and data[s_ptr * scale] >= 0x10:
+                                    s_addr = s_ptr * scale
+                                if parser.high_mem <= s_addr < len(data):
+                                    try:
+                                        s_text, _ = parser.decode_zstring(s_addr)
+                                        if s_text and "\x00" not in s_text:
                                             mistake_texts.append(s_text.strip())
-                                        except Exception:
-                                            pass
+                                    except Exception:
+                                        pass
                                 break
                             da_pos += 1
                         next_c = data.find(b"\xc1\x8f\xff\x01", curr_d + 1)
@@ -1027,8 +1081,6 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                                                     k_clean = cls_name.split("_", 1)[1].replace("_", " ").lower()
                                                     scope_k = f"any {k_clean}"
                                                     break
-                                if scope_k == "something" and custom_kinds:
-                                    scope_k = f"any {custom_kinds[0][0]}"
                                 tokens.append(f"[{scope_k}]")
                             elif tt == 3:  # ROUTINE_FILTER_TT (e.g. [window] or [something])
                                 prev_was_alt = False
