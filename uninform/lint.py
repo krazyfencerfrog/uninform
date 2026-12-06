@@ -73,8 +73,11 @@ def validate_i7_source(source_text: str, story_name: str = "story.ni") -> LintRe
         if lines[i].rstrip().endswith(":") and not lines[i].startswith("\t") and lines[i + 1].strip() == ""
     )
 
-    # 10. File-level unbalanced quotes
+    # 10. File-level unbalanced quotes & blank lines inside double-quoted strings
     unbalanced_file_quotes = 1 if (source_text.count('"') % 2 != 0) else 0
+    blank_lines_in_quotes = sum(
+        1 for lit in re.findall(r'"([^"]*)"', source_text) if re.search(r"\n[ \t]*\n", lit)
+    )
 
     counts = {
         "c_style_fns": c_style_fns,
@@ -88,5 +91,6 @@ def validate_i7_source(source_text: str, story_name: str = "story.ni") -> LintRe
         "standalone_semi": standalone_semi,
         "empty_rules": empty_rules,
         "unbalanced_file_quotes": unbalanced_file_quotes,
+        "blank_lines_in_quotes": blank_lines_in_quotes,
     }
     return LintReport(story_name=story_name, issue_counts=counts, total_issues=sum(counts.values()))

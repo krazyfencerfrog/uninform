@@ -831,7 +831,7 @@ class StoryAnalyzer:
                 if m:
                     rest = m.group(1).strip()
                     before = cl[:m.start()].strip().lower()
-                    if before.endswith(("direction", "time", "number", "score")):
+                    if before.endswith(("direction", "time", "number", "score", "location")):
                         continue
                     if is_valid_adjective(rest):
                         either_or.add(rest)
@@ -968,7 +968,16 @@ class StoryAnalyzer:
         model.thing_object_properties = sorted(thing_obj_props)
         model.has_rating_property = has_rating
         val_props_lower = {p.lower() for p in (player_props | thing_props | thing_obj_props)}
-        model.either_or_properties = [p for p in model.either_or_properties if p.lower() not in val_props_lower]
+        entity_names_lower = (
+            {r.lower() for r in model.rooms}
+            | {d.lower() for d in model.doors}
+            | {reg.lower() for reg in model.regions}
+            | {t.lower() for t in model.things}
+        )
+        model.either_or_properties = [
+            p for p in model.either_or_properties
+            if p.lower() not in val_props_lower and p.lower() not in entity_names_lower
+        ]
 
         # 17. Extract variables
         var_names = set()
@@ -1363,18 +1372,22 @@ class StoryAnalyzer:
         all_kinds_lower = {k[0].lower() for k in model.custom_kinds} | {"room", "labyrinth room", "marsh room", "shoreline room"}
 
         def _add_or_upgrade_room(clean_r: str) -> None:
-            if is_zcode and model.rooms:
-                return
             if not clean_r or clean_r in ["the", "a", "an", "here", "room", "location", "it", "them"] or clean_r in {t.lower() for t in model.things} or clean_r in regions_lower or clean_r in STANDARD_ADJS or clean_r in all_kinds_lower:
                 return
             words = clean_r.split()
-            if len(words) > 5 or any(w in ["is", "was", "are", "were", "closed", "open", "locked"] for w in words):
+            if len(words) > 5 or any(w in ["is", "was", "are", "were", "closed", "open", "locked", "presence"] for w in words):
                 return
             for existing_rm in list(model.rooms.keys()):
                 ex_low = existing_rm.lower()
                 if clean_r.lower() == ex_low:
                     return
-                if clean_r.lower() == f"{ex_low} room" or clean_r.lower().startswith(ex_low + " ") or (len(ex_low) >= 7 and clean_r.lower().startswith(ex_low)):
+                ex_base = ex_low[:-5].strip() if ex_low.endswith(" room") else ex_low
+                if (
+                    clean_r.lower() == f"{ex_low} room"
+                    or clean_r.lower().startswith(ex_low + " ")
+                    or (len(ex_low) >= 7 and clean_r.lower().startswith(ex_low))
+                    or (len(ex_base) >= 6 and clean_r.lower().startswith(ex_base))
+                ):
                     if len(clean_r) > len(existing_rm):
                         rm_obj = model.rooms.pop(existing_rm)
                         rm_obj.name = clean_r
@@ -1394,6 +1407,8 @@ class StoryAnalyzer:
                             if th.location == existing_rm:
                                 th.location = clean_r
                     return
+            if is_zcode and model.rooms:
+                return
             model.rooms[clean_r] = Room(name=clean_r)
             for t_name in list(model.things.keys()):
                 if t_name.lower() == clean_r.lower():
@@ -1476,17 +1491,9 @@ class StoryAnalyzer:
                 if (
                     clean_r_low
                     and not clean_r_low.startswith("table of")
-                    and clean_r_low not in ["the", "a", "an", "here", "room", "location", "it", "them", "presence"]
-                    and clean_r_low not in rooms_lower
-                    and clean_r_low not in things_lower
                     and clean_r_low not in doors_lower
-                    and clean_r_low not in regions_lower
-                    and clean_r_low not in STANDARD_ADJS
-                    and clean_r_low not in all_kinds_lower
                 ):
-                    words = clean_r_low.split()
-                    if 1 <= len(words) <= 5 and not any(w in ["is", "was", "are", "were", "closed", "open", "locked", "presence"] for w in words):
-                        model.rooms[clean_r] = Room(name=clean_r)
+                    _add_or_upgrade_room(clean_r)
 
             for m in re.finditer(r"\blocation is\s+(?:the\s+)?([a-zA-Z0-9_\-\'\s]+)", s):
                 raw = m.group(1).strip()
@@ -1494,13 +1501,7 @@ class StoryAnalyzer:
                 clean_r = r.lower()
                 if clean_r.startswith(("the ", "a ", "an ")):
                     clean_r = clean_r.split(" ", 1)[1]
-                things_lower = {t.lower() for t in model.things}
-                rooms_lower = {rm.lower() for rm in model.rooms}
-                all_kinds_lower = {k[0].lower() for k in model.custom_kinds} | {"room", "labyrinth room", "marsh room", "shoreline room"}
-                if clean_r not in all_kinds_lower and clean_r not in rooms_lower and clean_r not in things_lower and clean_r not in regions_lower:
-                    words = clean_r.split()
-                    if 1 <= len(words) <= 5 and not any(w in ["is", "was", "are", "were", "closed", "open", "locked"] for w in words):
-                        model.rooms[clean_r] = Room(name=clean_r)
+                _add_or_upgrade_room(clean_r)
 
         # 20. Synthesize missing things referenced in rules
         kinds_lower = {k[0].lower() for k in model.custom_kinds}
@@ -2117,6 +2118,7 @@ class StoryAnalyzer:
             model.custom_quips.sort()
 
         seen_heading_counts: Dict[str, int] = {}
+        used_rw_addrs: Set[int] = set()
         for pos, heading in self.story.rule_strings:
             norm_heading = heading.strip().lower()
             is_custom_rb_rule = (
@@ -2166,6 +2168,7 @@ class StoryAnalyzer:
             if "does the player mean" in norm_heading:
                 is_unlikely = True
             elif rw and lifter:
+                used_rw_addrs.add(rw)
                 lifted = lifter.lift_rule(heading, rw)
                 body_text = lifted.body_text
                 code_actions = lifted.code_actions
@@ -2203,6 +2206,41 @@ class StoryAnalyzer:
                 multiline_body=multiline_body
             )
             rules.append(rule)
+
+        # Fallback for release-mode Z-code stories where PrintRuleName strings were stripped
+        if is_zcode and lifter and getattr(self.story, "rule_routines", None):
+            for r_heading, rw in self.story.rule_routines.items():
+                if not rw or rw in used_rw_addrs:
+                    continue
+                if r_heading.strip().lower() in STANDARD_RULES:
+                    continue
+                used_rw_addrs.add(rw)
+                lifted = lifter.lift_rule(r_heading, rw)
+                is_substantive = bool(
+                    lifted.multiline_body
+                    or lifted.end_story
+                    or lifted.is_unlikely
+                    or lifted.body_text
+                    or (lifted.code_actions and lifted.code_actions != ["do nothing"])
+                )
+                if not is_substantive:
+                    continue
+                out_heading = r_heading
+                m_synth = re.match(r"^Story rule at ([0-9a-fA-F]+)$", r_heading)
+                if m_synth:
+                    out_heading = f"This is the rule_{m_synth.group(1).lower()} rule"
+                rules.append(Rule(
+                    heading=out_heading,
+                    rule_type="General",
+                    body_text=lifted.body_text,
+                    code_actions=lifted.code_actions,
+                    end_story=lifted.end_story,
+                    end_story_saying=getattr(lifted, "end_story_saying", None),
+                    end_story_finally=getattr(lifted, "end_story_finally", False),
+                    is_unlikely=lifted.is_unlikely,
+                    say_instead=getattr(lifted, "say_instead", False),
+                    multiline_body=lifted.multiline_body,
+                ))
 
         return rules
 

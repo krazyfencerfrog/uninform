@@ -5,6 +5,7 @@ Command-line interface for the Inform 7 decompiler, media extractor, linter, and
 import argparse
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 from typing import Optional, Union
@@ -20,8 +21,8 @@ from uninform.zcode import parse_zcode
 from uninform.analyzer import StoryAnalyzer
 from uninform.codegen import decompile_to_source
 from uninform.solver import Inform7Solver
-from uninform.runner import DifferentialTester
-from uninform.compiler import compile_source
+from uninform.runner import DEFAULT_DFROTZ, DEFAULT_GLULXE, DifferentialTester
+from uninform.compiler import DEFAULT_INFORM6_BIN, DEFAULT_NI_BIN, compile_source
 from uninform.model import WorldModel
 from uninform.regression import CorpusRegressionRunner
 from uninform.package import export_project_bundle, count_bundle_assets
@@ -132,6 +133,17 @@ def _print_story_info(file_path: Path, model: WorldModel) -> None:
         dats = [r for r in pkg.resources if r.is_data]
         cover_s = "yes" if pkg.cover_image else "no"
         print(f"Media:    cover={cover_s}, {len(pics)} picture(s), {len(snds)} sound(s), {len(dats)} data chunk(s)")
+    if (
+        sb
+        and not sb.startswith(b"Glul")
+        and len(model.rules) == 0
+        and len(model.tables) == 0
+        and not model.custom_actions
+        and not model.custom_kinds
+        and b"(Inform Parser)" not in sb
+        and b"(property_numberspace_forcer)" not in sb
+    ):
+        print("Note:     Does not appear to be an Inform 7 story (likely Inform 6 or ZIL); Inform 7 recovery may be minimal.")
 
 
 def _extract_media(file_path: Path, dest_dir: Path) -> None:
@@ -289,6 +301,21 @@ def main() -> None:
             print(stub_rep.format_cli())
         return
 
+    if args.verify:
+        is_z_in = args.input.suffix.lower() in (".z5", ".z8", ".zblorb")
+        if not args.recompiled:
+            if not DEFAULT_NI_BIN.is_file() and not shutil.which("ni"):
+                sys.stderr.write(f"Error: Inform 7 compiler 'ni' not found at {DEFAULT_NI_BIN} or on PATH.\n")
+                sys.exit(2)
+            if not DEFAULT_INFORM6_BIN.is_file() and not shutil.which("inform6"):
+                sys.stderr.write(f"Error: Inform 6 compiler not found at {DEFAULT_INFORM6_BIN} or on PATH.\n")
+                sys.exit(2)
+        interp_bin = DEFAULT_DFROTZ if is_z_in else DEFAULT_GLULXE
+        interp_name = "dfrotz" if is_z_in else "glulxe"
+        if not interp_bin.is_file() and not shutil.which(interp_name):
+            sys.stderr.write(f"Error: Interpreter '{interp_name}' not found at {interp_bin} or on PATH.\n")
+            sys.exit(2)
+
     try:
         model = load_model(args.input)
 
@@ -367,12 +394,12 @@ def main() -> None:
 
         # Project bundle export mode
         if args.package:
-            fmt = (
-                "z8"
-                if (hasattr(model, "blorb_pkg") and model.blorb_pkg and model.blorb_pkg.story_format == "zcode")
-                or args.input.suffix.lower() in (".z5", ".z8", ".zblorb")
-                else "glulx"
-            )
+            pkg_ref = getattr(model, "blorb_pkg", None)
+            if (pkg_ref and pkg_ref.story_format == "zcode") or args.input.suffix.lower() in (".z5", ".z8", ".zblorb"):
+                story_hdr = pkg_ref.story_data if pkg_ref else args.input.read_bytes()[:1]
+                fmt = "z5" if (story_hdr and story_hdr[0] == 5) or args.input.suffix.lower() == ".z5" else "z8"
+            else:
+                fmt = "glulx"
             inform_dir, mat_dir = export_project_bundle(
                 model=model,
                 output_path=args.package,

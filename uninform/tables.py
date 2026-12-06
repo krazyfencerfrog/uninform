@@ -376,9 +376,12 @@ def extract_tables_from_zcode(story: GlulxStory) -> List[Table]:
             return '" or "'.join(branch_strs)
         return None
 
-    def resolve_val(v: int) -> str:
+    def resolve_val(v: int, kov_code: int = 0) -> str:
         if v in (0xffff, 0x7fe3):
             return "--"
+        # Pure numeric column (kov_code == 68 / NUMBER_TY): keep integer values as numbers
+        if kov_code == 68:
+            return str(v)
         # Indirect block (tag 0x23 text or tag 0x61 routine)
         if 0 <= v < len(data) - 4:
             tag, packed = struct.unpack(">HH", data[v:v + 4])
@@ -419,9 +422,13 @@ def extract_tables_from_zcode(story: GlulxStory) -> List[Table]:
                     return f'"{clean_s}"'
             except Exception:
                 pass
-        # Object reference
-        if v in story.objects_by_addr:
-            return story.objects_by_addr[v].short_name or story.objects_by_addr[v].hardware_name
+        # Object reference: only resolve integer object IDs when column metadata indicates object/kind (kov_code == 8)
+        # and never resolve internal compiler pseudo-objects (Class, Object, (Inform Parser), K0_kind, etc.)
+        if kov_code == 8 and v in story.objects_by_addr:
+            obj_entry = story.objects_by_addr[v]
+            obj_nm = obj_entry.short_name or obj_entry.hardware_name
+            if obj_entry.obj_index > 15 and obj_nm and not obj_nm.startswith("(") and not re.match(r"^K\d+_", obj_nm):
+                return obj_nm
         return str(v)
 
     tables: List[Table] = []
@@ -527,7 +534,7 @@ def extract_tables_from_zcode(story: GlulxStory) -> List[Table]:
         for c_idx, cp in enumerate(col_ptrs):
             col_meta = read_u16(cp + 2)
             kov_code = (col_meta >> 8) & 0x7F
-            raw_vals = [resolve_val(read_u16(cp + 6 + r * 2)) for r in range(num_rows)]
+            raw_vals = [resolve_val(read_u16(cp + 6 + r * 2), kov_code=kov_code) for r in range(num_rows)]
             non_blank = [rv for rv in raw_vals if rv != "--"]
             if non_blank and all(rv in obj_names_set for rv in non_blank) and kov_code == 8:
                 # Object/kind column (do not wrap object identifiers in quotes)

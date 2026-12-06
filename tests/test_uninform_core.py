@@ -118,3 +118,167 @@ def test_cli_version():
     res = subprocess.run([sys.executable, "-m", "uninform", "--version"], capture_output=True, text=True)
     assert res.returncode == 0
     assert "uninform" in res.stdout
+
+
+def test_lint_detects_blank_lines_in_quotes_and_codegen_collapses():
+    """Verify linter catches blank lines inside quotes and codegen collapses them to [paragraph break]."""
+    bad_src = '"Bad" by Tester\n\nFoyer is a room.\n\nInstead of jumping:\n\tsay "Line one.\n\nLine two.".\n'
+    bad_rep = validate_i7_source(bad_src, "bad.ni")
+    assert not bad_rep.is_clean
+    assert bad_rep.issue_counts["blank_lines_in_quotes"] == 1
+
+    from uninform.model import Rule
+    wm = WorldModel(
+        metadata=StoryMetadata(title="Good", author="Tester"),
+        rooms={"Foyer": Room(name="Foyer", description="Para one.\n\nPara two.")},
+        rules=[Rule(heading="Instead of jumping", rule_type="Instead", body_text="First.\n\nSecond.")],
+    )
+    src = decompile_to_source(wm)
+    assert "[paragraph break]" in src
+    assert validate_i7_source(src, "good.ni").is_clean
+
+
+def _make_zcode_story(**overrides):
+    from uninform.glulx import GlulxStory
+    kwargs = dict(
+        version=8,
+        ramstart=0x400,
+        extstart=0,
+        endmem=0,
+        stringtable=0,
+        inform_version="Z-code v8",
+        release=1,
+        serial="000000",
+        objects=[],
+        objects_by_addr={},
+        common_props={},
+        indiv_props={},
+        attribute_names=[],
+        action_names=[],
+        rule_strings=[],
+        all_strings={},
+    )
+    kwargs.update(overrides)
+    if not kwargs["endmem"] and kwargs.get("raw_data"):
+        kwargs["endmem"] = len(kwargs["raw_data"])
+    return GlulxStory(**kwargs)
+
+
+def test_release_mode_zcode_rules_emitted_via_rule_routines():
+    """Verify StoryAnalyzer emits substantive release-mode Z-code rule_routines when rule_strings is empty."""
+    from uninform.analyzer import StoryAnalyzer
+
+    raw = bytearray(0x1040)
+    raw[0] = 8  # Z-v8
+    # Routine at 0x800: 0 locals, print_paddr (0x8d) of 0x1000 // 8 = 0x0200, rtrue (0xb0)
+    raw[0x800:0x805] = b"\x00\x8d\x02\x00\xb0"
+
+    story = _make_zcode_story(
+        all_strings={0x1000: "Synthetic rule output."},
+        rule_routines={"Story rule at 800": 0x800},
+        raw_data=bytes(raw),
+    )
+    model = StoryAnalyzer(story).analyze()
+    assert len(model.rules) == 1
+    assert model.rules[0].heading == "This is the rule_800 rule"
+    src = decompile_to_source(model)
+    assert "This is the rule_800 rule:" in src
+    assert validate_i7_source(src, "rel.ni").is_clean
+
+
+def test_zcode_truncated_room_upgrade_avoids_duplicates():
+    """Verify truncated Z-code room names upgrade in-place rather than creating duplicate rooms."""
+    from uninform.analyzer import StoryAnalyzer
+    from uninform.glulx import GlulxObject, GlulxProperty
+
+    raw = bytearray(0x800)
+    raw[0] = 8
+    rm = GlulxObject(
+        addr=16,
+        obj_index=16,
+        hardware_name="Observato",
+        parent=0,
+        sibling=0,
+        child=0,
+        attributes=b"\x00" * 6,
+        attribute_names={"light"},
+        dict_words=["observato"],
+        properties={25: GlulxProperty(prop_id=25, name="IK1_Count", words=[0], flags=0)},
+    )
+    story = _make_zcode_story(
+        objects=[rm],
+        objects_by_addr={16: rm},
+        rule_strings=[(0x500, "Instead of jumping in the Observatory")],
+        raw_data=bytes(raw),
+    )
+    model = StoryAnalyzer(story).analyze()
+    assert list(model.rooms.keys()) == ["Observatory"]
+    assert "Observatory" not in model.either_or_properties
+
+
+def test_zcode_table_numeric_column_not_mapped_to_objects():
+    """Verify numeric Z-code table columns (kov_code=68) keep numbers instead of resolving object IDs."""
+    from uninform.glulx import GlulxObject
+    from uninform.tables import extract_tables_from_zcode
+
+    raw = bytearray(0x1000)
+    raw[0] = 8  # Z-v8
+    struct.pack_into(">H", raw, 0x04, 0x0800)  # high_mem
+    struct.pack_into(">H", raw, 0x06, 0x0800)  # init_pc
+    struct.pack_into(">H", raw, 0x08, 0x0700)  # dict_addr
+    struct.pack_into(">H", raw, 0x0A, 0x0200)  # obj_table_addr
+    struct.pack_into(">H", raw, 0x0C, 0x0280)  # globals_addr
+    struct.pack_into(">H", raw, 0x0E, 0x0780)  # static_mem
+
+    # Place a 1-column table at 0x0500 pointing to column array at 0x0520
+    # Column header: count=5 (3 rows + 2), meta=(68 << 8) [kov_code=68 number], dummy=0, rows=[1, 2, 3]
+    struct.pack_into(">HH", raw, 0x0500, 1, 0x0520)
+    struct.pack_into(">HHHHHH", raw, 0x0520, 5, 68 << 8, 0, 1, 2, 3)
+
+    objs = [
+        GlulxObject(addr=1, obj_index=1, hardware_name="Class", parent=0, sibling=0, child=0, attributes=b"\x00" * 6),
+        GlulxObject(addr=2, obj_index=2, hardware_name="Object", parent=0, sibling=0, child=0, attributes=b"\x00" * 6),
+        GlulxObject(addr=3, obj_index=3, hardware_name="Routine", parent=0, sibling=0, child=0, attributes=b"\x00" * 6),
+    ]
+    story = _make_zcode_story(
+        ramstart=0x0780,
+        objects=objs,
+        objects_by_addr={o.addr: o for o in objs},
+        raw_data=bytes(raw),
+    )
+    tables = extract_tables_from_zcode(story)
+    assert len(tables) == 1
+    assert tables[0].columns[0].col_type == "number"
+    assert tables[0].columns[0].values == ["1", "2", "3"]
+
+
+def test_cli_z5_settings_plist_and_verify_preflight(tmp_path):
+    """Verify .z5 bundles emit Version 5 Settings.plist and --verify fails fast without toolchain."""
+    z5 = bytearray(128)
+    z5[0] = 5
+    struct.pack_into(">H", z5, 0x04, 128)
+    struct.pack_into(">H", z5, 0x06, 128)
+    struct.pack_into(">H", z5, 0x08, 128)
+    struct.pack_into(">H", z5, 0x0A, 64)
+    struct.pack_into(">H", z5, 0x0C, 64)
+    struct.pack_into(">H", z5, 0x0E, 128)
+    z5_path = tmp_path / "mini.z5"
+    z5_path.write_bytes(bytes(z5))
+
+    bundle_out = tmp_path / "out_bundle"
+    res = subprocess.run(
+        [sys.executable, "-m", "uninform", str(z5_path), "--bundle", str(bundle_out)],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    plist = (bundle_out / "Story.inform" / "Settings.plist").read_text(encoding="utf-8")
+    assert "<string>Version 5</string>" in plist
+
+    res_v = subprocess.run(
+        [sys.executable, "-m", "uninform", str(z5_path), "--verify"],
+        capture_output=True,
+        text=True,
+    )
+    # Without local Inform 7 toolchain, exits 2 immediately without hanging/crashing
+    assert res_v.returncode in (0, 2)
