@@ -56,14 +56,24 @@ def compile_source(
     proj_dir = base_dir / "Story.inform"
     src_dir = proj_dir / "Source"
     b_dir = proj_dir / "Build"
+    ext_dir = base_dir / "External"
+    trans_dir = base_dir / "Transient"
     src_dir.mkdir(parents=True, exist_ok=True)
     b_dir.mkdir(parents=True, exist_ok=True)
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    trans_dir.mkdir(parents=True, exist_ok=True)
 
     story_ni = src_dir / "story.ni"
     story_ni.write_text(source_text, encoding="utf-8")
 
     # 1. Run ni compiler
-    ni_args = [str(ni), "-internal", str(internal), "-project", str(proj_dir)]
+    ni_args = [
+        str(ni),
+        "-internal", str(internal),
+        "-external", str(ext_dir),
+        "-transient", str(trans_dir),
+        "-project", str(proj_dir),
+    ]
     if target_format.lower() in ("z8", "zcode"):
         ni_args.insert(1, "-format=z8")
 

@@ -285,6 +285,12 @@ class Inform7CodeGenerator:
 
         # Custom relations detected in rule headings
         all_rules_text = " ".join(r.heading for r in self.model.rules)
+        if re.search(r"\bis divisible by\b", all_rules_text, re.IGNORECASE):
+            self.lines.append(
+                "To decide whether (N - a number) is divisible by (D - a number): "
+                "if the remainder after dividing N by D is 0, decide yes; decide no."
+            )
+            has_decls = True
         if re.search(r"\bexplains\b", all_rules_text):
             self.lines.append("Explaining relates various things to one thing. The verb to explain implies the explaining relation.")
             has_decls = True
@@ -344,7 +350,19 @@ class Inform7CodeGenerator:
                 self.lines.append(phrase)
                 self.lines.append("")
             else:
-                self.lines.append(f"To decide whether {phrase}: decide no.")
+                body_decide = "decide no."
+                m_pc = re.match(r"^(?:the\s+)?(.+?)\s+(?:is|are)\s+(not\s+)?([a-z][a-z\-]*)$", phrase.strip(), re.IGNORECASE)
+                if m_pc:
+                    s_raw = m_pc.group(1).strip().lower()
+                    neg_s = m_pc.group(2) or ""
+                    adj_s = m_pc.group(3).strip().lower()
+                    eop_l = {e.lower() for e in self.model.either_or_properties} | {"open", "closed", "locked", "unlocked"}
+                    if adj_s in eop_l:
+                        ent_cands = list(self.model.doors.keys()) + list(self.model.things.keys())
+                        matched_ent = next((e for e in ent_cands if s_raw in re.split(r"[\s\-]+", e.lower())), None)
+                        if matched_ent:
+                            body_decide = f"if the {matched_ent} is {neg_s}{adj_s}, decide yes; decide no."
+                self.lines.append(f"To decide whether {phrase}: {body_decide}")
             has_decls = True
 
         # Custom regions
@@ -364,10 +382,11 @@ class Inform7CodeGenerator:
         # Custom variables
         for var_name, var_type, init_val in self.model.variables:
             v_decl = var_name if var_name.lower().startswith("the ") else f"The {var_name}"
+            vt_decl = var_type if "that varies" in var_type.lower() else f"{var_type} that varies"
             if init_val and init_val not in ("nothing", '""', "0"):
-                self.lines.append(f"{v_decl} is a {var_type}. {v_decl} is {init_val}.")
+                self.lines.append(f"{v_decl} is a {vt_decl}. {v_decl} is {init_val}.")
             else:
-                self.lines.append(f"{v_decl} is a {var_type}.")
+                self.lines.append(f"{v_decl} is a {vt_decl}.")
             has_decls = True
 
         # Active flags

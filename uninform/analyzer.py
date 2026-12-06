@@ -1253,12 +1253,13 @@ class StoryAnalyzer:
             ("finding critical facts", "nothing"),
             ("swearing mildly", "nothing"),
             ("swearing obscenely", "nothing"),
-            ("going nowhere", "nothing"),
             ("going home", "nothing"),
             ("going onward to", "one thing"),
         ]:
             if any(special_act in s.lower() for _, s in self.story.rule_strings):
                 custom_acts[special_act] = arity
+        if "going nowhere" in custom_acts:
+            del custom_acts["going nowhere"]
 
         # Remove any action names that are actually entities, actors, or grammar keywords
         entity_names_lower = {t.lower() for t in model.things}
@@ -1349,7 +1350,18 @@ class StoryAnalyzer:
                     actions_with_rule_args.add(act.lower())
 
         story_arities = getattr(self.story, "action_arities", {})
+        target_text_second = {
+            t for phrase, rt, _ in self.story.grammar_directives
+            for t in [next((c for c in custom_acts if c.startswith(rt) or rt.startswith(c)), rt)]
+            if t in custom_acts and "[text]" in phrase.lower() and re.search(r"\[(?:some|any)[^\]]+\].*\[text\]", phrase, re.I)
+        }
         for target, max_args in target_max_args.items():
+            if target in target_has_text:
+                if max_args == 1:
+                    custom_acts[target] = "one topic"
+                else:
+                    custom_acts[target] = "one thing and one topic" if target in target_text_second else "one topic and one thing"
+                continue
             if target in story_arities:
                 custom_acts[target] = story_arities[target]
                 continue
@@ -1357,14 +1369,10 @@ class StoryAnalyzer:
                 if target not in actions_with_rule_args and custom_acts[target] not in ("one topic", "one topic and one thing"):
                     custom_acts[target] = "nothing"
             elif max_args == 1:
-                if target in target_has_text:
-                    custom_acts[target] = "one topic"
-                elif custom_acts[target] not in ("one topic", "one topic and one thing") and " and one " not in custom_acts[target]:
+                if custom_acts[target] not in ("one topic", "one topic and one thing") and " and one " not in custom_acts[target]:
                     custom_acts[target] = "one thing"
             elif max_args >= 2:
-                if target in target_has_text:
-                    custom_acts[target] = "one topic and one thing"
-                elif custom_acts[target] != "one topic and one thing" and " and one " not in custom_acts[target]:
+                if custom_acts[target] != "one topic and one thing" and " and one " not in custom_acts[target]:
                     custom_acts[target] = "two things"
 
         model.custom_actions = sorted(custom_acts.items())
@@ -1769,8 +1777,84 @@ class StoryAnalyzer:
                     if "short_name" in getattr(st_obj, "props_by_name", {}):
                         st_obj.props_by_name["short_name"].decoded_text = new_n
 
+        # Normalize truncated Z-code hyphenated stems (e.g. 'tinsel-s' / 'garland-') in rule headings
+        if is_zcode:
+            known_entities_lower = (
+                {r.lower() for r in model.rooms}
+                | {d.lower() for d in model.doors}
+                | {t.lower() for t in model.things}
+                | {a[0].lower() for a in model.custom_actions}
+                | set(STANDARD_DIRECTIONS)
+            )
+            stem_map: Dict[str, str] = {}
+            for _, rh in self.story.rule_strings:
+                for tok in re.findall(r"\b([a-zA-Z]+-[a-zA-Z\-]+)\b", rh):
+                    tok_l = tok.lower()
+                    if tok_l in known_entities_lower or tok_l in stem_map:
+                        continue
+                    best_dw_len = 0
+                    best_target = None
+                    for st_obj in getattr(self.story, "objects", []):
+                        target_n = st_obj.hardware_name or st_obj.short_name or ""
+                        if not target_n or target_n.lower() not in known_entities_lower:
+                            continue
+                        for dw in getattr(st_obj, "dict_words", []):
+                            dw_l = dw.lower()
+                            if (("-" in dw_l and len(dw_l) >= 6) or len(dw_l) >= 8) and tok_l.startswith(dw_l):
+                                if len(dw_l) > best_dw_len:
+                                    best_dw_len = len(dw_l)
+                                    best_target = target_n
+                    if best_target:
+                        stem_map[tok_l] = best_target
+            if stem_map:
+                new_rs: List[Tuple[int, str]] = []
+                for pos, rh in self.story.rule_strings:
+                    upd = rh
+                    for tok_l, tgt in stem_map.items():
+                        upd = re.sub(rf"\b{re.escape(tok_l)}\b", tgt, upd, flags=re.IGNORECASE)
+                    new_rs.append((pos, upd))
+                self.story.rule_strings = new_rs
+                if getattr(self.story, "rule_routines", None):
+                    new_rr: Dict[str, int] = {}
+                    for rh, raddr in self.story.rule_routines.items():
+                        upd = rh
+                        for tok_l, tgt in stem_map.items():
+                            upd = re.sub(rf"\b{re.escape(tok_l)}\b", tgt, upd, flags=re.IGNORECASE)
+                        new_rr[upd] = raddr
+                    self.story.rule_routines = new_rr
+
         # Rules extraction with fully populated domain model
         model.rules = self._extract_rules(model)
+
+        # Any action targeted by Before/Instead/After cannot be an out-of-world action
+        oow_low = {a.lower(): a for a in model.out_of_world_actions}
+        for rule in model.rules:
+            m_oow = re.match(r"^(?:Before|Instead of|After)\s+([a-z][a-z \-]+?)(?:\s+(?:when|while|for|in|from|with|:)|$)", rule.heading, re.IGNORECASE)
+            if m_oow:
+                act_cand = m_oow.group(1).strip().lower()
+                if act_cand in oow_low:
+                    orig_a = oow_low.pop(act_cand)
+                    if orig_a in model.out_of_world_actions:
+                        model.out_of_world_actions.remove(orig_a)
+                    if not any(a[0].lower() == act_cand for a in model.custom_actions):
+                        model.custom_actions.append((orig_a, "nothing"))
+
+        # Declare off-stage holder things for unknown 'when the <subj> is <either_or_adj>' rule subjects
+        eop_lower = {p.lower() for p in model.either_or_properties}
+        known_subjs = (
+            {r.lower() for r in model.rooms}
+            | {d.lower() for d in model.doors}
+            | {t.lower() for t in model.things}
+            | {v[0].lower() for v in model.variables if isinstance(v, tuple) and v}
+            | {"player", "noun", "second noun", "location", "person asked", "something", "someone"}
+        )
+        for rule in model.rules:
+            for m_w in re.finditer(r"\bwhen\s+(?:the\s+)?([a-z][a-z ]+?)\s+is\s+(?:not\s+)?([a-z][a-z\-]*)\b", rule.heading, re.IGNORECASE):
+                subj = m_w.group(1).strip()
+                adj = m_w.group(2).strip().lower()
+                if adj in eop_lower and subj.lower() not in known_subjs and len(subj.split()) <= 3:
+                    model.things[subj] = Thing(name=subj, kind="thing", location="")
+                    known_subjs.add(subj.lower())
 
         # Extract SceneQuestions triggers and helper decision phrases in Z-code stories
         if is_zcode and self.story.raw_data:
@@ -1798,8 +1882,10 @@ class StoryAnalyzer:
                     if w_p in self.story.all_strings:
                         return None
                     r_addr = None
-                    if 0 < w_p < len(raw_b) - 4:
+                    if 0 < w_p < z_high_mem and w_p + 4 <= len(raw_b):
                         tag_w, ptr_w = struct.unpack(">HH", raw_b[w_p:w_p+4])
+                        if tag_w == 0x0023:
+                            return None
                         if tag_w == 0x0061 and self.story.ramstart <= ptr_w * scale < len(raw_b):
                             r_addr = ptr_w * scale
                     if r_addr is None and z_high_mem <= w_p * scale < len(raw_b) and raw_b[w_p * scale] <= 15:
@@ -2000,9 +2086,12 @@ class StoryAnalyzer:
             existing_headings = {r.heading for r in model.rules}
             ref_phrases: set[tuple[int, int]] = set()
             ref_fns: set[int] = set()
+            ref_fn_types: Dict[int, str] = {}
             ref_rules: set[int] = set()
-            ref_actions: Dict[int, str] = {}
+            ref_action_arities: Dict[int, Set[Tuple[str, str]]] = {}
             ref_globals: set[int] = set()
+            rooms_l = {r.lower() for r in model.rooms}
+            things_l = {t.lower() for t in model.things} | {d.lower() for d in model.doors}
 
             def _scan_lines(lines_to_scan: List[str]) -> None:
                 for ln in lines_to_scan:
@@ -2010,31 +2099,51 @@ class StoryAnalyzer:
                     for m_p in re.finditer(r"\bphrase_([0-9a-f]+)\b", no_q_ln):
                         p_hex = int(m_p.group(1), 16)
                         m_w = re.search(rf"\bphrase_{m_p.group(1)}\s+with\s+([^;.:]+)", no_q_ln)
-                        arity = len([x for x in m_w.group(1).split(",") if x.strip()]) if m_w else 0
+                        if m_w:
+                            parts_w = [x for x in re.split(r"\s+and\s+|,", m_w.group(1)) if x.strip()]
+                            arity = len(parts_w)
+                        else:
+                            arity = 0
                         ref_phrases.add((p_hex, arity))
                     for m_f in re.finditer(r"\bfn_([0-9a-f]+)\b", no_q_ln):
-                        ref_fns.add(int(m_f.group(1), 16))
+                        fid = int(m_f.group(1), 16)
+                        ref_fns.add(fid)
+                        if fid not in ref_fn_types:
+                            hx = m_f.group(1)
+                            m_cmp1 = re.search(rf"\bresult of fn_{hx}\s+for\s+.+?\s+is\s+(?:the\s+)?([A-Za-z0-9_\- ]+)", no_q_ln)
+                            m_cmp2 = re.search(rf"\b(?:if\s+)?(?:the\s+)?([A-Za-z0-9_\- ]+?)\s+is\s+result of fn_{hx}\b", no_q_ln)
+                            cand_rhs = (m_cmp1.group(1) if m_cmp1 else (m_cmp2.group(1) if m_cmp2 else "")).strip().lower()
+                            if cand_rhs in rooms_l:
+                                ref_fn_types[fid] = "room"
+                            elif cand_rhs in things_l or cand_rhs == "player":
+                                ref_fn_types[fid] = "thing"
                     for m_r in re.finditer(r"\brule_([0-9a-f]+)\b", no_q_ln):
                         ref_rules.add(int(m_r.group(1), 16))
                     for m_a in re.finditer(r"\btry\s+action_(\d+)(?:\s+([^;.:]+))?", no_q_ln):
                         aid = int(m_a.group(1))
                         tail = (m_a.group(2) or "").strip()
-                        if aid not in ref_actions:
-                            ref_actions[aid] = "one thing" if tail else "nothing"
+                        if tail and " to " in tail:
+                            ref_action_arities.setdefault(aid, set()).add(("two things", "to"))
+                        elif tail:
+                            ref_action_arities.setdefault(aid, set()).add(("one thing", ""))
+                        else:
+                            ref_action_arities.setdefault(aid, set()).add(("nothing", ""))
                     for m_g in re.finditer(r"\bglobal_(\d+)\b", no_q_ln):
                         ref_globals.add(int(m_g.group(1)))
 
             for r in model.rules:
                 _scan_lines(list(r.code_actions or []) + list(r.multiline_body or []))
 
+            def _phrase_head(pp: int, arity: int) -> str:
+                if arity == 0:
+                    return f"To run phrase_{pp:x}"
+                args_decl = " and ".join(f"(a{k} - a value)" for k in range(1, arity + 1))
+                return f"To run phrase_{pp:x} with {args_decl}"
+
             # 1. Emit To run phrase_<hex> definitions for every referenced (phrase, arity)
             lifted_bodies = 0
             for p_packed, arity in sorted(ref_phrases):
-                if arity == 0:
-                    p_head = f"To run phrase_{p_packed:x}"
-                else:
-                    args_decl = ", ".join(f"(a{k} - a value)" for k in range(1, arity + 1))
-                    p_head = f"To run phrase_{p_packed:x} with {args_decl}"
+                p_head = _phrase_head(p_packed, arity)
                 if p_head in existing_headings:
                     continue
                 p_lines: List[str] = []
@@ -2060,20 +2169,25 @@ class StoryAnalyzer:
 
             # 1b. Closure pass: declare any nested phrase_<hex> referenced inside lifted phrase bodies
             for p_packed, arity in sorted(ref_phrases):
-                if arity == 0:
-                    p_head = f"To run phrase_{p_packed:x}"
-                else:
-                    args_decl = ", ".join(f"(a{k} - a value)" for k in range(1, arity + 1))
-                    p_head = f"To run phrase_{p_packed:x} with {args_decl}"
+                p_head = _phrase_head(p_packed, arity)
                 if p_head not in existing_headings:
                     model.rules.append(Rule(heading=p_head, multiline_body=["do nothing."]))
                     existing_headings.add(p_head)
 
-            # 2. Emit To decide which number is result of fn_<hex> for (x - a value) for every referenced fn_<hex>
+            # 2. Emit To decide which <kind> is result of fn_<hex> for (x - a value) for every referenced fn_<hex>
+            first_room_val = next(iter(model.rooms), "nowhere")
+            def _fn_decl(fp: int) -> Tuple[str, str]:
+                fk = ref_fn_types.get(fp, "number")
+                if fk == "room":
+                    return f"To decide which room is result of fn_{fp:x} for (x - a value)", f"decide on {first_room_val}."
+                if fk == "thing":
+                    return f"To decide which thing is result of fn_{fp:x} for (x - a value)", "decide on the player."
+                return f"To decide which number is result of fn_{fp:x} for (x - a value)", "decide on 0."
+
             for f_packed in sorted(ref_fns):
-                f_head = f"To decide which number is result of fn_{f_packed:x} for (x - a value)"
+                f_head, f_body = _fn_decl(f_packed)
                 if f_head not in existing_headings:
-                    model.rules.append(Rule(heading=f_head, multiline_body=["decide on 0."]))
+                    model.rules.append(Rule(heading=f_head, multiline_body=[f_body]))
                     existing_headings.add(f_head)
 
             # 3. Emit named rule declarations for every referenced rule_<hex>
@@ -2102,23 +2216,61 @@ class StoryAnalyzer:
 
             # 3b. Final closure for any nested phrase_*/fn_* referenced inside lifted rule_<hex> bodies
             for p_packed, arity in sorted(ref_phrases):
-                p_head = f"To run phrase_{p_packed:x}" if arity == 0 else f"To run phrase_{p_packed:x} with " + ", ".join(f"(a{k} - a value)" for k in range(1, arity + 1))
+                p_head = _phrase_head(p_packed, arity)
                 if p_head not in existing_headings:
                     model.rules.append(Rule(heading=p_head, multiline_body=["do nothing."]))
                     existing_headings.add(p_head)
             for f_packed in sorted(ref_fns):
-                f_head = f"To decide which number is result of fn_{f_packed:x} for (x - a value)"
+                f_head, f_body = _fn_decl(f_packed)
                 if f_head not in existing_headings:
-                    model.rules.append(Rule(heading=f_head, multiline_body=["decide on 0."]))
+                    model.rules.append(Rule(heading=f_head, multiline_body=[f_body]))
                     existing_headings.add(f_head)
 
-            # 4. Auto-declare any remaining referenced action_N custom actions
-            existing_acts = {a[0].lower() for a in model.custom_actions if isinstance(a, tuple) and a}
-            for aid, arity_str in sorted(ref_actions.items()):
-                aname = f"action_{aid}"
-                if aname not in existing_acts:
-                    model.custom_actions.append((aname, arity_str))
-                    existing_acts.add(aname)
+            # 4. Auto-declare or disambiguate arity for any referenced action_N custom actions
+            act_idx_map = {a[0].lower(): i for i, a in enumerate(model.custom_actions) if isinstance(a, tuple) and a}
+            multi_arity_rewrites: Dict[int, Dict[str, str]] = {}
+            for aid, arities in sorted(ref_action_arities.items()):
+                base_name = f"action_{aid}"
+                if len(arities) == 1:
+                    arity_str, prep = next(iter(arities))
+                    decl_name = f"{base_name} it {prep}" if prep else base_name
+                    if base_name in act_idx_map:
+                        model.custom_actions[act_idx_map[base_name]] = (decl_name, arity_str)
+                    elif decl_name not in act_idx_map:
+                        act_idx_map[decl_name] = len(model.custom_actions)
+                        model.custom_actions.append((decl_name, arity_str))
+                else:
+                    rew: Dict[str, str] = {}
+                    for arity_str, prep in sorted(arities):
+                        if arity_str == "nothing":
+                            sname = base_name
+                        elif arity_str == "one thing":
+                            sname = f"{base_name}_one"
+                            rew["one"] = sname
+                        else:
+                            sname = f"{base_name}_two"
+                            rew["two"] = sname
+                        decl_name = f"{sname} it {prep}" if prep else sname
+                        if sname == base_name and base_name in act_idx_map:
+                            model.custom_actions[act_idx_map[base_name]] = (decl_name, arity_str)
+                        elif decl_name not in act_idx_map:
+                            act_idx_map[decl_name] = len(model.custom_actions)
+                            model.custom_actions.append((decl_name, arity_str))
+                    if rew:
+                        multi_arity_rewrites[aid] = rew
+
+            if multi_arity_rewrites:
+                def _rewrite_action_ln(ln: str) -> str:
+                    for aid_r, rw_map in multi_arity_rewrites.items():
+                        if "two" in rw_map:
+                            ln = re.sub(rf"\btry\s+action_{aid_r}\s+([^;.:]+?\s+to\s+[^;.:]+)", rf"try {rw_map['two']} \1", ln)
+                        if "one" in rw_map:
+                            ln = re.sub(rf"\btry\s+action_{aid_r}\s+(?!to\b)([^;.:]+)", rf"try {rw_map['one']} \1", ln)
+                    return ln
+                for r in model.rules:
+                    r.code_actions = [_rewrite_action_ln(x) for x in r.code_actions]
+                    if r.multiline_body:
+                        r.multiline_body = [_rewrite_action_ln(x) for x in r.multiline_body]
 
             # 5. Auto-declare any remaining referenced global_N variables with inferred kind
             existing_vars = {v[0] for v in model.variables if isinstance(v, tuple) and v}
@@ -2139,6 +2291,15 @@ class StoryAnalyzer:
                         ginit = next(iter(model.rooms), "room")
                     model.variables.append((gname, gkind, ginit))
                     existing_vars.add(gname)
+
+            # 6. Auto-declare inferred test_attr_setters predicates (like 'concealing') if used in rules
+            eop_cur = {p.lower() for p in model.either_or_properties}
+            cond_blob = "\n".join(model.condition_phrases).lower()
+            for pred_adj in set(getattr(lifter, "test_attr_setters", {}).values()):
+                pl = pred_adj.lower()
+                if pl not in eop_cur and pl not in cond_blob and re.search(rf"\bis\s+(?:not\s+)?{re.escape(pl)}\b", all_rule_blob):
+                    model.either_or_properties.append(pred_adj)
+                    eop_cur.add(pl)
 
         return model
 
