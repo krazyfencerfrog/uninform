@@ -83,6 +83,7 @@ class Thing:
     matching_key: Optional[str] = None
     contents: List["Thing"] = field(default_factory=list)
     printed_name: str = ""
+    dict_words: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -109,6 +110,7 @@ class Room:
     exits: Dict[str, str] = field(default_factory=dict)  # direction -> target room/door name
     things: List[Thing] = field(default_factory=list)
     printed_name: str = ""
+    dict_words: List[str] = field(default_factory=list)
 
 
 @dataclass

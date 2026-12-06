@@ -520,7 +520,8 @@ class StoryAnalyzer:
                 is_wearable="clothing" in t_obj.attribute_names,
                 is_worn="worn" in t_obj.attribute_names,
                 is_edible="edible" in t_obj.attribute_names,
-                printed_name=printed_name
+                printed_name=printed_name,
+                dict_words=list(getattr(t_obj, "dict_words", [])),
             )
 
             # Custom conditions (Z-code stores custom either/or attributes at bit 37 + idx in the 48-bit header)
@@ -2088,6 +2089,7 @@ class StoryAnalyzer:
             ref_fns: set[int] = set()
             ref_fn_types: Dict[int, str] = {}
             ref_rules: set[int] = set()
+            ref_events: set[int] = set()
             ref_action_arities: Dict[int, Set[Tuple[str, str]]] = {}
             ref_globals: set[int] = set()
             rooms_l = {r.lower() for r in model.rooms}
@@ -2096,6 +2098,8 @@ class StoryAnalyzer:
             def _scan_lines(lines_to_scan: List[str]) -> None:
                 for ln in lines_to_scan:
                     no_q_ln = re.sub(r'"[^"]*"', '""', ln)
+                    for m_e in re.finditer(r"\bevent_([0-9a-f]+)\s+triggers\s+in\b", no_q_ln):
+                        ref_events.add(int(m_e.group(1), 16))
                     for m_p in re.finditer(r"\bphrase_([0-9a-f]+)\b", no_q_ln):
                         p_hex = int(m_p.group(1), 16)
                         m_w = re.search(rf"\bphrase_{m_p.group(1)}\s+with\s+([^;.:]+)", no_q_ln)
@@ -2214,7 +2218,34 @@ class StoryAnalyzer:
                     model.rules.append(Rule(heading=r_head, multiline_body=out_r))
                     existing_headings.add(r_head)
 
-            # 3b. Final closure for any nested phrase_*/fn_* referenced inside lifted rule_<hex> bodies
+            # 3b. Emit timed-event handlers for every referenced event_<hex> triggers in N turns from now
+            seen_events: set[int] = set()
+            while ref_events - seen_events:
+                for ev_packed in sorted(ref_events - seen_events):
+                    seen_events.add(ev_packed)
+                    ev_head = f"At the time when event_{ev_packed:x} triggers"
+                    if ev_head not in existing_headings:
+                        ev_addr = ev_packed * lifter.scale
+                        ev_lines: List[str] = []
+                        if lifter.parser.high_mem <= ev_addr < len(lifter.data) - 4:
+                            try:
+                                cand_ev = lift_routine_via_cfg(lifter, ev_head, ev_addr + 1, min(ev_addr + 256, len(lifter.data)))
+                                if cand_ev and len(cand_ev) <= 35:
+                                    ev_lines = cand_ev
+                            except Exception:
+                                pass
+                        if ev_lines:
+                            out_ev = [
+                                le if le.rstrip().endswith((":", ";", ".")) else (f"{le}." if idx_e == len(ev_lines) - 1 else f"{le};")
+                                for idx_e, le in enumerate(ev_lines)
+                            ]
+                            _scan_lines(out_ev)
+                        else:
+                            out_ev = ["do nothing."]
+                        model.rules.append(Rule(heading=ev_head, multiline_body=out_ev))
+                        existing_headings.add(ev_head)
+
+            # 3c. Final closure for any nested phrase_*/fn_* referenced inside lifted rule_<hex>/event_<hex> bodies
             for p_packed, arity in sorted(ref_phrases):
                 p_head = _phrase_head(p_packed, arity)
                 if p_head not in existing_headings:
