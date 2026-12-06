@@ -21,14 +21,25 @@ def compile_z8_story(source_text: str, tmp_path: Path) -> Path:
     proj_dir = tmp_path / "Story.inform"
     source_dir = proj_dir / "Source"
     build_dir = proj_dir / "Build"
+    ext_dir = tmp_path / "External"
+    trans_dir = tmp_path / "Transient"
     source_dir.mkdir(parents=True, exist_ok=True)
     build_dir.mkdir(parents=True, exist_ok=True)
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    trans_dir.mkdir(parents=True, exist_ok=True)
 
     (source_dir / "story.ni").write_text(source_text, encoding="utf-8")
 
     # Run ni with -format=z8
     ni_res = subprocess.run(
-        [str(NI_BIN), "-internal", str(INTERNAL_DIR), "-format=z8", "-project", str(proj_dir)],
+        [
+            str(NI_BIN),
+            "-internal", str(INTERNAL_DIR),
+            "-external", str(ext_dir),
+            "-transient", str(trans_dir),
+            "-format=z8",
+            "-project", str(proj_dir),
+        ],
         capture_output=True,
         text=True,
         errors="replace"
@@ -90,7 +101,9 @@ Instead of pondering the ancient tome:
     assert recompiled_z8.is_file()
 
     # If dfrotz is available, test interpreter execution
-    dfrotz = REPO_ROOT / "toolchain/frotz/dfrotz"
+    dfrotz = REPO_ROOT / "toolchain/bin/dfrotz"
+    if not dfrotz.is_file():
+        dfrotz = REPO_ROOT / "toolchain/frotz/dfrotz"
     if dfrotz.is_file():
         p = subprocess.run(
             [str(dfrotz), "-m", str(recompiled_z8)],

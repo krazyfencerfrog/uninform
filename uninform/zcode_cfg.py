@@ -618,7 +618,7 @@ def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int) 
                     stmts.append(f"place {sc_o} in scope")
                 elif lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     arg_strs = [_res_val(a, stack) or str(a) for a in zi.ops[1:]]
-                    stmts.append(f"run phrase_{fn:x} with {', '.join(arg_strs)}")
+                    stmts.append(f"run phrase_{fn:x} with {' and '.join(arg_strs)}")
                 continue
 
             if op == "call_vn2" and len(zi.ops) >= 4 and isinstance(zi.ops[0], int):
@@ -637,15 +637,12 @@ def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int) 
                         stmts.append(f"try {act_n} {n_op}")
                     else:
                         stmts.append(f"try {act_n}")
-                elif lifter.place_in_scope_fn and fn == lifter.place_in_scope_fn:
-                    sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
-                    stmts.append(f"place {sc_o} in scope")
-                elif lifter.place_in_scope_fn and fn == lifter.place_in_scope_fn:
+                elif getattr(lifter, "place_in_scope_fn", None) and fn == lifter.place_in_scope_fn:
                     sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
                     stmts.append(f"place {sc_o} in scope")
                 elif fn != getattr(lifter, "db_rule_fn", None) and lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     arg_strs = [_res_val(a, stack) or str(a) for a in zi.ops[1:]]
-                    stmts.append(f"run phrase_{fn:x} with {', '.join(arg_strs)}")
+                    stmts.append(f"run phrase_{fn:x} with {' and '.join(arg_strs)}")
                 continue
 
             if op == "call_2s" and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
@@ -914,15 +911,24 @@ def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int) 
                 if body_lines:
                     if has_tree_iter:
                         lines.append("repeat with item running through things:")
+                        for bl in body_lines:
+                            lines.append("\t" + bl)
                     elif hdr_cond and not hdr_cond.startswith("__LOOP_"):
                         # If true_target exits loop, loop runs while NOT hdr_cond
                         loop_c = _negate_simple(hdr_cond) if hdr_blk.true_target == exit_blk else hdr_cond
                         loop_c = _negate_simple(loop_c[5:-1]) if (loop_c.startswith("not (") and loop_c.endswith(")")) else loop_c
-                        lines.append(f"while {loop_c}:")
+                        if re.match(r"^(?:the\s+)?(?:item|noun)\s+is\s+not\s+0$", loop_c, re.IGNORECASE):
+                            lines.append("repeat with item running through things:")
+                            for bl in body_lines:
+                                lines.append("\t" + re.sub(r"\bthe\s+(?:item|noun)\b", "item", bl))
+                        else:
+                            lines.append(f"while {loop_c}:")
+                            for bl in body_lines:
+                                lines.append("\t" + bl)
                     else:
                         lines.append("repeat:")
-                    for bl in body_lines:
-                        lines.append("\t" + bl)
+                        for bl in body_lines:
+                            lines.append("\t" + bl)
                 curr = exit_blk
                 continue
             visited_region.add(curr)

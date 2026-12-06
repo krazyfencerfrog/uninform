@@ -2243,7 +2243,7 @@ class ZCodeLifter:
                 elif sl_r[i_r:i_r+2] == b"\xd9\x0f" and sl_r[i_r+6:i_r+10] == b"\x00\xa0\x00\x41":
                     fn_f = (sl_r[i_r+2] << 8) | sl_r[i_r+3]
                     fr_c[fn_f] = fr_c.get(fn_f, 0) + 1
-                elif sl_r[i_r] == 0xfa and sl_r[i_r+1] in (0x11, 0x13, 0x17) and sl_r[i_r+5] == 0x00:
+                elif sl_r[i_r] in (0xf9, 0xfa) and sl_r[i_r+1] in (0x11, 0x13, 0x17) and sl_r[i_r+5] == 0x00:
                     fn_p = (sl_r[i_r+2] << 8) | sl_r[i_r+3]
                     pis_c[fn_p] = pis_c.get(fn_p, 0) + 1
         if wgp_c:
@@ -2819,7 +2819,12 @@ class ZCodeLifter:
             if v == self.second_var:
                 return "the second noun"
             if 1 <= v <= 15:
-                return getattr(self, "_active_local_names", {}).get(v, "the nominee")
+                active = getattr(self, "_active_local_names", {})
+                if v in active:
+                    return active[v]
+                if len(active) == 1:
+                    return next(iter(active.values()))
+                return "the noun"
             return None
         obj_num = op[1] if isinstance(op, tuple) else op
         if not obj_num or obj_num <= 0:
@@ -5112,12 +5117,12 @@ class ZCodeLifter:
                         elif isinstance(op2, tuple) and op2[0] == "var":
                             var_id = op2[1]
                             is_bare = is_short_printer or op1 == 0x443e
-                            if var_id in (0x4c, 60):
+                            if var_id == self.noun_var or var_id in (0x4c, 60):
                                 tok = "[noun]" if is_bare else ("[The noun]" if op1 in (0x441f, 0x4433) else "[the noun]")
                                 emit_stmt(f'say "{tok}"')
                                 curr = next_pc
                                 continue
-                            elif var_id in (0x4d, 61):
+                            elif var_id == self.second_var or var_id in (0x4d, 61):
                                 tok = "[second noun]" if is_bare else "[the second noun]"
                                 emit_stmt(f'say "{tok}"')
                                 curr = next_pc
@@ -5132,7 +5137,7 @@ class ZCodeLifter:
                                     called_n = self._active_local_names[var_id].removeprefix("the ")
                                 else:
                                     m_called = list(re.finditer(r"\(\s*called\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)\s*\)", heading, re.I))
-                                    called_n = m_called[-1].group(1).strip() if m_called else "nominee"
+                                    called_n = m_called[-1].group(1).strip() if m_called else "noun"
                                 art_p = "The " if op1 == 0x4a50 else "the "
                                 tok = f"[{called_n}]" if is_bare else f"[{art_p}{called_n}]"
                                 emit_stmt(f'say "{tok}"')
