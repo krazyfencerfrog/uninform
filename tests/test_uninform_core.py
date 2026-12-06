@@ -445,3 +445,96 @@ def test_zcode_direct_packed_props_and_dynamic_deadflag():
     assert lifted.end_story is True
     assert lifted.end_story_finally is True
     assert lifted.end_story_saying == "Victory achieved"
+
+
+def test_runner_dfrotz_room_order_and_midline_prompt_parsing():
+    """Verify GameRunner prefers printed prose room headers and ignores mid-line parser '>' tips."""
+    from uninform.runner import GameRunner
+
+    runner = GameRunner()
+    raw = (
+        " Workshop   0/1\n"
+        "Workshop\nA quiet bench.\n\n"
+        "> Workshop   0/1\n"
+        "I only understood the first part of that.\n"
+        "You might try: >EXAMINE BENCH\n\n"
+        "> Workshop   0/2\n"
+        "You will need to be more specific.\n\n"
+        "> Workshop   0/2\n"
+        "Vault\nStone walls surround you.\n\n"
+        "> Vault   0/3\n"
+        "Are you sure you want to quit? "
+    )
+    turns = runner._parse_turns(raw, ["examine bench", "drop nothing", "north"])
+    assert len(turns) == 3
+    assert turns[0].is_rejected is True
+    assert "You might try: >EXAMINE BENCH" in turns[0].response
+    assert turns[1].is_rejected is True
+    assert turns[2].room_name == "Vault"
+    assert turns[2].is_rejected is False
+
+
+def test_zcode_timed_event_and_global_var_storew_lifting():
+    """Verify SetTimedEvent discovery and Global_Vars storew assignment in CFG lifting."""
+    import struct
+    from uninform.zcode import parse_zcode_to_story
+    from uninform.bytecode import ZCodeLifter
+    from uninform.zcode_cfg import lift_routine_via_cfg
+
+    raw = bytearray(0x3000)
+    raw[0] = 8  # Z-machine v8
+    struct.pack_into(">H", raw, 0x04, 0x1000)  # high_mem
+    struct.pack_into(">H", raw, 0x06, 0x1100)  # initial_pc
+    struct.pack_into(">H", raw, 0x08, 0x0800)  # dict
+    struct.pack_into(">H", raw, 0x0A, 0x0200)  # object_table
+    struct.pack_into(">H", raw, 0x0C, 0x0300)  # globals_table
+    struct.pack_into(">H", raw, 0x0E, 0x0900)  # static_mem
+    struct.pack_into(">H", raw, 0x18, 0x0700)  # abbrev_table
+
+    # Global_Vars array in static/ram at 0x0400 -> slot 1 initialized to 0
+    gv_base = 0x0400
+
+    # Dummy timed event target routine at 0x1400 (packed 0x1400 // 8 = 0x0280)
+    ev_addr = 0x1400
+    raw[ev_addr] = 0x00
+    raw[ev_addr + 1] = 0xB0
+
+    # Dummy SetTimedEvent helper at 0x1500 (packed 0x02A0): 0 locals, rtrue
+    ste_addr = 0x1500
+    raw[ste_addr] = 0x00
+    raw[ste_addr + 1] = 0xB0
+
+    # Routine at r_addr (0x1600): calls SetTimedEvent twice (type byte 0x05) + storew gv_base, 1, 7 -> rtrue
+    r_addr = 0x1600
+    raw[r_addr] = 0x00
+    p = r_addr + 1
+    # f9 05 <ste> <ev> 03  (large const, large const, small const 3, omitted -> 0b00_00_01_11 = 0x07? Wait:
+    # operand types MSB-first: op0=large(00), op1=large(00), op2=small(01), op3=omitted(11) => 0x07!)
+    raw[p:p+2] = b"\xf9\x07"
+    struct.pack_into(">HH", raw, p + 2, ste_addr // 8, ev_addr // 8)
+    raw[p + 6] = 3
+    p += 7
+    # Repeat SetTimedEvent in another routine/address at 0x1700 so count >= 2
+    raw[0x1700:0x1703] = b"\x00\xf9\x07"
+    struct.pack_into(">HH", raw, 0x1703, ste_addr // 8, ev_addr // 8)
+    raw[0x1707] = 2
+    raw[0x1708] = 0xB0
+
+    # storew gv_base, 1, 7 (0xe1, types 00_01_01_11 = 0x17, large gv_base, byte 1, byte 7)
+    raw[p:p+2] = b"\xe1\x17"
+    struct.pack_into(">H", raw, p + 2, gv_base)
+    raw[p + 4] = 1
+    raw[p + 5] = 7
+    p += 6
+    raw[p] = 0xB0
+    p += 1
+
+    story = parse_zcode_to_story(bytes(raw))
+    lifter = ZCodeLifter(story)
+    lifter.set_timed_event_fn = ste_addr // 8
+    lifter.gv_base = gv_base
+    lifter.gv_slot_names = {1: "stage count"}
+
+    lines = lift_routine_via_cfg(lifter, "Instead of pulling lever", r_addr + 1, p)
+    assert f"event_{ev_addr // 8:x} triggers in 3 turns from now" in lines
+    assert "now stage count is 7" in lines

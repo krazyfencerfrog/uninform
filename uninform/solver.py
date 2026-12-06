@@ -99,6 +99,13 @@ class Inform7Solver:
 
         self.movement_rule_items = self._find_movement_rule_items()
         self.rule_relevant_items = self._find_rule_relevant_items()
+        self._number_vars: Dict[str, str] = {
+            vname.lower(): (str(vinit).strip() if str(vinit).strip().lstrip("-").isdigit() else "0")
+            for vname, vtype, vinit in getattr(self.model, "variables", [])
+            if "number" in str(vtype).lower()
+        }
+        self.timed_events: Dict[str, List[Dict[str, object]]] = {}
+        self.rule_action_items: Set[str] = set()
         self.state_defaults, self.rule_actions, self.auto_turn_rules, self.teleport_only_doors = (
             self._analyze_rule_state_graph()
         )
@@ -245,6 +252,24 @@ class Inform7Solver:
             return bname, k
         return None
 
+    def _cmd_noun(self, name: str) -> str:
+        """Return a command noun phrase compatible with the story's dictionary words."""
+        obj = self.model.things.get(name) or self.model.doors.get(name)
+        dict_words = list(getattr(obj, "dict_words", None) or []) if obj else []
+        if not dict_words:
+            return name
+        dw_set = {w.lower() for w in dict_words}
+        tokens = [w for w in name.split() if w]
+        words_clean = [w.lower().strip(",.") for w in tokens]
+        if words_clean and all(w in dw_set for w in words_clean):
+            return name
+        matched = [w for w in tokens if w.lower().strip(",.") in dw_set]
+        if matched:
+            if "of" in words_clean and "of" not in dw_set:
+                return matched[0]
+            return " ".join(matched)
+        return dict_words[0]
+
     def _build_blocked_take_items(self) -> Set[str]:
         """Identify items whose 'taking' action is unconditionally rejected by a rule."""
         blocked: Set[str] = set()
@@ -269,9 +294,42 @@ class Inform7Solver:
             blocked.add(res[1])
         return blocked
 
-    def _parse_cond_expr(self, expr: str) -> Optional[Tuple[str, str, bool]]:
-        """Parse '<subject> is [not] <adjective>' into canonical (subj, attr, want_true)."""
+    def _parse_cond_expr(self, expr: str) -> Optional[Tuple[str, str, object]]:
+        """Parse condition expressions into canonical (subj, attr, want_val)."""
         clean = expr.strip().rstrip(":;.,").strip()
+
+        # 1. Incorporation relation: '<x> is [not] part of <y>'
+        m_po = re.match(
+            r"^(?:the\s+|a\s+|an\s+)?([A-Za-z0-9_ \-']+?)\s+is\s+(not\s+)?part\s+of\s+(?:the\s+|a\s+|an\s+)?([A-Za-z0-9_ \-']+?)$",
+            clean,
+            re.IGNORECASE,
+        )
+        if m_po:
+            r1 = self._resolve_target_entity(m_po.group(1).strip(), prefer="thing")
+            r2 = self._resolve_target_entity(m_po.group(3).strip(), prefer="thing")
+            if r1 and r2:
+                return f"{r1[1].lower()}@{r2[1].lower()}", "part_of", not bool(m_po.group(2))
+
+        # 2. Numeric variable comparison: '<var> is [not|at least|at most] <N>' or '<var> >|< <N>'
+        num_vars = getattr(self, "_number_vars", {})
+        m_num = re.match(
+            r"^(?:the\s+)?([A-Za-z0-9_ \-']+?)\s+(is\s+not|is\s+at\s+least|is\s+at\s+most|is|>=|<=|>|<)\s+(-?\d+)$",
+            clean,
+            re.IGNORECASE,
+        )
+        if m_num:
+            v_low = m_num.group(1).strip().lower()
+            if v_low in num_vars:
+                op_raw = re.sub(r"\s+", " ", m_num.group(2).strip().lower())
+                op_map = {
+                    "is": "==", "is not": "!=",
+                    "is at least": ">=", ">=": ">=",
+                    "is at most": "<=", "<=": "<=",
+                    ">": ">", "<": "<",
+                }
+                return f"var:{v_low}", "num", f"{op_map[op_raw]}{m_num.group(3)}"
+
+        # 3. Standard '<subject> is [not] <adjective>'
         m_c = re.match(r"^(?:the\s+|a\s+|an\s+)?([A-Za-z0-9_ \-']+?)\s+is\s+(not\s+)?([a-z][a-z\-]*)$", clean, re.IGNORECASE)
         if not m_c:
             return None
@@ -300,9 +358,9 @@ class Inform7Solver:
             return subj, base_attr, (base_val if want_true else not base_val)
         return subj, attr_raw, want_true
 
-    def _extract_rule_conditions(self, rule: Rule) -> List[Tuple[str, str, bool]]:
+    def _extract_rule_conditions(self, rule: Rule) -> List[Tuple[str, str, object]]:
         """Extract prerequisite state conditions from a rule's heading and leading guards."""
-        conds: List[Tuple[str, str, bool]] = []
+        conds: List[Tuple[str, str, object]] = []
         m_w = re.search(r"\b(?:when|while)\s+(.+?)(?:\s+for\s+the\s+.*)?$", rule.heading, re.IGNORECASE)
         if m_w:
             for part in re.split(r"\s+and\s+", m_w.group(1), flags=re.IGNORECASE):
@@ -319,15 +377,70 @@ class Inform7Solver:
                 break
         return conds
 
+    def _extract_rule_effects(self, rule: Rule) -> Tuple[List[Tuple[str, str, object]], Optional[str]]:
+        """Extract side effects and optional teleport room from a rule body."""
+        all_lines = list(rule.code_actions or []) + list(rule.multiline_body or [])
+        effects: List[Tuple[str, str, object]] = []
+        teleport_room: Optional[str] = None
+        num_vars = getattr(self, "_number_vars", {})
+
+        for ln in all_lines:
+            s = ln.strip().rstrip(";.")
+            if s.lower().startswith("now "):
+                eff = self._parse_cond_expr(s[4:])
+                if eff:
+                    if isinstance(eff[2], str) and eff[2].startswith("=="):
+                        effects.append((eff[0], eff[1], "=" + eff[2][2:]))
+                    else:
+                        effects.append(eff)
+
+            m_inc = re.match(r"^(increase|decrease)\s+(?:the\s+)?([A-Za-z0-9_ \-']+?)\s+by\s+(\d+)$", s, re.IGNORECASE)
+            if m_inc and m_inc.group(2).strip().lower() in num_vars:
+                sign = "+=" if m_inc.group(1).lower() == "increase" else "-="
+                effects.append((f"var:{m_inc.group(2).strip().lower()}", "num", f"{sign}{m_inc.group(3)}"))
+
+            m_ev = re.match(r"^([A-Za-z0-9_]+)\s+triggers\s+in\s+(\d+)\s+turns?\s+from\s+now$", s, re.IGNORECASE)
+            if m_ev:
+                turns = max(1, int(m_ev.group(2)))
+                effects.append(("event", m_ev.group(1).lower(), f"={turns}"))
+
+            m_mv = re.match(r"^move\s+(?:the\s+)?player\s+to\s+(.+)$", s, re.IGNORECASE)
+            if m_mv:
+                r_res = self._resolve_target_entity(m_mv.group(1), prefer="room")
+                if r_res and r_res[0] == "room":
+                    teleport_room = r_res[1]
+            else:
+                m_mv_obj = re.match(r"^move\s+(?:the\s+)?(.+?)\s+to\s+(?:the\s+)?(.+)$", s, re.IGNORECASE)
+                if m_mv_obj:
+                    it_res = self._resolve_target_entity(m_mv_obj.group(1), prefer="thing")
+                    dest_raw = m_mv_obj.group(2).strip()
+                    dest_res = self._resolve_target_entity(dest_raw, prefer="any")
+                    if it_res and it_res[0] == "thing":
+                        effects.append((it_res[1].lower(), "clear_part_of", True))
+                        if dest_res and dest_res[0] == "thing":
+                            t_d = self.model.things.get(dest_res[1])
+                            if t_d and t_d.kind.lower() == "thing":
+                                effects.append((f"{it_res[1].lower()}@{dest_res[1].lower()}", "part_of", True))
+
+            m_rm = re.match(r"^remove\s+(.+?)\s+from\s+play$", s, re.IGNORECASE)
+            if m_rm:
+                o_res = self._resolve_target_entity(m_rm.group(1), prefer="any")
+                if o_res:
+                    effects.append((o_res[1].lower(), "removed", True))
+
+        return effects, teleport_room
+
     def _analyze_rule_state_graph(
         self,
-    ) -> Tuple[Dict[Tuple[str, str], bool], List[Dict[str, object]], List[Dict[str, object]], Set[Tuple[str, str]]]:
-        """Extract initial state defaults, rule side effects, every-turn updates, and teleport-gated doors."""
-        defaults: Dict[Tuple[str, str], bool] = {}
+    ) -> Tuple[Dict[Tuple[str, str], str], List[Dict[str, object]], List[Dict[str, object]], Set[Tuple[str, str]]]:
+        """Extract initial state defaults, rule side effects, timed/every-turn updates, and teleport doors."""
+        defaults: Dict[Tuple[str, str], str] = {}
+        for vname, init_v in getattr(self, "_number_vars", {}).items():
+            defaults[(f"var:{vname}", "num")] = init_v
         for dname, door in self.model.doors.items():
             dl = dname.lower()
-            defaults[(dl, "open")] = bool(door.is_open)
-            defaults[(dl, "locked")] = bool(door.is_locked)
+            defaults[(dl, "open")] = "1" if door.is_open else "0"
+            defaults[(dl, "locked")] = "1" if door.is_locked else "0"
         for tname, thing in self.model.things.items():
             tl = tname.lower()
             for attr, val in thing.conditions_state.items():
@@ -335,40 +448,37 @@ class Inform7Solver:
                 if al in ("closed", "dry", "visible", "unlocked"):
                     parsed = self._parse_cond_expr(f"{tname} is {'' if val else 'not '}{al}")
                     if parsed:
-                        defaults[(parsed[0], parsed[1])] = parsed[2]
+                        defaults[(parsed[0], parsed[1])] = "1" if parsed[2] else "0"
                 else:
-                    defaults[(tl, al)] = bool(val)
+                    defaults[(tl, al)] = "1" if val else "0"
 
         set_true_seen: Set[Tuple[str, str]] = set()
         set_false_seen: Set[Tuple[str, str]] = set()
         rule_actions: List[Dict[str, object]] = []
         auto_turn_rules: List[Dict[str, object]] = []
         teleport_doors: Set[Tuple[str, str]] = set()
+        self.timed_events = {}
+        action_items: Set[str] = set()
 
         for rule in self.model.rules:
-            all_lines = list(rule.code_actions or []) + list(rule.multiline_body or [])
-            effects: List[Tuple[str, str, bool]] = []
-            teleport_room: Optional[str] = None
-            for ln in all_lines:
-                s = ln.strip().rstrip(";.")
-                if s.lower().startswith("now "):
-                    eff = self._parse_cond_expr(s[4:])
-                    if eff:
-                        effects.append(eff)
-                        (set_true_seen if eff[2] else set_false_seen).add((eff[0], eff[1]))
-                m_mv = re.match(r"^move\s+(?:the\s+)?player\s+to\s+(.+)$", s, re.IGNORECASE)
-                if m_mv:
-                    r_res = self._resolve_target_entity(m_mv.group(1), prefer="room")
-                    if r_res and r_res[0] == "room":
-                        teleport_room = r_res[1]
-                m_rm = re.match(r"^remove\s+(.+?)\s+from\s+play$", s, re.IGNORECASE)
-                if m_rm:
-                    o_res = self._resolve_target_entity(m_rm.group(1), prefer="any")
-                    if o_res:
-                        effects.append((o_res[1].lower(), "removed", True))
+            effects, teleport_room = self._extract_rule_effects(rule)
+            for ef_s, ef_a, ef_v in effects:
+                if isinstance(ef_v, bool) and ef_a != "clear_part_of":
+                    (set_true_seen if ef_v else set_false_seen).add((ef_s, ef_a))
 
-            if rule.heading.strip().lower().startswith("every turn"):
-                if effects:
+            h_low = rule.heading.strip().lower()
+            m_at = re.match(r"^at\s+the\s+time\s+when\s+([a-z0-9_]+)\s+triggers", h_low)
+            if m_at:
+                if effects or teleport_room:
+                    self.timed_events.setdefault(m_at.group(1), []).append({
+                        "conds": self._extract_rule_conditions(rule),
+                        "effects": effects,
+                        "teleport_room": teleport_room,
+                    })
+                continue
+
+            if h_low.startswith("every turn"):
+                if effects and not self._rule_has_end_story(rule):
                     auto_turn_rules.append({
                         "conds": self._extract_rule_conditions(rule),
                         "effects": effects,
@@ -378,7 +488,7 @@ class Inform7Solver:
             if not effects and not teleport_room:
                 continue
 
-            cmd, req_room = self._parse_rule_trigger(rule)
+            cmd, req_room, req_inv, consumes_item, grants_item = self._parse_rule_trigger_details(rule)
             if not cmd:
                 continue
             conds = self._extract_rule_conditions(rule)
@@ -393,9 +503,19 @@ class Inform7Solver:
                             req_room = door.room_a
                             teleport_doors.add((door.room_a, dname))
 
+            for it_n in req_inv:
+                action_items.add(it_n)
+            if consumes_item:
+                action_items.add(consumes_item)
+            if grants_item:
+                action_items.add(grants_item)
+
             rule_actions.append({
                 "cmd": cmd,
                 "req_room": req_room,
+                "req_inv": req_inv,
+                "consumes_item": consumes_item,
+                "grants_item": grants_item,
                 "conds": conds,
                 "effects": effects,
                 "teleport_room": teleport_room,
@@ -403,57 +523,146 @@ class Inform7Solver:
 
         for key in set_false_seen:
             if key not in defaults and key not in set_true_seen:
-                defaults[key] = True
+                defaults[key] = "1"
 
+        self.rule_action_items = action_items
         return defaults, rule_actions, auto_turn_rules, teleport_doors
 
-    def _state_flag_value(self, state: GameState, subj: str, attr: str) -> Optional[bool]:
-        """Look up boolean flag value in GameState.rule_flags, falling back to state_defaults."""
+    def _raw_flag_value(self, state: GameState, subj: str, attr: str) -> Optional[str]:
+        """Look up raw string flag value in GameState.rule_flags, falling back to state_defaults."""
         prefix = f"{subj}:{attr}="
         for entry in state.rule_flags:
             if entry.startswith(prefix):
-                return entry.endswith("=1")
+                return entry.split("=", 1)[1]
         return self.state_defaults.get((subj, attr))
 
-    def _with_rule_flags(self, state: GameState, effects: List[Tuple[str, str, bool]], new_room: Optional[str] = None) -> GameState:
-        """Return updated GameState after applying rule effects and auto-turn updates."""
-        flag_map: Dict[Tuple[str, str], bool] = {}
+    def _state_flag_value(self, state: GameState, subj: str, attr: str) -> Optional[bool]:
+        """Look up boolean flag value in GameState.rule_flags, falling back to state_defaults."""
+        raw = self._raw_flag_value(state, subj, attr)
+        if raw is None:
+            return None
+        return raw == "1"
+
+    def _cond_matches_map(self, flag_map: Dict[Tuple[str, str], str], subj: str, attr: str, want: object) -> bool:
+        """Check whether a condition holds given flag_map + state_defaults."""
+        raw = flag_map.get((subj, attr), self.state_defaults.get((subj, attr)))
+        if isinstance(want, bool):
+            if raw is not None:
+                return (raw == "1") is want
+            if any(
+                attr == eff_a and subj == eff_s
+                for ra in getattr(self, "rule_actions", [])
+                for eff_s, eff_a, _ in ra["effects"]
+            ):
+                return False
+            return True
+        want_s = str(want)
+        cur_num = int(raw) if (raw is not None and re.fullmatch(r"-?\d+", raw)) else 0
+        m_cmp = re.match(r"^(==|!=|>=|<=|>|<)(-?\d+)$", want_s)
+        if m_cmp:
+            op, target_n = m_cmp.group(1), int(m_cmp.group(2))
+            if op == "==":
+                return cur_num == target_n
+            if op == "!=":
+                return cur_num != target_n
+            if op == ">=":
+                return cur_num >= target_n
+            if op == "<=":
+                return cur_num <= target_n
+            if op == ">":
+                return cur_num > target_n
+            if op == "<":
+                return cur_num < target_n
+        return raw == want_s
+
+    def _apply_effects_to_map(self, flag_map: Dict[Tuple[str, str], str], effects: List[Tuple[str, str, object]]) -> bool:
+        """Apply side effects into flag_map; return True if any value changed."""
+        changed = False
+        for subj, attr, val in effects:
+            if attr == "clear_part_of":
+                prefix = f"{subj}@"
+                for k_item in list(flag_map.keys()):
+                    if k_item[1] == "part_of" and k_item[0].startswith(prefix) and flag_map[k_item] != "0":
+                        flag_map[k_item] = "0"
+                        changed = True
+                continue
+            if isinstance(val, bool):
+                new_v = "1" if val else "0"
+            elif isinstance(val, str) and val.startswith(("=", "+=", "-=")):
+                if val.startswith("="):
+                    new_v = val[1:]
+                else:
+                    cur_r = flag_map.get((subj, attr), self.state_defaults.get((subj, attr), "0"))
+                    cur_i = int(cur_r) if re.fullmatch(r"-?\d+", cur_r) else 0
+                    delta = int(val[2:])
+                    new_v = str(cur_i + delta if val.startswith("+=") else cur_i - delta)
+            else:
+                new_v = str(val)
+            if flag_map.get((subj, attr)) != new_v:
+                flag_map[(subj, attr)] = new_v
+                changed = True
+        return changed
+
+    def _with_rule_flags(
+        self,
+        state: GameState,
+        effects: List[Tuple[str, str, object]],
+        new_room: Optional[str] = None,
+        new_inventory: Optional[Tuple[str, ...]] = None,
+        step_turn: bool = True,
+    ) -> GameState:
+        """Return updated GameState after stepping timers, applying rule effects, and running turn rules."""
+        flag_map: Dict[Tuple[str, str], str] = {}
         for entry in state.rule_flags:
             k_part, v_part = entry.rsplit("=", 1)
-            subj, attr = k_part.split(":", 1)
-            flag_map[(subj, attr)] = (v_part == "1")
-        for subj, attr, val in effects:
-            flag_map[(subj, attr)] = val
+            subj, attr = k_part.rsplit(":", 1)
+            flag_map[(subj, attr)] = v_part
 
-        def _get_val(s: str, a: str) -> Optional[bool]:
-            return flag_map.get((s, a), self.state_defaults.get((s, a)))
+        fired_events: List[str] = []
+        if step_turn:
+            for (s, a), v_str in list(flag_map.items()):
+                if s == "event" and re.fullmatch(r"\d+", v_str):
+                    rem = int(v_str) - 1
+                    if rem > 0:
+                        flag_map[(s, a)] = str(rem)
+                    else:
+                        del flag_map[(s, a)]
+                        fired_events.append(a)
+
+        self._apply_effects_to_map(flag_map, effects)
+
+        for ev_name in fired_events:
+            for ev_rule in getattr(self, "timed_events", {}).get(ev_name, []):
+                ev_conds = ev_rule["conds"]
+                if not ev_conds or all(self._cond_matches_map(flag_map, s, a, w) for s, a, w in ev_conds):
+                    self._apply_effects_to_map(flag_map, ev_rule["effects"])
+                    if ev_rule.get("teleport_room"):
+                        new_room = str(ev_rule["teleport_room"])
 
         changed = True
         while changed:
             changed = False
             for tr in getattr(self, "auto_turn_rules", []):
                 conds = tr["conds"]
-                if conds and all(_get_val(s, a) is w for s, a, w in conds):
-                    for s, a, v in tr["effects"]:
-                        if _get_val(s, a) is not v:
-                            flag_map[(s, a)] = v
-                            changed = True
+                if conds and all(self._cond_matches_map(flag_map, s, a, w) for s, a, w in conds):
+                    if self._apply_effects_to_map(flag_map, tr["effects"]):
+                        changed = True
 
         open_doors = set(state.open_doors)
         for (s, a), v in flag_map.items():
             if a == "open":
                 for dname in self.model.doors:
                     if dname.lower() == s:
-                        if v:
+                        if v == "1":
                             open_doors.add(dname)
                         else:
                             open_doors.discard(dname)
 
-        encoded_flags = tuple(sorted(f"{s}:{a}={'1' if v else '0'}" for (s, a), v in flag_map.items()))
+        encoded_flags = tuple(sorted(f"{s}:{a}={v}" for (s, a), v in flag_map.items()))
         return GameState(
             room=new_room if new_room else state.room,
             posture=None if new_room else state.posture,
-            inventory=state.inventory,
+            inventory=new_inventory if new_inventory is not None else state.inventory,
             open_doors=tuple(sorted(open_doors)),
             unlocked_doors=state.unlocked_doors,
             dropped_items=state.dropped_items,
@@ -629,14 +838,15 @@ class Inform7Solver:
                 room_things = self._get_reachable_items(self.start_room)
                 cmds: List[str] = ["look", "inventory"]
                 for t in room_things[:3]:
+                    tn = self._cmd_noun(t.name)
                     if t.is_enterable:
-                        cmds.append(f"enter {t.name}")
+                        cmds.append(f"enter {tn}")
                         cmds.append("get out" if t.kind == "container" else "get off")
                     elif not t.is_fixed_in_place:
-                        cmds.append(f"take {t.name}")
-                        cmds.append(f"drop {t.name}")
+                        cmds.append(f"take {tn}")
+                        cmds.append(f"drop {tn}")
                     else:
-                        cmds.append(f"examine {t.name}")
+                        cmds.append(f"examine {tn}")
                 walkthroughs.append(Walkthrough(
                     name="Room Exploration Tour",
                     description="Inspection and interaction with local room elements",
@@ -739,11 +949,11 @@ class Inform7Solver:
 
         return None
 
-    def _solve_rule_goal(self, rule: Rule, name: str, max_states: int = 1500) -> Optional[Walkthrough]:
+    def _solve_rule_goal(self, rule: Rule, name: str, max_states: int = 2500) -> Optional[Walkthrough]:
         """Search state space for triggering a specific terminal or goal rule."""
         target_action, required_room = self._parse_rule_trigger(rule)
         rule_conds = self._extract_rule_conditions(rule)
-        if not target_action and not required_room:
+        if not target_action and not required_room and not rule_conds:
             return None
 
         init_state = self._get_initial_state()
@@ -751,7 +961,7 @@ class Inform7Solver:
         visited: Set[GameState] = {init_state}
 
         rule_items = self._get_rule_items(rule)
-        cand_items = set(self.key_door_map.keys()) | self.movement_rule_items | rule_items
+        cand_items = set(self.key_door_map.keys()) | self.movement_rule_items | rule_items | getattr(self, "rule_action_items", set())
 
         while queue:
             if len(visited) > max_states:
@@ -881,7 +1091,7 @@ class Inform7Solver:
             # Check items in current room to take
             for t in self._get_reachable_items(cur_state.room):
                 if t.name in uncollected:
-                    commands.append(f"take {t.name}")
+                    commands.append(f"take {self._cmd_noun(t.name)}")
                     cur_state = GameState(
                         room=cur_state.room,
                         posture=cur_state.posture,
@@ -1006,7 +1216,7 @@ class Inform7Solver:
             for dname, door in self.model.doors.items():
                 if door.room_a == rname or door.room_b == rname:
                     if dname not in examined_things:
-                        commands.append(f"examine {dname}")
+                        commands.append(f"examine {self._cmd_noun(dname)}")
                         examined_things.add(dname)
 
             # 2. Examine all visible things located in this room
@@ -1014,17 +1224,18 @@ class Inform7Solver:
             for thing in room_things:
                 if thing.name in self.initially_hidden_items:
                     continue
+                tn = self._cmd_noun(thing.name)
                 if thing.name not in examined_things:
-                    commands.append(f"examine {thing.name}")
+                    commands.append(f"examine {tn}")
                     examined_things.add(thing.name)
 
                 # Inspect openable containers
                 if thing.kind == "container":
                     if thing.is_openable and not thing.is_open and thing.name not in opened_containers and not thing.conditions_state.get("trapped"):
-                        commands.append(f"open {thing.name}")
+                        commands.append(f"open {tn}")
                         opened_containers.add(thing.name)
                     if thing.is_open or thing.name in opened_containers:
-                        commands.append(f"look in {thing.name}")
+                        commands.append(f"look in {tn}")
 
                 # Collect reachable portable items (respecting carrying capacity if constrained)
                 if (
@@ -1039,10 +1250,10 @@ class Inform7Solver:
                     dropped_list = list(cur_state.dropped_items)
                     if self.carrying_capacity is not None and len(inv_list) >= self.carrying_capacity:
                         drop_cand = next((it for it in inv_list if it not in self.key_door_map), inv_list[0])
-                        commands.append(f"drop {drop_cand}")
+                        commands.append(f"drop {self._cmd_noun(drop_cand)}")
                         inv_list.remove(drop_cand)
                         dropped_list.append((drop_cand, rname))
-                    commands.append(f"take {thing.name}")
+                    commands.append(f"take {tn}")
                     cur_state = GameState(
                         room=cur_state.room,
                         posture=cur_state.posture,
@@ -1113,7 +1324,7 @@ class Inform7Solver:
         # 3. Immovable thing / Scenery / Person take boundary
         for thing in self._get_all_things_in_room(init_state.room):
             if thing.is_fixed_in_place or thing.is_scenery or thing.kind in ("man", "woman", "person"):
-                commands.append(f"take {thing.name}")
+                commands.append(f"take {self._cmd_noun(thing.name)}")
                 break
 
         # 4. Non-enterable object enter boundary
@@ -1121,13 +1332,13 @@ class Inform7Solver:
             if thing.name in self.initially_hidden_items:
                 continue
             if not thing.is_enterable and thing.kind not in ("man", "woman", "person"):
-                commands.append(f"enter {thing.name}")
+                commands.append(f"enter {self._cmd_noun(thing.name)}")
                 break
 
         # 5. Locked door test: attempt opening locked door without key
         for dname, door in self.model.doors.items():
             if door.is_locked and (door.room_a == init_state.room or door.room_b == init_state.room):
-                commands.append(f"open {dname}")
+                commands.append(f"open {self._cmd_noun(dname)}")
                 for exit_dir, target in (cur_room_obj.exits.items() if cur_room_obj else []):
                     if target == dname:
                         commands.append(exit_dir)
@@ -1136,7 +1347,7 @@ class Inform7Solver:
         # 6. Portable item Take-Drop-Take cycle
         portable = [t for t in self._get_reachable_items(init_state.room) if t.name not in self.terminal_items]
         if portable:
-            item = portable[0].name
+            item = self._cmd_noun(portable[0].name)
             commands.append(f"take {item}")
             commands.append(f"drop {item}")
             commands.append(f"take {item}")
@@ -1202,12 +1413,12 @@ class Inform7Solver:
                     if dest in open_doors or door.is_open:
                         candidates.append((exit_dir, "move_door", other))
                     elif dest in unlocked_doors or not door.is_locked:
-                        open_cmd = f"{self.door_open_verbs.get(dest, 'open')} {dest}"
+                        open_cmd = f"{self.door_open_verbs.get(dest, 'open')} {self._cmd_noun(dest)}"
                         candidates.append((open_cmd, "open_door", dest))
                     elif door.is_locked and door.matching_key in inventory:
-                        candidates.append((f"unlock {dest} with {door.matching_key}", "unlock_door", None))
+                        candidates.append((f"unlock {self._cmd_noun(dest)} with {self._cmd_noun(door.matching_key)}", "unlock_door", None))
                     else:
-                        candidates.append((f"open {dest}", "boundary", None))
+                        candidates.append((f"open {self._cmd_noun(dest)}", "boundary", None))
 
             for ra in getattr(self, "rule_actions", []):
                 if ra["teleport_room"] and (not ra["req_room"] or ra["req_room"].lower() == cur_room.lower()):
@@ -1217,13 +1428,14 @@ class Inform7Solver:
 
             reachable = self._get_reachable_items(cur_room)
             for t in reachable:
+                tn = self._cmd_noun(t.name)
                 if t.name not in inventory:
                     if t.name not in self.terminal_items or len(commands) >= max_turns - 2:
-                        candidates.append((f"take {t.name}", "take", None))
-                candidates.append((f"examine {t.name}", "examine", None))
+                        candidates.append((f"take {tn}", "take", None))
+                candidates.append((f"examine {tn}", "examine", None))
 
             for it in inventory:
-                candidates.append((f"drop {it}", "drop", None))
+                candidates.append((f"drop {self._cmd_noun(it)}", "drop", None))
 
             blocked = [d for d in ["north", "south", "east", "west", "up", "down"] if d not in room_obj.exits]
             if blocked:
@@ -1319,6 +1531,12 @@ class Inform7Solver:
         if not room_obj:
             return []
 
+        # 1b. Advance active timed events when player waits (preferred over pacing between rooms)
+        if allow_rule_actions and any(entry.startswith("event:") for entry in state.rule_flags):
+            wait_state = self._with_rule_flags(state, [])
+            if wait_state != state:
+                transitions.append((wait_state, "wait"))
+
         # 2. Movement transitions
         for exit_dir, dest in room_obj.exits.items():
             if not allow_terminal and dest in self.terminal_rooms:
@@ -1346,7 +1564,7 @@ class Inform7Solver:
                 # If door is closed but unlocked, open it
                 elif dest in state.unlocked_doors or not door.is_locked:
                     new_state = self._with_rule_flags(state, [(dest.lower(), "open", True)])
-                    open_cmd = f"{self.door_open_verbs.get(dest, 'open')} {dest}"
+                    open_cmd = f"{self.door_open_verbs.get(dest, 'open')} {self._cmd_noun(dest)}"
                     transitions.append((new_state, open_cmd))
 
                 # If door is locked, check if player has key
@@ -1366,22 +1584,45 @@ class Inform7Solver:
                             dropped_items=state.dropped_items,
                             rule_flags=state.rule_flags
                         )
-                        transitions.append((new_state, f"unlock {dest} with {key}"))
+                        transitions.append((new_state, f"unlock {self._cmd_noun(dest)} with {self._cmd_noun(key)}"))
 
-        # 2b. State-changing rule transitions (teleports and attribute updates)
+        # 2b. State-changing rule transitions (teleports, two-noun rules, and attribute updates)
+        cur_flag_map: Dict[Tuple[str, str], str] = {}
+        for entry in state.rule_flags:
+            k_part, v_part = entry.rsplit("=", 1)
+            s_p, a_p = k_part.rsplit(":", 1)
+            cur_flag_map[(s_p, a_p)] = v_part
+
         for ra in getattr(self, "rule_actions", []):
             req_r = ra["req_room"]
             if req_r and req_r.lower() != state.room.lower():
                 continue
             if not allow_rule_actions and not ra["teleport_room"]:
                 continue
+            req_inv = ra.get("req_inv", ())
+            if req_inv and not all(it in state.inventory for it in req_inv):
+                continue
             conds = ra["conds"]
-            if conds and not all(self._state_flag_value(state, s, a) is w for s, a, w in conds):
+            if conds and not all(self._cond_matches_map(cur_flag_map, s, a, w) for s, a, w in conds):
                 continue
             next_room = ra["teleport_room"]
             if next_room and not allow_terminal and next_room in self.terminal_rooms:
                 continue
-            new_state = self._with_rule_flags(state, ra["effects"], new_room=next_room)
+
+            new_inv = state.inventory
+            cons_it = ra.get("consumes_item")
+            grant_it = ra.get("grants_item")
+            if cons_it and cons_it in new_inv:
+                new_inv = tuple(x for x in new_inv if x != cons_it)
+            if grant_it and grant_it not in new_inv:
+                new_inv = tuple(sorted(list(new_inv) + [grant_it]))
+
+            new_state = self._with_rule_flags(
+                state,
+                ra["effects"],
+                new_room=next_room,
+                new_inventory=(new_inv if new_inv != state.inventory else None),
+            )
             if new_state != state:
                 transitions.append((new_state, str(ra["cmd"])))
 
@@ -1400,7 +1641,7 @@ class Inform7Solver:
                             dropped_items=state.dropped_items,
                             rule_flags=state.rule_flags
                         )
-                        transitions.append((new_state, f"take {t.name}"))
+                        transitions.append((new_state, f"take {self._cmd_noun(t.name)}"))
 
             # Dropped candidate items in current room
             for it, rm in state.dropped_items:
@@ -1415,7 +1656,7 @@ class Inform7Solver:
                         dropped_items=new_dropped,
                         rule_flags=state.rule_flags
                     )
-                    transitions.append((new_state, f"take {it}"))
+                    transitions.append((new_state, f"take {self._cmd_noun(it)}"))
 
         # 4. Item dropping transitions (for puzzle rules or carrying capacity)
         for it in state.inventory:
@@ -1436,7 +1677,7 @@ class Inform7Solver:
                     dropped_items=new_dropped,
                     rule_flags=state.rule_flags
                 )
-                transitions.append((new_state, f"drop {it}"))
+                transitions.append((new_state, f"drop {self._cmd_noun(it)}"))
 
         # 5. Enterable posture transitions
         for t in room_obj.things:
@@ -1450,18 +1691,20 @@ class Inform7Solver:
                     dropped_items=state.dropped_items,
                     rule_flags=state.rule_flags
                 )
-                transitions.append((new_state, f"enter {t.name}"))
+                transitions.append((new_state, f"enter {self._cmd_noun(t.name)}"))
 
         return transitions
 
-    def _parse_rule_trigger(self, rule: Rule) -> Tuple[Optional[str], Optional[str]]:
-        """Extract action command and required room from rule heading."""
+    def _parse_rule_trigger_details(
+        self, rule: Rule
+    ) -> Tuple[Optional[str], Optional[str], Tuple[str, ...], Optional[str], Optional[str]]:
+        """Extract command, required room, required inventory, consumed item, and granted item."""
         h = rule.heading
         clean = h.split(":")[0].strip()
         clean = re.sub(r"^(?:Instead of|Before|After|Check|Carry out|Report)\s+", "", clean, flags=re.I).strip()
-        req_room = None
+        req_room: Optional[str] = None
 
-        m_from = re.search(r"\bfrom\s+(?:the\s+)?([A-Za-z0-9_ -]+?)(?=\s+(?:when|during|while|in)|$)", clean, re.I)
+        m_from = re.search(r"\bfrom\s+(?:the\s+)?([A-Za-z0-9_ -]+?)(?=\s+(?:when|during|while|in|for\s+the\s+)|$)", clean, re.I)
         if m_from:
             cand = m_from.group(1).strip()
             for rname in self.model.rooms:
@@ -1469,7 +1712,7 @@ class Inform7Solver:
                     req_room = rname
                     break
 
-        m_in = re.search(r"\bin\s+(?:the\s+)?([A-Za-z0-9_ -]+?)(?=\s+(?:when|during|while|from)|$)", clean, re.I)
+        m_in = re.search(r"\bin\s+(?:the\s+)?([A-Za-z0-9_ -]+?)(?=\s+(?:when|during|while|from|for\s+the\s+)|$)", clean, re.I)
         if m_in and not req_room:
             cand = m_in.group(1).strip()
             for rname in self.model.rooms:
@@ -1477,37 +1720,35 @@ class Inform7Solver:
                     req_room = rname
                     break
 
-        core = re.split(r"\s+(?:when|during|while|from|in)\s+", clean, flags=re.I)[0].strip()
+        core = re.split(r"\s+(?:when|during|while|from|in|for\s+(?:the\s+)?[a-z]+\s+time)\b", clean, flags=re.I)[0].strip()
         if core.lower().startswith("going nowhere"):
-            return None, None
+            return None, None, (), None, None
 
         dirs = {"north", "south", "east", "west", "up", "down", "northeast", "northwest", "southeast", "southwest", "in", "out"}
         m_dir = re.match(r"^going\s+([a-z]+)$", core, re.I)
         if m_dir and m_dir.group(1).lower() in dirs:
-            return m_dir.group(1).lower(), req_room
+            return m_dir.group(1).lower(), req_room, (), None, None
 
         m_goto = re.match(r"^going\s+(?:to\s+)?(.*)$", core, re.I)
         if m_goto:
             dest = m_goto.group(1).strip()
             if dest.lower() in dirs:
-                return dest.lower(), req_room
+                return dest.lower(), req_room, (), None, None
             for rname, r in self.model.rooms.items():
                 for d, target in r.exits.items():
                     if target.lower() == dest.lower():
-                        return d, rname
+                        return d, rname, (), None, None
                     if target in self.model.doors:
                         door = self.model.doors[target]
                         other = door.room_b if door.room_a == rname else door.room_a
                         if other.lower() == dest.lower():
-                            return d, rname
-            return None, None
+                            return d, rname, (), None, None
+            return None, None, (), None, None
 
-        # Answering / Dialogue
         m_ans = re.search(r"answering\s+.*?that\s+\"([^\"]+)\"", h, re.IGNORECASE)
         if m_ans:
-            return f"say {m_ans.group(1)}", req_room
+            return f"say {m_ans.group(1)}", req_room, (), None, None
 
-        # Standard intransitive actions
         actions = {
             "jumping": "jump", "waiting": "wait", "listening": "listen",
             "sleeping": "sleep", "singing": "sing", "praying": "pray",
@@ -1515,17 +1756,52 @@ class Inform7Solver:
             "saying yes": "say yes", "saying no": "say no", "saying sorry": "say sorry"
         }
         if core.lower() in actions:
-            return actions[core.lower()], req_room
+            return actions[core.lower()], req_room, (), None, None
 
-        # Check model understand directives for custom verbs
         for ud in self.model.understand_directives:
             if ud.target.lower() == core.lower():
                 for pat in ud.patterns:
                     clean_pat = re.sub(r"\[.*?\]", "", pat).strip()
                     if clean_pat:
-                        return clean_pat, req_room
+                        return clean_pat, req_room, (), None, None
 
-        # Standard transitive actions
+        # Two-noun actions: putting X on Y, inserting X into Y, giving X to Y, showing X to Y, tying X to Y
+        m_two = re.match(
+            r"^(putting|inserting|giving|showing|tying|fastening)\s+(.+?)\s+(on|onto|into|in|to)\s+(.+)$",
+            core,
+            re.IGNORECASE,
+        )
+        if m_two:
+            v_map = {
+                "putting": "put", "inserting": "insert", "giving": "give",
+                "showing": "show", "tying": "tie", "fastening": "fasten",
+            }
+            p_map = {"on": "on", "onto": "on", "into": "into", "in": "in", "to": "to"}
+            v_out = v_map[m_two.group(1).lower()]
+            prep_out = p_map[m_two.group(3).lower()]
+            r1 = self._resolve_target_entity(m_two.group(2).strip(), prefer="thing")
+            r2 = self._resolve_target_entity(m_two.group(4).strip(), prefer="thing")
+            if r1 and r2:
+                _, c1 = r1
+                b2, c2 = r2
+                req_inv: Tuple[str, ...] = ()
+                consumes_item: Optional[str] = None
+                if r1[0] == "thing":
+                    t1 = self.model.things.get(c1)
+                    if t1 and not t1.is_fixed_in_place and not t1.is_scenery:
+                        req_inv = (c1,)
+                        body_low = (" ".join(rule.code_actions or []) + " " + " ".join(rule.multiline_body or [])).lower()
+                        if any(k in body_low for k in ("move ", "part of", "remove ")):
+                            consumes_item = c1
+                if not req_room:
+                    if b2 == "thing":
+                        req_room = self._find_item_room(c2)
+                    elif b2 == "door":
+                        door = self.model.doors[c2]
+                        req_room = door.room_b or door.room_a
+                if req_room:
+                    return f"{v_out} {self._cmd_noun(c1)} {prep_out} {self._cmd_noun(c2)}", req_room, req_inv, consumes_item, None
+
         for act_v, verb in [
             ("taking", "take"), ("dropping", "drop"), ("examining", "examine"),
             ("opening", "open"), ("closing", "close"), ("entering", "enter"),
@@ -1541,41 +1817,50 @@ class Inform7Solver:
                 obj_arg = re.sub(r"^(?:the|a|an)\s+", "", m.group(1).strip(), flags=re.I).strip()
                 resolved = self._resolve_target_entity(obj_arg, prefer="thing")
                 if not resolved:
-                    return None, None
+                    return None, None, (), None, None
                 bname, canonical = resolved
                 if bname == "thing":
                     item_rm = self._find_item_room(canonical)
                     if not item_rm:
-                        return None, None
+                        return None, None, (), None, None
                     if not req_room:
                         req_room = item_rm
-                    return f"{verb} {canonical}", req_room
+                    grants_item = canonical if verb == "take" else None
+                    req_inv_s: Tuple[str, ...] = (canonical,) if verb in ("drop", "wear") else ()
+                    return f"{verb} {self._cmd_noun(canonical)}", req_room, req_inv_s, None, grants_item
                 if bname == "door":
                     door = self.model.doors[canonical]
                     if not req_room:
                         req_room = door.room_b or door.room_a
-                    return f"{verb} {canonical}", req_room
+                    return f"{verb} {self._cmd_noun(canonical)}", req_room, (), None, None
 
-        return None, req_room
+        return None, req_room, (), None, None
+
+    def _parse_rule_trigger(self, rule: Rule) -> Tuple[Optional[str], Optional[str]]:
+        """Extract action command and required room from rule heading."""
+        cmd, req_room, _, _, _ = self._parse_rule_trigger_details(rule)
+        return cmd, req_room
 
     def _state_triggers_rule(
         self,
         state: GameState,
         target_action: Optional[str],
         required_room: Optional[str],
-        rule_conds: Optional[List[Tuple[str, str, bool]]] = None,
+        rule_conds: Optional[List[Tuple[str, str, object]]] = None,
     ) -> bool:
         """Check if current state matches the preconditions of a rule."""
-        if not target_action and not required_room:
+        if not target_action and not required_room and not rule_conds:
             return False
         if required_room and state.room.lower() != required_room.lower():
             return False
         if rule_conds:
+            flag_map: Dict[Tuple[str, str], str] = {}
+            for entry in state.rule_flags:
+                k_part, v_part = entry.rsplit("=", 1)
+                s_p, a_p = k_part.rsplit(":", 1)
+                flag_map[(s_p, a_p)] = v_part
             for s, a, want in rule_conds:
-                cur_val = self._state_flag_value(state, s, a)
-                if cur_val is not None and cur_val is not want:
-                    return False
-                if cur_val is None and any(a == eff_a and s == eff_s for ra in getattr(self, "rule_actions", []) for eff_s, eff_a, _ in ra["effects"]):
+                if not self._cond_matches_map(flag_map, s, a, want):
                     return False
         if target_action and target_action.startswith("drop "):
             item = target_action[5:]

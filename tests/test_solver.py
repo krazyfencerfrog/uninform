@@ -147,6 +147,89 @@ def test_solver_capacity_hidden_blocked_and_multistep_rule_chain():
     assert "drop brass coin" in exp_cmds or "drop silver ring" in exp_cmds
 
 
+def test_solver_dict_words_two_noun_timed_event_and_numeric_var():
+    """Verify solver uses dict_words aliases and solves two-noun + timed-event + numeric chains."""
+    model = WorldModel(
+        rooms={
+            "Workshop": Room(name="Workshop", exits={"north": "Storeroom"}),
+            "Storeroom": Room(name="Storeroom", exits={"south": "Workshop"}),
+        },
+        things={
+            "damp cloth": Thing(
+                name="damp cloth",
+                location="Storeroom",
+                dict_words=["cloth"],
+                conditions_state={"wet": True},
+            ),
+            "copper pipe": Thing(
+                name="copper pipe",
+                location="Workshop",
+                dict_words=["pipe"],
+                is_fixed_in_place=True,
+            ),
+            "iron valve": Thing(
+                name="iron valve",
+                location="Workshop",
+                dict_words=["valve"],
+                is_fixed_in_place=True,
+            ),
+        },
+        player=Player(start_location="Workshop"),
+        variables=[("gauge count", "number", "0")],
+        rules=[
+            Rule(
+                heading="Instead of putting the damp cloth on the copper pipe when the damp cloth is wet",
+                multiline_body=[
+                    "now the damp cloth is part of the copper pipe;",
+                    "event_1200 triggers in 2 turns from now;",
+                    "increase gauge count by 1.",
+                ],
+            ),
+            Rule(
+                heading="At the time when event_1200 triggers",
+                code_actions=["now the damp cloth is not wet"],
+            ),
+            Rule(
+                heading="Instead of taking the damp cloth when the damp cloth is part of the copper pipe",
+                multiline_body=[
+                    "if the damp cloth is not wet:",
+                    "\tmove the damp cloth to the location;",
+                    "\ttry taking the damp cloth.",
+                ],
+            ),
+            Rule(
+                heading="Instead of turning the iron valve when the damp cloth is dry",
+                multiline_body=[
+                    "if gauge count is 1:",
+                    '\tend the story finally saying "Flow restored!".',
+                ],
+                end_story=True,
+                end_story_finally=True,
+                end_story_saying="Flow restored!",
+            ),
+        ],
+    )
+
+    solver = Inform7Solver(model)
+    minimal = solver.find_all_walkthroughs(mode="minimal")
+    assert minimal
+    cmds = minimal[0].commands
+    assert "north" in cmds
+    assert "take cloth" in cmds
+    assert "put cloth on pipe" in cmds
+    assert "wait" in cmds
+    assert "turn valve" == cmds[-1]
+
+    expansive = solver.find_all_walkthroughs(mode="expansive")
+    assert expansive
+    exp_cmds = expansive[0].commands
+    assert "examine pipe" in exp_cmds
+    assert "examine valve" in exp_cmds
+    assert "examine cloth" in exp_cmds
+    assert "examine copper pipe" not in exp_cmds
+
+
+
 
 
 

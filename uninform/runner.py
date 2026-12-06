@@ -114,7 +114,7 @@ class GameRunner:
 
         args = [str(interpreter)]
         if is_zcode:
-            args.append("-q")
+            args.extend(["-q", "-m", "-h", "999", "-w", "200"])
         args.append(str(story_path))
 
         try:
@@ -161,17 +161,19 @@ class GameRunner:
 
     def _parse_turns(self, raw: str, commands: List[str]) -> List[TurnRecord]:
         """Parse raw interpreter stdout into structured turn records."""
-        # Split on prompt character '>'
-        parts = raw.split(">")
+        # Split on line-initial prompt '>' (ignoring mid-line '>' in parser tips/prose)
+        parts = re.split(r"(?:^|\n)>(?=[ \t\n\r]|$)", raw)
         turns: List[TurnRecord] = []
 
         REJECT_PATTERNS = [
             "that's not a verb i recognise",
             "i didn't understand that sentence",
+            "i only understood",
             "you can't see any such thing",
             "you can't go that way",
             "nothing to do",
-            "you can't use multiple objects"
+            "you can't use multiple objects",
+            "you will need to be more specific"
         ]
 
         END_PATTERNS = [
@@ -191,14 +193,19 @@ class GameRunner:
             else:
                 text = ""
 
-            # If Cheap Glk printed a status window (ending with a score/turn indicator like '0/1'),
-            # the status window precedes the score/turn line.
+            # Strip status bar lines: CheapGlk standalone '0/1' or dfrotz '<Room Name>   0/1'
             lines = text.splitlines()
             status_split_idx = -1
+            status_room: Optional[str] = None
             for idx, line in enumerate(lines):
                 cleaned = re.sub(r"Glk library error:[^\n]*", "", line).strip()
-                if re.match(r"^\d+/\d+$", cleaned):
+                if re.match(r"^-?\d+/\d+$", cleaned):
                     status_split_idx = idx
+                else:
+                    m_st = re.match(r"^(.+?)\s{2,}-?\d+/\d+$", cleaned)
+                    if m_st and len(m_st.group(1).strip()) < 45:
+                        status_room = m_st.group(1).strip()
+                        status_split_idx = idx
 
             story_lines = lines[status_split_idx + 1:] if status_split_idx != -1 else lines
 
@@ -213,21 +220,31 @@ class GameRunner:
             response = "\n".join(clean_lines)
             resp_lower = response.lower()
 
-            # Room detection: first line often names the room if moved
-            detected_room = None
-            if clean_lines:
+            is_rejected = any(rp in resp_lower for rp in REJECT_PATTERNS)
+            ended = any(ep in resp_lower for ep in END_PATTERNS)
+
+            # Room detection: prefer first prose line if it looks like a printed room heading
+            # (some interpreters echo the pre-move status bar at the top of a turn).
+            prose_room: Optional[str] = None
+            if clean_lines and not is_rejected:
                 cand = clean_lines[0].strip()
                 NON_ROOM = (
                     "you ", "taken", "there ", "dropped", "please ", "as good", "it's ", "it is",
                     "finally", "she looks", "an ordinary", "a relatively", "an oak", "an insurance",
                     "nothing", "already", "the ", "a ", "an ", "(", "that's ", "it seems",
-                    "caution"
+                    "caution", "i ", "novice"
                 )
-                if len(cand) < 40 and not any(cand.lower().startswith(x) for x in NON_ROOM) and not cand.startswith("***"):
-                    detected_room = cand
-
-            is_rejected = any(rp in resp_lower for rp in REJECT_PATTERNS)
-            ended = any(ep in resp_lower for ep in END_PATTERNS)
+                is_cmd_echo = cand.isupper() and len(cand.split()) <= 5
+                looks_like_sentence = cand.endswith((".", "!", "?")) and len(cand.split()) > 2
+                if (
+                    not is_cmd_echo
+                    and not looks_like_sentence
+                    and len(cand) < 40
+                    and not any(cand.lower().startswith(x) for x in NON_ROOM)
+                    and not cand.startswith("***")
+                ):
+                    prose_room = cand
+            detected_room = prose_room or status_room
 
             turns.append(TurnRecord(
                 turn_index=i + 1,
