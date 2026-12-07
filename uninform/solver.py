@@ -209,7 +209,10 @@ class Inform7Solver:
         return any("end the story" in ln.lower() for ln in lines)
 
     def _detect_carrying_capacity(self) -> Optional[int]:
-        """Detect player carrying capacity limit if constrained by properties or rules."""
+        """Detect player carrying capacity limit if constrained by player model, properties, or rules."""
+        player_cap = getattr(self.model.player, "carrying_capacity", None)
+        if player_cap is not None and player_cap > 0:
+            return player_cap
         for r in self.model.rules:
             txt = f"{r.heading} {r.body_text or ''} {' '.join(r.multiline_body or [])}".lower()
             if "carrying capacity" in txt or "carry" in txt:
@@ -347,9 +350,15 @@ class Inform7Solver:
             subj = resolved[1].lower() if resolved else subj_l
 
         want_true = not is_neg
+        eop_set = {p.lower() for p in getattr(self.model, "either_or_properties", [])}
+        for t_o in self.model.things.values():
+            eop_set.update(a.lower() for a in t_o.conditions_state)
+        dry_base = "damp" if ("damp" in eop_set and "wet" not in eop_set) else "wet"
+        cold_base = "warm" if ("warm" in eop_set and "hot" not in eop_set) else "hot"
         norm_opposites = {
             "closed": ("open", False),
-            "dry": ("wet", False),
+            "dry": (dry_base, False),
+            "cold": (cold_base, False),
             "visible": ("hidden", False),
             "unlocked": ("locked", False),
         }
@@ -373,7 +382,7 @@ class Inform7Solver:
                 parsed = self._parse_cond_expr(s[3:].rstrip(":").strip())
                 if parsed and parsed not in conds:
                     conds.append(parsed)
-            elif "end the story" in s.lower() or s.lower().startswith(("say ", "now ", "move ", "remove ")):
+            elif "end the story" in s.lower() or s.lower().startswith(("say ", "now ", "move ", "remove ", "increase ", "decrease ")):
                 break
         return conds
 
@@ -1008,16 +1017,22 @@ class Inform7Solver:
             else:
                 return None
 
-        # Check if rule heading mentions presence of someone
-        presence_match = re.search(r"presence of (?:the )?([A-Za-z0-9_ -]+)", rule.heading, re.IGNORECASE)
-        person_name = presence_match.group(1).strip() if presence_match else None
-        if person_name:
-            # Find which room this person is in
-            for rname, room in self.model.rooms.items():
-                for t in room.things:
-                    if t.name.lower() == person_name.lower():
-                        required_room = rname
-                        break
+        # Check if rule heading mentions answering someone or presence of someone
+        presence_match = re.search(r"presence of (?:the )?([A-Za-z0-9_ -]+?)(?=\s+(?:when|during|while)|:|$)", rule.heading, re.IGNORECASE)
+        ans_person = re.search(r"answering\s+(?:the\s+)?([A-Za-z0-9_ \-']+?)\s+that\b", rule.heading, re.IGNORECASE)
+        person_name = (
+            presence_match.group(1).strip() if presence_match else (ans_person.group(1).strip() if ans_person else None)
+        )
+        if person_name and not required_room:
+            resolved_p = self._resolve_target_entity(person_name, prefer="thing")
+            if resolved_p and resolved_p[0] == "thing":
+                required_room = self._find_item_room(resolved_p[1])
+            if not required_room:
+                for rname, room in self.model.rooms.items():
+                    for t in room.things:
+                        if t.name.lower() == person_name.lower():
+                            required_room = rname
+                            break
 
         init_state = self._get_initial_state()
         queue = deque([(init_state, [], [init_state.room])])

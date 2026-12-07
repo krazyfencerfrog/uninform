@@ -13,6 +13,55 @@ import struct
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
+def _append_say_chunk(buf: str, chunk: str) -> str:
+    if not chunk:
+        return buf
+    if not buf or chunk[0] in ".,;:!?)[]" or buf.endswith((" ", "[", "\n")):
+        return buf + chunk
+    return buf + " " + chunk
+
+
+def fold_inline_say(s_lines: List[str]) -> Optional[str]:
+    """Fold linear + single-level if/otherwise say lines into an inline I7 text string."""
+    out_s = ""
+    idx_s = 0
+    while idx_s < len(s_lines):
+        ln = s_lines[idx_s]
+        if ln.startswith('say "') and ln.endswith('"'):
+            out_s = _append_say_chunk(out_s, ln[5:-1])
+            idx_s += 1
+        elif ln in ("stop the action", "continue the action", "rule succeeds", "rule fails"):
+            idx_s += 1
+        elif ln.startswith("if ") and ln.endswith(":"):
+            cond_str = ln[3:-1].strip()
+            idx_s += 1
+            then_s = ""
+            while idx_s < len(s_lines) and s_lines[idx_s].startswith("\t"):
+                sub_ln = s_lines[idx_s][1:]
+                if sub_ln.startswith('say "') and sub_ln.endswith('"'):
+                    then_s = _append_say_chunk(then_s, sub_ln[5:-1])
+                elif sub_ln not in ("stop the action", "continue the action", "rule succeeds", "rule fails"):
+                    return None
+                idx_s += 1
+            else_s = ""
+            if idx_s < len(s_lines) and s_lines[idx_s] == "otherwise:":
+                idx_s += 1
+                while idx_s < len(s_lines) and s_lines[idx_s].startswith("\t"):
+                    sub_ln = s_lines[idx_s][1:]
+                    if sub_ln.startswith('say "') and sub_ln.endswith('"'):
+                        else_s = _append_say_chunk(else_s, sub_ln[5:-1])
+                    elif sub_ln not in ("stop the action", "continue the action", "rule succeeds", "rule fails"):
+                        return None
+                    idx_s += 1
+            if not then_s:
+                return None
+            sub_blk = f"[if {cond_str}]{then_s}[otherwise]{else_s}[end if]" if else_s else f"[if {cond_str}]{then_s}[end if]"
+            out_s = _append_say_chunk(out_s, sub_blk)
+        else:
+            return None
+    return out_s or None
+
+
 @dataclass
 class ZInst:
     pc: int
@@ -424,10 +473,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             return str(op)
         return None
 
-    def _lift_block_insts(blk: BasicBlock) -> Tuple[List[str], Optional[str]]:
-        """Lift straight-line instructions in blk; return (statements, optional branch condition)."""
+    def _lift_block_insts(blk: BasicBlock, init_stack: Optional[List[str]] = None) -> Tuple[List[str], Optional[str], List[str]]:
+        """Lift straight-line instructions in blk; return (statements, optional branch condition, remaining stack)."""
         stmts: List[str] = []
-        stack: List[str] = []
+        stack: List[str] = list(init_stack or [])
         cond_expr: Optional[str] = None
         n_inst = len(blk.insts)
 
@@ -603,54 +652,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         sub_addr = fn * scale
                         if lifter.data[sub_addr] <= 4:
                             sub_lines = lift_routine_via_cfg(lifter, heading, sub_addr + 1, min(sub_addr + 180, len(lifter.data)), _text_depth=_text_depth + 1)
-
-                            def _append_say_chunk(buf: str, chunk: str) -> str:
-                                if not chunk:
-                                    return buf
-                                if not buf or chunk[0] in ".,;:!?)[]" or buf.endswith((" ", "[", "\n")):
-                                    return buf + chunk
-                                return buf + " " + chunk
-
-                            def _fold_inline_say(s_lines: List[str]) -> Optional[str]:
-                                out_s = ""
-                                idx_s = 0
-                                while idx_s < len(s_lines):
-                                    ln = s_lines[idx_s]
-                                    if ln.startswith('say "') and ln.endswith('"'):
-                                        out_s = _append_say_chunk(out_s, ln[5:-1])
-                                        idx_s += 1
-                                    elif ln in ("stop the action", "continue the action", "rule succeeds", "rule fails"):
-                                        idx_s += 1
-                                    elif ln.startswith("if ") and ln.endswith(":"):
-                                        cond_str = ln[3:-1].strip()
-                                        idx_s += 1
-                                        then_s = ""
-                                        while idx_s < len(s_lines) and s_lines[idx_s].startswith("\t"):
-                                            sub_ln = s_lines[idx_s][1:]
-                                            if sub_ln.startswith('say "') and sub_ln.endswith('"'):
-                                                then_s = _append_say_chunk(then_s, sub_ln[5:-1])
-                                            elif sub_ln not in ("stop the action", "continue the action", "rule succeeds", "rule fails"):
-                                                return None
-                                            idx_s += 1
-                                        else_s = ""
-                                        if idx_s < len(s_lines) and s_lines[idx_s] == "otherwise:":
-                                            idx_s += 1
-                                            while idx_s < len(s_lines) and s_lines[idx_s].startswith("\t"):
-                                                sub_ln = s_lines[idx_s][1:]
-                                                if sub_ln.startswith('say "') and sub_ln.endswith('"'):
-                                                    else_s = _append_say_chunk(else_s, sub_ln[5:-1])
-                                                elif sub_ln not in ("stop the action", "continue the action", "rule succeeds", "rule fails"):
-                                                    return None
-                                                idx_s += 1
-                                        if not then_s:
-                                            return None
-                                        sub_blk = f"[if {cond_str}]{then_s}[otherwise]{else_s}[end if]" if else_s else f"[if {cond_str}]{then_s}[end if]"
-                                        out_s = _append_say_chunk(out_s, sub_blk)
-                                    else:
-                                        return None
-                                return out_s or None
-
-                            folded = _fold_inline_say(sub_lines)
+                            folded = fold_inline_say(sub_lines)
                             if folded:
                                 stmts.append(f'say "{folded}"')
                                 inlined_say = True
@@ -689,13 +691,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 if getattr(lifter, "set_timed_event_fn", None) and fn == lifter.set_timed_event_fn and len(zi.ops) >= 3 and isinstance(zi.ops[1], int):
                     t_s = str(zi.ops[2]) if isinstance(zi.ops[2], int) else (_res_val(zi.ops[2], stack) or str(zi.ops[2]))
                     stmts.append(f"event_{zi.ops[1]:x} triggers in {t_s} turns from now")
-                elif getattr(lifter, "move_obj_fn", None) and fn == lifter.move_obj_fn and len(zi.ops) >= 3:
+                elif (fn == getattr(lifter, "move_obj_fn", None) or fn in getattr(lifter, "move_obj_fns", ())) and len(zi.ops) >= 3:
                     o1 = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack)
                     o2 = lifter.resolve_object_name(zi.ops[2]) or _res_val(zi.ops[2], stack)
                     if o1 and o2:
                         o2_raw = o2.removeprefix("the ").strip()
                         t_dest = lifter.model.things.get(o2_raw) if lifter.model else None
-                        if t_dest and t_dest.kind.lower() == "thing":
+                        if o2 in ("the player", "yourself"):
+                            stmts.append(f"now {o1} is carried by the player")
+                        elif t_dest and t_dest.kind.lower() == "thing":
                             stmts.append(f"now {o1} is part of {o2}")
                         else:
                             stmts.append(f"move {o1} to {o2}")
@@ -814,13 +818,25 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     stmts.append(f"remove {o1} from play")
                 continue
 
+            if op == "loadw" and len(zi.ops) >= 2 and zi.store == 0:
+                gv_b = getattr(lifter, "gv_base", None)
+                gv_slots = getattr(lifter, "gv_slot_names", {})
+                if gv_b is not None and zi.ops[0] == gv_b and isinstance(zi.ops[1], int) and zi.ops[1] in gv_slots:
+                    stack.append(gv_slots[zi.ops[1]])
+                continue
+
             if op == "storew" and len(zi.ops) >= 3:
                 gv_b = getattr(lifter, "gv_base", None)
                 gv_slots = getattr(lifter, "gv_slot_names", {})
                 if gv_b is not None and zi.ops[0] == gv_b and isinstance(zi.ops[1], int) and zi.ops[1] in gv_slots:
                     vn_g = gv_slots[zi.ops[1]]
                     vs_g = str(zi.ops[2]) if isinstance(zi.ops[2], int) else (_res_val(zi.ops[2], stack) or str(zi.ops[2]))
-                    stmts.append(f"now {vn_g} is {vs_g}")
+                    m_inc_g = re.match(rf"^\({re.escape(vn_g)}\s*([+-])\s*(\d+)\)$", vs_g)
+                    if m_inc_g:
+                        verb_g = "increase" if m_inc_g.group(1) == "+" else "decrease"
+                        stmts.append(f"{verb_g} {vn_g} by {m_inc_g.group(2)}")
+                    else:
+                        stmts.append(f"now {vn_g} is {vs_g}")
                 continue
 
             if op == "store" and len(zi.ops) == 2:
@@ -938,6 +954,11 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     dbg_v = getattr(lifter, "debug_rules_var", None)
                     if dbg_v is not None and isinstance(zi.ops[0], tuple) and zi.ops[0] == ("var", dbg_v):
                         cond_expr = "__DEBUG_RULES_FALSE__"
+                    elif isinstance(zi.ops[0], int) and isinstance(zi.ops[1], int):
+                        a_i = zi.ops[0] - 65536 if zi.ops[0] > 32767 else zi.ops[0]
+                        b_i = zi.ops[1] - 65536 if zi.ops[1] > 32767 else zi.ops[1]
+                        held = (a_i < b_i) if op == "jl" else (a_i > b_i)
+                        cond_expr = "__DEBUG_RULES_ZERO__" if held else "__DEBUG_RULES_FALSE__"
                     else:
                         v1 = str(zi.ops[0]) if isinstance(zi.ops[0], int) else _res_val(zi.ops[0], stack)
                         v2 = str(zi.ops[1]) if isinstance(zi.ops[1], int) else _res_val(zi.ops[1], stack)
@@ -961,7 +982,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             else:
                                 cond_expr = f"{v1} is 0"
 
-        return stmts, cond_expr
+        return stmts, cond_expr, stack
 
     def _negate_simple(c: str) -> str:
         if c.startswith("not (") and c.endswith(")"):
@@ -987,6 +1008,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             return []
         lines: List[str] = []
         curr: Optional[int] = entry
+        carry_stack: List[str] = []
         while curr is not None and curr != stop and curr in blocks:
             if curr in visited_region:
                 break
@@ -994,7 +1016,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 loop_nodes = natural_loops[curr]
                 visited_region.add(curr)
                 hdr_blk = blocks[curr]
-                hdr_stmts, hdr_cond = _lift_block_insts(hdr_blk)
+                hdr_stmts, hdr_cond, _ = _lift_block_insts(hdr_blk, carry_stack)
+                carry_stack = []
                 # Find exit block (successor outside loop_nodes) and body entry (successor inside loop_nodes)
                 exit_blk = next((s for s in hdr_blk.succs if s not in loop_nodes), None)
                 body_entry = next((s for s in hdr_blk.succs if s in loop_nodes and s != curr), None)
@@ -1039,17 +1062,20 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 continue
             visited_region.add(curr)
             blk = blocks[curr]
-            stmts, cond = _lift_block_insts(blk)
+            stmts, cond, out_stack = _lift_block_insts(blk, carry_stack)
             lines.extend(stmts)
 
             if blk.true_target is not None or blk.false_target is not None:
                 # Skip Inform 7 debug_rules tracing guards (always take the non-debug path: debug_rules == 0)
                 if cond == "__DEBUG_RULES_ZERO__":
+                    carry_stack = out_stack
                     curr = blk.true_target
                     continue
                 if cond == "__DEBUG_RULES_FALSE__":
+                    carry_stack = out_stack
                     curr = blk.false_target
                     continue
+                carry_stack = []
                 merge = ipdom.get(curr)
                 if merge == curr:
                     merge = stop
@@ -1087,6 +1113,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 nxt_b = blk.succs[0]
                 if nxt_b <= curr:  # back-edge
                     break
+                carry_stack = out_stack
                 curr = nxt_b
             else:
                 break

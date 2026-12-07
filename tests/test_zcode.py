@@ -245,3 +245,114 @@ def test_zmachine_v3_architecture_and_zscii():
     parser.data = zscii_stream
     decoded, _ = parser.decode_zstring(0)
     assert "\n" in decoded
+
+
+@pytest.mark.skipif(not NI_BIN or not INFORM6_BIN, reason="Inform 7 toolchain not found")
+def test_z8_complex_mechanics_roundtrip(tmp_path):
+    """Verify Z-code roundtrip with dynamic room text, custom topic actions, timed events, part-of, and numeric globals."""
+    from uninform.runner import GameRunner, DifferentialTester
+    from uninform.solver import Inform7Solver
+
+    src = """
+"Clockwork Observatory" by SynthTester
+
+A thing can be damp or dry.
+
+The cycle count is a number that varies. The cycle count is 0.
+
+The Observatory is a room. "Copper domes curve overhead. The brass hatch is [if the brass hatch is open]wide open[otherwise]clamped shut[end if]."
+The Boiler Room is east of the Observatory. "Warm pipes line the walls."
+
+The brass hatch is an openable closed container in the Observatory. It is fixed in place.
+The heating coil is in the Observatory. It is fixed in place.
+The bronze lever is in the Observatory. It is fixed in place.
+The brass filter is a damp thing in the Boiler Room.
+
+Chanting is an action applying to one topic.
+Understand "chant [text]" as chanting.
+Carry out chanting:
+\tsay "The dome resonates softly."
+
+Instead of putting the brass filter on the heating coil when the brass filter is damp:
+\tsay "Steam hisses around the brass filter.";
+\tnow the brass filter is part of the heating coil;
+\tthe filter dries in 2 turns from now.
+
+At the time when the filter dries:
+\tnow the brass filter is dry;
+\tsay "The brass filter clicks dry."
+
+Instead of taking the brass filter when the brass filter is part of the heating coil:
+\tif the brass filter is dry:
+\t\tnow the brass filter is carried by the player;
+\t\tsay "You retrieve the dry brass filter.";
+\totherwise:
+\t\tsay "The brass filter is still steaming."
+
+Instead of pulling the bronze lever when the brass filter is dry:
+\tincrease the cycle count by 1;
+\tsay "The dial advances.";
+\tif the cycle count is 1:
+\t\tend the story finally saying "Clockwork calibrated!"
+"""
+    orig_z8 = compile_z8_story(src, tmp_path / "orig")
+    model = parse_zcode(orig_z8.read_bytes())
+
+    act_dict = dict(model.custom_actions)
+    assert "chanting" in act_dict
+    assert act_dict["chanting"] == "one topic"
+    assert any(vname.lower() == "cycle count" or vname.startswith("gvar_") for vname, _, _ in model.variables)
+    assert len(model.things["brass filter"].dict_words) >= 1
+    assert any("At the time when event_" in r.heading for r in model.rules)
+    assert "wide open" in model.rooms["Observatory"].description
+    assert "clamped shut" in model.rooms["Observatory"].description
+
+    decomp_src = decompile_to_source(model)
+    assert "now the brass filter is carried by the player" in decomp_src or "move the brass filter to the player" in decomp_src
+    assert "A thing can be damp or dry." in decomp_src
+    assert "A thing can be not " not in decomp_src
+    recomp_z8 = compile_z8_story(decomp_src, tmp_path / "recomp")
+    assert recomp_z8.is_file()
+
+    # Check both solver paths and dfrotz differential parity on multi-step sequence
+    solver = Inform7Solver(model)
+    walks = solver.find_all_walkthroughs(mode="minimal")
+    assert walks
+    assert any("put " in c and "coil" in c for c in walks[0].commands) or any("wait" in c for c in walks[0].commands)
+
+    dfrotz = DEFAULT_DFROTZ if DEFAULT_DFROTZ.is_file() else (
+        Path(shutil.which("dfrotz")) if shutil.which("dfrotz") else None
+    )
+    if dfrotz and dfrotz.is_file():
+        runner = GameRunner(dfrotz_path=dfrotz)
+        cmds = [
+            "look",
+            "chant lumen",
+            "open brass hatch",
+            "look",
+            "east",
+            "take brass filter",
+            "west",
+            "put brass filter on heating coil",
+            "take brass filter",
+            "wait",
+            "wait",
+            "take brass filter",
+            "pull bronze lever",
+        ]
+        orig_tr = runner.run(orig_z8, cmds)
+        recomp_tr = runner.run(recomp_z8, cmds)
+        assert len(orig_tr.turns) == len(cmds)
+        assert len(recomp_tr.turns) == len(cmds)
+        assert "wide open" in orig_tr.turns[3].response
+        assert "wide open" in recomp_tr.turns[3].response
+        assert "The dome resonates softly." in recomp_tr.turns[1].response
+        assert "still steaming" in orig_tr.turns[8].response
+        assert "still steaming" in recomp_tr.turns[8].response
+        assert any("The brass filter clicks dry." in t.response for t in orig_tr.turns[9:11])
+        assert any("The brass filter clicks dry." in t.response for t in recomp_tr.turns[9:11])
+        assert "You retrieve the dry brass filter." in orig_tr.turns[11].response
+        assert "You retrieve the dry brass filter." in recomp_tr.turns[11].response
+        assert orig_tr.turns[12].story_ended is True
+        assert recomp_tr.turns[12].story_ended is True
+

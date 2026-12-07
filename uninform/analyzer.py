@@ -582,6 +582,10 @@ class StoryAnalyzer:
         elif raw_rooms:
             raw_first_room = _clean_entity_name(raw_rooms[0].short_name, raw_rooms[0].obj_index)
             model.player.start_location = room_rename_map.get(raw_first_room, raw_first_room)
+        if player_obj and 6 in player_obj.properties and player_obj.properties[6].words:
+            cap_val = player_obj.properties[6].words[0]
+            if 0 < cap_val < 100:
+                model.player.carrying_capacity = cap_val
 
         # 9. Understand directives
         grouped_directives = defaultdict(list)
@@ -2320,8 +2324,29 @@ class StoryAnalyzer:
                     elif re.search(rf"\b{gname}\s+is\s+(?:the\s+location|a\s+room)\b", all_rule_blob):
                         gkind = "room"
                         ginit = next(iter(model.rooms), "room")
+                    elif re.search(rf"\b(?:the\s+(?:noun|second\s+noun|player|location)\s+is\s+{gname}|{gname}\s+is\s+(?:nothing|a\s+thing|an\s+object|the\s+noun))\b", all_rule_blob):
+                        gkind = "object"
+                        ginit = "nothing"
                     model.variables.append((gname, gkind, ginit))
                     existing_vars.add(gname)
+
+            # 5b. Auto-declare any referenced gvar_N (Global_Vars slots) as number that varies
+            for m_gv in re.finditer(r"\bgvar_(\d+)\b", all_rule_blob):
+                gv_name = f"gvar_{m_gv.group(1)}"
+                if gv_name not in existing_vars:
+                    model.variables.append((gv_name, "number", "0"))
+                    existing_vars.add(gv_name)
+
+            # 5c. Ensure To run phrase_... parameters compared against 0 use 'nothing' if called with objects
+            for m_call in re.finditer(r"run\s+(phrase_[0-9a-f]+)\s+with\s+([^;\n.]+)", all_rule_blob):
+                p_name, arg_s = m_call.group(1), m_call.group(2)
+                if re.search(r"\b(?:the\s+(?:noun|second\s+noun|player)|yourself)\b", arg_s):
+                    for r in model.rules:
+                        if r.heading.startswith(f"To run {p_name} ") and r.multiline_body:
+                            r.multiline_body = [
+                                re.sub(r"\bif\s+(a\d+)\s+is\s+0\b", r"if \1 is nothing", ln)
+                                for ln in r.multiline_body
+                            ]
 
             # 6. Auto-declare inferred test_attr_setters predicates (like 'concealing') if used in rules
             eop_cur = {p.lower() for p in model.either_or_properties}
