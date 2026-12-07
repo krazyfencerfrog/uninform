@@ -259,6 +259,11 @@ class GlulxLifter:
         self.remove_from_play_addr: Optional[int] = None
         self.holder_of_addr: Optional[int] = None
         self.change_player_addr: Optional[int] = None
+        self.of_class_addr: Optional[int] = None
+        self.gv_base: Optional[int] = None
+        self.text_ty_copy_addr: Optional[int] = None
+        self.da_truthstate_addr: Optional[int] = None
+        self.gv_var_info: Dict[str, Tuple[str, str]] = {}
         self.def_art_addrs: Set[int] = set()
         self.table_row_corr_addr: Optional[int] = None
         self.table_lookup_addr: Optional[int] = None
@@ -285,7 +290,13 @@ class GlulxLifter:
             14: "openable",
             15: "scenery",
             17: "fixed in place",
+            20: "transparent",
+            32: "pushable between rooms",
         }
+        for ca_idx, ca_name in getattr(self.story, "custom_attributes", {}).items():
+            clean_ca = ca_name.replace("_", " ")
+            if clean_ca not in self.attr_id_to_name.values():
+                self.attr_id_to_name[ca_idx] = clean_ca
         for i, name in enumerate(getattr(self.story, "attribute_names", [])):
             clean = name
             if clean.startswith("p") and "_" in clean:
@@ -744,6 +755,92 @@ class GlulxLifter:
                         if ram_ops:
                             self.ram_to_var[ram_ops[0]] = vname
                             c_idx += 1
+
+        # 9b. Discover Global_Vars base, user slots, TEXT_TY_Copy, TEXT_TY_Say, DA_TruthState, and OfClass in Glulx
+        oc_glx: Dict[int, int] = {}
+        gv_base_glx: Dict[int, int] = {}
+        gv_slots_glx: Dict[int, Set[int]] = {}
+        copy_glx: Dict[int, int] = {}
+        say_glx: Dict[int, int] = {}
+        truth_glx: Dict[int, int] = {}
+        text_slots_g: Set[int] = set()
+        truth_slots_g: Set[int] = set()
+        math_slots_g: Set[int] = set()
+        for rw_g in list(getattr(self.story, "rule_routines", {}).values())[:80]:
+            ins_g = self.disassemble_routine(rw_g, max_instructions=90)
+            for idx_g, ig in enumerate(ins_g):
+                if ig.name == "callfii" and len(ig.operands) >= 4:
+                    fn_c, cls_op = ig.operands[0].val, ig.operands[2]
+                    if fn_c < self.ramstart and cls_op.kind == "const" and cls_op.val in self.story.objects_by_addr:
+                        sn_c = self.story.objects_by_addr[cls_op.val].short_name or ""
+                        if sn_c.startswith("K") and "_" in sn_c and sn_c.split("_", 1)[0][1:].isdigit():
+                            oc_glx[fn_c] = oc_glx.get(fn_c, 0) + 1
+                if ig.name in ("aload", "astore") and len(ig.operands) >= 3:
+                    b_op, s_op, d_op = ig.operands[0], ig.operands[1], ig.operands[2]
+                    if (
+                        b_op.kind == "const"
+                        and self.ramstart <= b_op.val < len(self.data) - 64
+                        and b_op.val not in self.ram_to_table
+                        and s_op.kind == "const"
+                        and 10 <= s_op.val < 80
+                    ):
+                        gv_base_glx[b_op.val] = gv_base_glx.get(b_op.val, 0) + 1
+                        gv_slots_glx.setdefault(b_op.val, set()).add(s_op.val)
+                        if ig.name == "aload" and d_op.kind == "stack" and idx_g + 1 < len(ins_g):
+                            ni_g = ins_g[idx_g + 1]
+                            if ni_g.name in ("add", "sub"):
+                                math_slots_g.add(s_op.val)
+                            elif ni_g.name == "callfii" and len(ni_g.operands) >= 4 and ni_g.operands[1].kind == "stack":
+                                txt_cand = ni_g.operands[2]
+                                if txt_cand.kind == "const" and self.ramstart <= txt_cand.val < len(self.data) - 8:
+                                    tag_c = struct.unpack(">I", self.data[txt_cand.val:txt_cand.val+4])[0]
+                                    if tag_c in (0x23, 0x24, 0x60, 0x61):
+                                        copy_glx[ni_g.operands[0].val] = copy_glx.get(ni_g.operands[0].val, 0) + 1
+                                        text_slots_g.add(s_op.val)
+                            elif ni_g.name == "callfi" and len(ni_g.operands) >= 3 and ni_g.operands[1].kind == "stack":
+                                fn_s = ni_g.operands[0].val
+                                if fn_s not in self.def_art_addrs and fn_s not in self.test_attr_helpers:
+                                    sub_s = self.disassemble_routine(fn_s, max_instructions=12)
+                                    strs_s = {
+                                        self.story.all_strings.get(si.operands[0].val)
+                                        for si in sub_s
+                                        if si.name == "streamstr" and si.operands and si.operands[0].kind == "const"
+                                    }
+                                    if {"true", "false"}.issubset(strs_s):
+                                        truth_glx[fn_s] = truth_glx.get(fn_s, 0) + 1
+                                        truth_slots_g.add(s_op.val)
+                                    else:
+                                        say_glx[fn_s] = say_glx.get(fn_s, 0) + 1
+                                        text_slots_g.add(s_op.val)
+        if oc_glx:
+            self.of_class_addr = max(oc_glx.items(), key=lambda x: x[1])[0]
+        if copy_glx:
+            self.text_ty_copy_addr = max(copy_glx.items(), key=lambda x: x[1])[0]
+        if truth_glx:
+            self.da_truthstate_addr = max(truth_glx.items(), key=lambda x: x[1])[0]
+        if say_glx and not self.text_ty_say_addr:
+            self.text_ty_say_addr = max(say_glx.items(), key=lambda x: x[1])[0]
+        if gv_base_glx:
+            self.gv_base = max(gv_base_glx.items(), key=lambda x: x[1])[0]
+            if not self.var_table_base:
+                self.var_table_base = self.gv_base
+            for sl_g in sorted(gv_slots_glx.get(self.gv_base, ())):
+                vname_g = self.table_to_var.setdefault((self.gv_base, sl_g), f"gvar_{sl_g}")
+                wv_g = struct.unpack(">I", self.data[self.gv_base + sl_g*4 : self.gv_base + sl_g*4 + 4])[0]
+                is_text_init = False
+                init_str = ""
+                if self.ramstart <= wv_g < len(self.data) - 8:
+                    t_blk, sp_blk = struct.unpack(">II", self.data[wv_g:wv_g+8])
+                    if t_blk in (0x23, 0x24, 0x60, 0x61) and sp_blk in self.story.all_strings:
+                        is_text_init = True
+                        init_str = f'"{_safe_i7_string(self.story.all_strings[sp_blk])}"'
+                if is_text_init or sl_g in text_slots_g:
+                    self.gv_var_info[vname_g] = ("text that varies", init_str or '""')
+                elif sl_g in truth_slots_g and sl_g not in math_slots_g:
+                    self.gv_var_info[vname_g] = ("truth state that varies", "true" if wv_g == 1 else "false")
+                else:
+                    s_num = wv_g - 0x100000000 if (wv_g & 0x80000000) else wv_g
+                    self.gv_var_info[vname_g] = ("number that varies", str(s_num))
 
         # Scan for all KOV enumeration tables via <illegal ...> printer routines
         self.kov_enums = {}
@@ -1834,8 +1931,12 @@ class GlulxLifter:
             from uninform.zcode_cfg import fold_inline_say
             g_cfg = lift_glulx_routine_via_cfg(self, heading, body_insts)
             has_ctrl = g_cfg and any(l.lstrip().startswith(("while ", "repeat:", "otherwise:", "if ")) for l in g_cfg)
+            has_gv_op = bool(
+                getattr(self, "gv_base", None)
+                and any(op.kind == "const" and op.val == self.gv_base for ins in body_insts for op in ins.operands)
+            )
             has_unresolved = g_cfg and any("ram_" in l or "it is" in l or "__" in l or "local_" in l for l in g_cfg)
-            if has_ctrl and not has_unresolved:
+            if (has_ctrl or has_gv_op) and not has_unresolved:
                 is_pure_say = all(l.lstrip().startswith(('say "', "if ", "otherwise:")) for l in g_cfg)
                 if is_text_prop or (is_pure_say and not any(" and " in l for l in g_cfg)):
                     folded = fold_inline_say(g_cfg)
@@ -2255,6 +2356,7 @@ class GlulxLifter:
             18: ("switchable", "not switchable"),
             20: ("transparent", "opaque"),
             22: ("worn", "not worn"),
+            32: ("pushable between rooms", "not pushable between rooms"),
         }
 
         if attr_id in attr_map:
@@ -2340,6 +2442,9 @@ class ZCodeLifter:
         self.set_timed_event_fn: Optional[int] = None
         self.holder_of_fn: Optional[int] = None
         self.change_player_fn: Optional[int] = None
+        self.text_ty_copy_fn: Optional[int] = None
+        self.da_truthstate_fn: Optional[int] = None
+        self.gv_var_info: Dict[str, Tuple[str, str]] = {}
         self.print_in_caps_fn: Optional[int] = None
         self.clear_connections_fn: Optional[int] = None
         self.custom_rulebooks: Dict[int, str] = {}
@@ -2615,6 +2720,12 @@ class ZCodeLifter:
                             if sl_df[look_d] == 0x8f and sl_df[look_d + 3] == 0xb0:
                                 self.rulebook_succeeds_fns.add((sl_df[look_d + 1] << 8) | sl_df[look_d + 2])
                                 break
+                            if look_d == i_df + 8 and sl_df[look_d] == 0x8c and look_d + 3 <= len(sl_df):
+                                j_off = struct.unpack(">h", sl_df[look_d + 1 : look_d + 3])[0]
+                                j_dest = addr_df + look_d + 3 + j_off - 2
+                                if 0 <= j_dest + 4 <= len(self.data) and self.data[j_dest] == 0x8f and self.data[j_dest + 3] == 0xb0:
+                                    self.rulebook_succeeds_fns.add((self.data[j_dest + 1] << 8) | self.data[j_dest + 2])
+                                    break
 
         rb_delta = max(1, 16 // self.scale)  # 2 for v8 (scale=8), 4 for v5 (scale=4)
         for fn_rb, cnt_rb in sorted(c1n_rtrue.items(), key=lambda x: -x[1])[:12]:
@@ -2905,6 +3016,88 @@ class ZCodeLifter:
                 self.gv_base = max(gv_base_counts.items(), key=lambda x: x[1])[0]
                 for s_c in gv_slots_seen.get(self.gv_base, ()):
                     self.gv_slot_names.setdefault(s_c, f"gvar_{s_c}")
+
+        # 1b2. Complete Z-code Global_Vars read/write slot discovery, TEXT_TY_Copy, TEXT_TY_Say, DA_TruthState & init values
+        from uninform.zcode_cfg import decode_z_inst as _dec_zi_gv
+        z_gv_counts: Dict[int, int] = {}
+        z_gv_slots: Set[int] = set(self.gv_slot_names.keys())
+        z_copy_c: Dict[int, int] = {}
+        z_say_c: Dict[int, int] = {}
+        z_truth_c: Dict[int, int] = {}
+        z_text_slots: Set[int] = set()
+        z_truth_slots: Set[int] = set()
+        z_math_slots: Set[int] = set()
+        for _, addr_gv in getattr(self.story, "rule_routines", {}).items():
+            if not (high_mem <= addr_gv < len(self.data) - 10):
+                continue
+            ins_z: List[Any] = []
+            pc_z = addr_gv + 1
+            for _ in range(95):
+                zi_z = _dec_zi_gv(self, pc_z)
+                if not zi_z:
+                    break
+                ins_z.append(zi_z)
+                pc_z = zi_z.next_pc
+                if zi_z.op in ("rtrue", "rfalse", "ret_popped", "ret") and len(ins_z) > 15:
+                    break
+            for idx_z, zi_z in enumerate(ins_z):
+                if zi_z.op in ("loadw", "storew") and len(zi_z.ops) >= 2 and isinstance(zi_z.ops[0], int) and isinstance(zi_z.ops[1], int):
+                    arr_z, sl_z = zi_z.ops[0], zi_z.ops[1]
+                    if 0x100 <= arr_z < high_mem and 10 <= sl_z < 80 and arr_z not in self.ram_to_table:
+                        if self.gv_base is None:
+                            z_gv_counts[arr_z] = z_gv_counts.get(arr_z, 0) + 1
+                        if self.gv_base is None or arr_z == self.gv_base:
+                            z_gv_slots.add(sl_z)
+                            if zi_z.op == "loadw" and idx_z + 1 < len(ins_z):
+                                ni_z = ins_z[idx_z + 1]
+                                if ni_z.op in ("add", "sub"):
+                                    z_math_slots.add(sl_z)
+                                elif ni_z.op in ("call_vn", "call_vn2") and len(ni_z.ops) >= 3 and isinstance(ni_z.ops[0], int) and ni_z.ops[1] == ("var", 0):
+                                    fn_z = ni_z.ops[0]
+                                    if isinstance(ni_z.ops[2], int) and self.resolve_string_block(ni_z.ops[2]) is not None:
+                                        z_copy_c[fn_z] = z_copy_c.get(fn_z, 0) + 1
+                                        z_text_slots.add(sl_z)
+                                elif ni_z.op == "call_2n" and len(ni_z.ops) >= 2 and isinstance(ni_z.ops[0], int) and ni_z.ops[1] == ("var", 0):
+                                    fn_z = ni_z.ops[0]
+                                    fn_addr_z = fn_z * self.scale
+                                    if high_mem <= fn_addr_z < len(self.data) - 16:
+                                        sub_t = []
+                                        spc = fn_addr_z + 1
+                                        for _k in range(10):
+                                            ci_t = _dec_zi_gv(self, spc)
+                                            if not ci_t:
+                                                break
+                                            sub_t.append(ci_t)
+                                            spc = ci_t.next_pc
+                                        txt_t = {ci_t.text for ci_t in sub_t if ci_t.text}
+                                        if {"true", "false"}.issubset(txt_t):
+                                            z_truth_c[fn_z] = z_truth_c.get(fn_z, 0) + 1
+                                            z_truth_slots.add(sl_z)
+                                        else:
+                                            z_say_c[fn_z] = z_say_c.get(fn_z, 0) + 1
+                                            z_text_slots.add(sl_z)
+        if self.gv_base is None and z_gv_counts:
+            self.gv_base = max(z_gv_counts.items(), key=lambda x: x[1])[0]
+        if z_copy_c:
+            self.text_ty_copy_fn = max(z_copy_c.items(), key=lambda x: x[1])[0]
+        if z_truth_c:
+            self.da_truthstate_fn = max(z_truth_c.items(), key=lambda x: x[1])[0]
+        if z_say_c and not self.text_print_fn:
+            self.text_print_fn = max(z_say_c.items(), key=lambda x: x[1])[0]
+        if self.gv_base is not None:
+            for sl_z in sorted(z_gv_slots):
+                if 10 <= sl_z < 80 and self.gv_base + sl_z * 2 + 2 <= len(self.data):
+                    vname_z = self.gv_slot_names.setdefault(sl_z, f"gvar_{sl_z}")
+                    wv_z = struct.unpack(">H", self.data[self.gv_base + sl_z * 2 : self.gv_base + sl_z * 2 + 2])[0]
+                    s_init_z = self.resolve_string_block(wv_z) if wv_z >= 0x100 else None
+                    if s_init_z is not None or sl_z in z_text_slots:
+                        init_z = f'"{_safe_i7_string(s_init_z)}"' if s_init_z is not None else '""'
+                        self.gv_var_info[vname_z] = ("text that varies", init_z)
+                    elif sl_z in z_truth_slots and sl_z not in z_math_slots:
+                        self.gv_var_info[vname_z] = ("truth state that varies", "true" if wv_z == 1 else "false")
+                    else:
+                        s_num_z = wv_z - 65536 if wv_z > 32767 else wv_z
+                        self.gv_var_info[vname_z] = ("number that varies", str(s_num_z))
 
         # 2. TryAction discovery (5-argument call_vn2 passing dynamic player/actor global)
         try_counts: Dict[int, int] = {}
@@ -3436,7 +3629,14 @@ class ZCodeLifter:
         return "to"
 
     def is_declared_attr(self, name: str) -> bool:
-        if name in ("open", "closed", "lit", "unlit", "fixed in place", "portable", "scenery", "undescribed", "described", "concealed", "locked", "unlocked", "switched on", "switched off", "worn", "wearable", "edible", "enterable", "transparent", "opaque", "visited", "unvisited", "handled"):
+        if name in ("open", "closed", "lit", "unlit", "fixed in place", "portable", "scenery", "undescribed", "described", "concealed", "pushable between rooms", "switchable", "switched on", "switched off", "locked", "unlocked", "worn", "wearable", "edible", "enterable", "transparent", "opaque", "visited", "unvisited", "handled"):
+            return True
+        if (
+            hasattr(self.model, "kind_either_or_properties")
+            and any(name in ps for ps in self.model.kind_either_or_properties.values())
+        ) or any(
+            name in getattr(rm, "can_be_conditions", []) for rm in getattr(self.model, "rooms", {}).values()
+        ):
             return True
         if not self.model:
             return False
@@ -3522,6 +3722,7 @@ class ZCodeLifter:
                 "enterable": "enterable",
                 "edible": "edible",
                 "worn": "worn",
+                "pushable": "pushable between rooms",
             }
             return attr_map.get(name, None)
         if not getattr(self.story, "custom_attributes", None) and self.model and hasattr(self.model, "either_or_properties"):
@@ -5629,6 +5830,15 @@ class ZCodeLifter:
                     curr = next_pc
                     continue
 
+                if getattr(self, "text_ty_copy_fn", None) and len(ops) >= 3 and ops[0] == self.text_ty_copy_fn and isinstance(ops[2], int):
+                    txt_cp = self.resolve_string_block(ops[2])
+                    if txt_cp is not None and ops[1] == ("var", 0) and last_stack_gv_idx is not None:
+                        vn_cp = self.gv_slot_names.get(last_stack_gv_idx, f"gvar_{last_stack_gv_idx}")
+                        emit_stmt(f'now {vn_cp} is "{_safe_i7_string(txt_cp)}"')
+                        last_stack_gv_idx = None
+                        curr = next_pc
+                        continue
+
                 # 2. TryAction call
                 if self.try_action_addr and len(ops) >= 4 and ops[0] == self.try_action_addr:
                     silent = ops[1] if isinstance(ops[1], int) else 0
@@ -5834,6 +6044,13 @@ class ZCodeLifter:
                                 emit_stmt(f'say "{tok}"')
                                 curr = next_pc
                                 continue
+
+                if isinstance(op1, int) and op1 == getattr(self, "da_truthstate_fn", None):
+                    v_ts = self.resolve_var_name(op2[1]) if isinstance(op2, tuple) else None
+                    if v_ts:
+                        emit_stmt(f'say "[{v_ts}]"')
+                        curr = next_pc
+                        continue
 
                 if isinstance(op1, int) and self.print_str_fn and op1 == self.print_str_fn and isinstance(op2, int):
                     sa_da = op2 * scale

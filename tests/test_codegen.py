@@ -310,4 +310,57 @@ def test_codegen_transparent_undescribed_and_container_matching_key():
     assert "The Silver key is" not in src or "matching key of the display case is The Silver key" not in src
 
 
+def test_codegen_room_kind_switchable_pushable_and_kind_eops():
+    from uninform.codegen import decompile_to_source
+    from uninform.model import WorldModel, Room, Thing, Player
+
+    model = WorldModel(
+        custom_kinds=[("crypt", "room"), ("relic", "thing")],
+        kind_either_or_properties={"crypt": ["flooded"], "relic": ["blessed"]},
+        either_or_properties=["flooded", "blessed"],
+        rooms={
+            "Lower Tomb": Room(
+                name="Lower Tomb",
+                kind="crypt",
+                can_be_conditions=["flooded"],
+                conditions_state={"flooded": True},
+            ),
+        },
+        things={
+            "warning beacon": Thing(
+                name="warning beacon",
+                kind="device",
+                location="Lower Tomb",
+                is_switchable=True,
+                is_switched_on=True,
+            ),
+            "rolling crate": Thing(
+                name="rolling crate",
+                kind="thing",
+                location="Lower Tomb",
+                is_pushable_between_rooms=True,
+            ),
+            "carved chalice": Thing(
+                name="carved chalice",
+                kind="relic",
+                location="Lower Tomb",
+            ),
+        },
+        player=Player(start_location="Lower Tomb"),
+    )
+    src = decompile_to_source(model)
+    assert "Crypt is a kind of Room." in src
+    assert "Relic is a kind of Thing." in src
+    assert "A crypt can be flooded." in src
+    assert "A relic can be blessed." in src
+    assert "A thing can be flooded." not in src
+    assert "A thing can be blessed." not in src
+    assert "The Lower Tomb is a crypt." in src
+    assert "It is flooded." in src
+    assert "The Warning beacon is a device in the Lower Tomb. It is switched on." in src
+    assert "The Rolling crate is in the Lower Tomb. It is pushable between rooms." in src
+    assert "The Carved chalice is a relic in the Lower Tomb." in src
+
+
+
 

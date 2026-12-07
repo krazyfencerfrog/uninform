@@ -80,6 +80,9 @@ class Thing:
     is_wearable: bool = False
     is_worn: bool = False
     is_edible: bool = False
+    is_switchable: bool = False
+    is_switched_on: bool = False
+    is_pushable_between_rooms: bool = False
     can_be_conditions: List[str] = field(default_factory=list)  # e.g. ["befriended"]
     conditions_state: Dict[str, bool] = field(default_factory=dict)  # {"befriended": False}
     matching_key: Optional[str] = None
@@ -108,9 +111,12 @@ class Door:
 class Room:
     name: str
     description: str = ""
+    kind: str = "room"
     is_proper_named: bool = False
     exits: Dict[str, str] = field(default_factory=dict)  # direction -> target room/door name
     things: List[Thing] = field(default_factory=list)
+    can_be_conditions: List[str] = field(default_factory=list)
+    conditions_state: Dict[str, bool] = field(default_factory=dict)
     printed_name: str = ""
     dict_words: List[str] = field(default_factory=list)
     region: str = ""
@@ -177,6 +183,7 @@ class WorldModel:
     active_flags: List[str] = field(default_factory=list)  # flag names for "X can be active."
     custom_quips: List[str] = field(default_factory=list)  # quip names
     either_or_properties: List[str] = field(default_factory=list)  # properties for "A thing can be X."
+    kind_either_or_properties: Dict[str, List[str]] = field(default_factory=dict)
     player_properties: List[str] = field(default_factory=list)  # numeric properties for "The player has a number called X."
     thing_properties: List[str] = field(default_factory=list)  # numeric properties for "A thing has a number called X."
     has_rating_property: bool = False  # whether player has a rating kind of value

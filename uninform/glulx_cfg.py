@@ -189,6 +189,9 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
     natural_loops = find_glulx_natural_loops(blocks, entry)
     local_tables: Dict[int, Any] = {}
     local_exprs: Dict[int, str] = {}
+    temp_ram_exprs: Dict[int, str] = {}
+    m_called_hdr = re.search(r"\(\s*called\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)\s*\)", heading, re.I)
+    called_var_name = f"the {m_called_hdr.group(1).strip()}" if m_called_hdr else None
 
     def _res_obj(op: Any) -> Optional[str]:
         if hasattr(lifter, "resolve_object_name") and hasattr(lifter, "var_player_addr"):
@@ -212,6 +215,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 return _fmt_op(top, stack)
             return "it"
         if op.kind == "ram":
+            if op.val in temp_ram_exprs:
+                return temp_ram_exprs[op.val]
             if op.val in getattr(lifter, "ram_to_var", {}):
                 return lifter.ram_to_var[op.val]
             if op.val in getattr(lifter, "ram_to_obj", {}):
@@ -227,9 +232,9 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
             return f"local_{op.val}"
         return str(op.val)
 
-    def _lift_block(blk: GlulxBasicBlock) -> Tuple[List[str], Optional[str]]:
+    def _lift_block(blk: GlulxBasicBlock, init_stack: Optional[List[Any]] = None) -> Tuple[List[str], Optional[str], List[Any]]:
         stmts: List[str] = []
-        sim_stack: List[Any] = []
+        sim_stack: List[Any] = list(init_stack or [])
         cond: Optional[str] = None
         n_inst = len(blk.insts)
 
@@ -253,7 +258,10 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 if dst.kind == "stack":
                     sim_stack.append(src)
                 elif dst.kind == "local":
-                    local_exprs[dst.val] = _fmt_op(src, sim_stack)
+                    val_loc = _fmt_op(src, sim_stack)
+                    if dst.val == 0 and called_var_name and val_loc == "the noun":
+                        val_loc = called_var_name
+                    local_exprs[dst.val] = val_loc
                 elif dst.kind == "ram":
                     df_addr = getattr(lifter, "deadflag_addr", None)
                     if df_addr and dst.val == df_addr + 4:
@@ -320,7 +328,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                                     lifter.model.rules.append(Rule(heading=f"To say say_fn_{fn_a:x}", rule_type="To say", multiline_body=cleaned_g))
                                 stmts.append(f'say "[say_fn_{fn_a:x}]"')
                                 continue
-                if fn_a in getattr(lifter, "test_attr_helpers", {}) and args:
+                if fn_a in getattr(lifter, "test_attr_helpers", {}) and args and dst_o.mode != 0:
                     o_n = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
                     aid = lifter.test_attr_helpers[fn_a]
                     aname = getattr(lifter, "attr_id_to_name", {}).get(aid, "")
@@ -339,7 +347,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     continue
                 if fn_a in getattr(lifter, "adj_helpers", {}) and args and dst_o.mode == 0:
                     aid, is_neg = lifter.adj_helpers[fn_a]
-                    o_n = _res_obj(args[0])
+                    o_n = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
                     if o_n and hasattr(lifter, "_format_attribute_action"):
                         act_s = lifter._format_attribute_action(o_n, aid, is_neg)
                         if act_s:
@@ -441,24 +449,92 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                             elif dst_o.kind == "local":
                                 local_exprs[dst_o.val] = res_e
                     continue
+                if fn_a == getattr(lifter, "of_class_addr", None) and len(args) >= 2 and args[1].kind == "const" and args[1].val in getattr(lifter.story, "objects_by_addr", {}):
+                    cls_obj = lifter.story.objects_by_addr[args[1].val]
+                    sn_cls = cls_obj.short_name or ""
+                    if sn_cls.startswith("K") and "_" in sn_cls:
+                        kn = sn_cls.split("_", 1)[1].replace("_", " ").lower()
+                        o1_c = _fmt_op(args[0], sim_stack)
+                        if o1_c and dst_o.kind == "stack":
+                            art_c = "an" if kn[0] in "aeiou" else "a"
+                            sim_stack.append(f"__BOOL__:{o1_c} is {art_c} {kn}")
+                    continue
+                if fn_a == getattr(lifter, "text_ty_copy_addr", None) and len(args) >= 2:
+                    dst_t = _fmt_op(args[0], sim_stack)
+                    src_op = args[1]
+                    str_cp = None
+                    if src_op.kind == "const":
+                        raw_d = getattr(lifter, "data", b"")
+                        ram_s = getattr(lifter, "ramstart", 0)
+                        if ram_s <= src_op.val < len(raw_d) - 8:
+                            tag_t, sp_t = int.from_bytes(raw_d[src_op.val:src_op.val+4], "big"), int.from_bytes(raw_d[src_op.val+4:src_op.val+8], "big")
+                            if tag_t in (0x23, 0x24, 0x60, 0x61):
+                                str_cp = getattr(lifter.story, "all_strings", {}).get(sp_t)
+                        if str_cp is None:
+                            str_cp = getattr(lifter.story, "all_strings", {}).get(src_op.val)
+                    if dst_t and str_cp is not None:
+                        stmts.append(f'now {dst_t} is "{_safe_str(str_cp)}"')
+                    continue
+                if fn_a == getattr(lifter, "da_truthstate_addr", None) and args:
+                    ts_v = _fmt_op(args[0], sim_stack)
+                    if ts_v:
+                        stmts.append(f'say "[{ts_v}]"')
+                    continue
                 if fn_a == getattr(lifter, "text_ty_say_addr", None) and args:
                     txt_v = _fmt_op(args[0], sim_stack)
                     if txt_v:
                         if txt_v.startswith('"') and txt_v.endswith('"'):
                             stmts.append(f"say {txt_v}")
+                        elif txt_v in getattr(lifter, "table_to_var", {}).values() or txt_v in getattr(lifter, "ram_to_var", {}).values() or txt_v.startswith(("gvar_", "local_")):
+                            stmts.append(f'say "[{txt_v}]"')
                         else:
                             stmts.append(f'say "{txt_v}"')
                     continue
                 continue
 
+            if nm == "aload" and len(inst.operands) >= 3:
+                b_op, s_op, d_op = inst.operands[0], inst.operands[1], inst.operands[2]
+                if b_op.kind == "const" and s_op.kind == "const" and (b_op.val, s_op.val) in getattr(lifter, "table_to_var", {}):
+                    vn_a = lifter.table_to_var[(b_op.val, s_op.val)]
+                    if d_op.kind == "stack":
+                        sim_stack.append(vn_a)
+                    elif d_op.kind == "local":
+                        local_exprs[d_op.val] = vn_a
+                    elif d_op.kind == "ram":
+                        temp_ram_exprs[d_op.val] = vn_a
+                elif d_op.kind == "ram":
+                    temp_ram_exprs.pop(d_op.val, None)
+                continue
+
+            if nm == "astore" and len(inst.operands) >= 3:
+                b_op, s_op, v_op = inst.operands[0], inst.operands[1], inst.operands[2]
+                if b_op.kind == "const" and s_op.kind == "const" and (b_op.val, s_op.val) in getattr(lifter, "table_to_var", {}):
+                    vn_a = lifter.table_to_var[(b_op.val, s_op.val)]
+                    vs_a = _fmt_op(v_op, sim_stack)
+                    if vs_a.startswith("__MATH__:add:") or vs_a.startswith("__MATH__:sub:"):
+                        _, mop, mval = vs_a.split(":", 2)
+                        verb_m = "increase" if mop == "add" else "decrease"
+                        stmts.append(f"{verb_m} {vn_a} by {mval}")
+                    else:
+                        vinfo = getattr(lifter, "gv_var_info", {}).get(vn_a)
+                        if vinfo and "truth state" in vinfo[0] and vs_a in ("0", "1"):
+                            vs_a = "true" if vs_a == "1" else "false"
+                        stmts.append(f"now {vn_a} is {vs_a}")
+                continue
+
             if nm in ("add", "sub") and len(inst.operands) >= 3:
                 dst = inst.operands[2]
-                if dst.kind == "ram" and dst.val == getattr(lifter, "score_ram_addr", None) and inst.operands[1].kind == "const":
+                v_lhs = _fmt_op(inst.operands[0], sim_stack)
+                if dst.kind == "stack" and inst.operands[1].kind == "const":
+                    sim_stack.append(f"__MATH__:{nm}:{inst.operands[1].val}")
+                elif dst.kind == "ram" and dst.val == getattr(lifter, "score_ram_addr", None) and inst.operands[1].kind == "const":
                     verb = "increase" if nm == "add" else "decrease"
                     stmts.append(f"{verb} the score by {inst.operands[1].val}")
                 elif dst.kind == "ram" and dst.val in getattr(lifter, "ram_to_var", {}) and inst.operands[1].kind == "const":
                     verb = "increase" if nm == "add" else "decrease"
                     stmts.append(f"{verb} {lifter.ram_to_var[dst.val]} by {inst.operands[1].val}")
+                elif v_lhs:
+                    pass
                 continue
 
             if nm == "glk" and len(inst.operands) >= 2 and inst.operands[0].kind == "const":
@@ -494,24 +570,32 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 continue
 
             if is_last and nm in BRANCH_OPS:
-                if nm == "jz" and len(inst.operands) >= 2:
-                    v0 = _fmt_op(inst.operands[0], sim_stack)
-                    if v0.startswith("__BOOL__:"):
-                        cond = f"not ({v0.split(':', 1)[1]})"
-                    elif v0.startswith("__TBL_LISTED__:"):
-                        _, tname, ctype, vexpr = v0.split(":", 3)
-                        cond = f"not ({vexpr} is a {ctype} listed in the {tname})"
+                df_addr = getattr(lifter, "deadflag_addr", None)
+                if nm in ("jz", "jnz") and len(inst.operands) >= 2:
+                    op0 = inst.operands[0]
+                    if df_addr and op0.kind == "ram" and op0.val == df_addr + 4:
+                        cond = "not (the story has ended finally)" if nm == "jz" else "the story has ended finally"
+                    elif df_addr and op0.kind == "ram" and op0.val == df_addr:
+                        cond = "not (the story has ended)" if nm == "jz" else "the story has ended"
                     else:
-                        cond = f"{v0} is 0"
-                elif nm == "jnz" and len(inst.operands) >= 2:
-                    v0 = _fmt_op(inst.operands[0], sim_stack)
-                    if v0.startswith("__BOOL__:"):
-                        cond = v0.split(":", 1)[1]
-                    elif v0.startswith("__TBL_LISTED__:"):
-                        _, tname, ctype, vexpr = v0.split(":", 3)
-                        cond = f"{vexpr} is a {ctype} listed in the {tname}"
-                    else:
-                        cond = f"{v0} is not 0"
+                        v0 = _fmt_op(op0, sim_stack)
+                        if nm == "jz":
+                            if v0.startswith("__BOOL__:"):
+                                cond = f"not ({v0.split(':', 1)[1]})"
+                            elif v0.startswith("__TBL_LISTED__:"):
+                                _, tname, ctype, vexpr = v0.split(":", 3)
+                                cond = f"not ({vexpr} is a {ctype} listed in the {tname})"
+                            else:
+                                gv_i = getattr(lifter, "gv_var_info", {}).get(v0)
+                                cond = f"{v0} is false" if (gv_i and "truth state" in gv_i[0]) else f"{v0} is 0"
+                        else:
+                            if v0.startswith("__BOOL__:"):
+                                cond = v0.split(":", 1)[1]
+                            elif v0.startswith("__TBL_LISTED__:"):
+                                _, tname, ctype, vexpr = v0.split(":", 3)
+                                cond = f"{vexpr} is a {ctype} listed in the {tname}"
+                            else:
+                                cond = f"{v0} is not 0"
                 elif nm in ("jeq", "jne", "jlt", "jgt", "jle", "jge") and len(inst.operands) >= 3:
                     lhs = _fmt_op(inst.operands[0], sim_stack)
                     rhs = _fmt_op(inst.operands[1], sim_stack)
@@ -547,7 +631,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 ):
                     stmts.append("continue the action")
 
-        return stmts, cond
+        return stmts, cond, sim_stack
 
     def _negate(c: str) -> str:
         if c.startswith("not (") and c.endswith(")"):
@@ -577,6 +661,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
             return []
         out: List[str] = []
         curr = cur_entry
+        carry_stack: List[Any] = []
         while curr is not None and curr != stop and curr in blocks:
             if curr in visited:
                 break
@@ -584,7 +669,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 loop_nodes = natural_loops[curr]
                 visited.add(curr)
                 hblk = blocks[curr]
-                hstmts, hcond = _lift_block(hblk)
+                hstmts, hcond, _ = _lift_block(hblk, carry_stack)
+                carry_stack = []
                 exit_b = next((s for s in hblk.succs if s not in loop_nodes), None)
                 body_b = next((s for s in hblk.succs if s in loop_nodes and s != curr), None)
                 blines = list(hstmts)
@@ -603,7 +689,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
 
             visited.add(curr)
             blk = blocks[curr]
-            stmts, cond = _lift_block(blk)
+            stmts, cond, out_stack = _lift_block(blk, carry_stack)
+            carry_stack = []
             out.extend(stmts)
 
             if blk.true_target is not None or blk.false_target is not None:
@@ -612,6 +699,29 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     merge = stop
                 t_blk = blk.true_target
                 f_blk = blk.false_target
+
+                def _g_bool_leaf(b_addr: Optional[int], stop_addr: Optional[int]) -> Optional[int]:
+                    if b_addr is None or b_addr not in blocks:
+                        return None
+                    bb = blocks[b_addr]
+                    if bb.true_target is not None or bb.false_target is not None or bb.succs != [stop_addr]:
+                        return None
+                    non_j = [ik for ik in bb.insts if ik.name != "jump"]
+                    if len(non_j) == 1 and non_j[0].name == "copy" and len(non_j[0].operands) >= 2:
+                        s_o, d_o = non_j[0].operands[0], non_j[0].operands[1]
+                        if s_o.kind == "const" and s_o.val in (0, 1) and d_o.kind == "stack":
+                            return s_o.val
+                    return None
+
+                if cond and merge is not None:
+                    tb_v = _g_bool_leaf(t_blk, merge)
+                    fb_v = _g_bool_leaf(f_blk, merge)
+                    if tb_v is not None and fb_v is not None and tb_v != fb_v:
+                        bool_c = cond if tb_v == 1 else _negate(cond)
+                        carry_stack = list(out_stack) + [f"__BOOL__:{bool_c}"]
+                        curr = merge
+                        continue
+
                 if cond and (
                     (cond.startswith("not (") and cond.endswith(")"))
                     or (
@@ -623,8 +733,13 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 ):
                     cond = _negate(cond)
                     t_blk, f_blk = f_blk, t_blk
+                saved_vis = set(visited)
                 t_lines = _lift_region(t_blk, merge if merge is not None else stop, depth + 1) if t_blk not in (None, merge, stop) else []
+                visited_after_t = set(visited)
+                visited.clear()
+                visited.update(saved_vis)
                 f_lines = _lift_region(f_blk, merge if merge is not None else stop, depth + 1) if f_blk not in (None, merge, stop) else []
+                visited.update(visited_after_t)
                 if cond and (t_lines or f_lines):
                     if t_lines and f_lines:
                         out.append(f"if {cond}:")
@@ -652,6 +767,18 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
     raw_out = _lift_region(entry, None)
     if any(ln != "say line break" and not ln.endswith("line break") for ln in raw_out):
         raw_out = [ln for ln in raw_out if ln.lstrip() != "say line break"]
+    # Merge consecutive same-indent say chunks (so e.g. 'say "A="'; 'say "[gvar_10]"'; 'say "."' become one line)
+    from uninform.zcode_cfg import _append_say_chunk
+    merged_out: List[str] = []
+    for ln in raw_out:
+        m_cur = re.match(r'^(\t*)say "(.*)"$', ln)
+        m_prv = re.match(r'^(\t*)say "(.*)"$', merged_out[-1]) if merged_out else None
+        if m_cur and m_prv and m_cur.group(1) == m_prv.group(1):
+            merged_txt = _append_say_chunk(m_prv.group(2), m_cur.group(2))
+            merged_out[-1] = f'{m_prv.group(1)}say "{merged_txt}"'
+        else:
+            merged_out.append(ln)
+    raw_out = merged_out
     # Clean trailing/leading spaces on standalone say lines (preserving inner spacing when folded)
     if any(not ln.lstrip().startswith(('say "', "if ", "otherwise:")) for ln in raw_out):
         raw_out = [

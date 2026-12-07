@@ -693,5 +693,186 @@ Check examining the heavy anvil:
     assert "taken." in joined
 
 
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch4_modifiers_custom_kinds_on_death_and_variables(tmp_path, fmt):
+    """End-to-end differential & source fidelity test for Batch 4 features:
+    switchable/pushable/edible modifiers, user-defined object & room kinds,
+    on-death vs victory play-ending logic, and number/text/truth-state variables & mutations.
+    """
+    if NI_BIN is None or I6_BIN is None:
+        pytest.skip("Inform 7 toolchain unavailable")
+    if fmt == "z8" and DFROTZ_BIN is None:
+        pytest.skip("dfrotz interpreter unavailable")
+    if fmt == "glulx" and GLULXE_BIN is None:
+        pytest.skip("glulxe interpreter unavailable")
+
+    source = '''"Batch 4 Fidelity" by "Tester"
+
+A crypt is a kind of room.
+A crypt can be flooded or dry. A crypt is usually dry.
+
+A relic is a kind of thing.
+A relic can be blessed or mundane. A relic is usually mundane.
+
+The Sanctum is a room. "A pillared chamber."
+The Lower Tomb is a flooded crypt. "Cold stone arches."
+The Lower Tomb is north of the Sanctum.
+The Upper Belfry is south of the Sanctum. "Wind sweeps through the arches."
+
+The signal lamp is a device in the Sanctum. "A brass oil lamp."
+It is switched off.
+The warning beacon is a device in the Upper Belfry. "A tall copper beacon."
+It is switched on.
+The rolling crate is a thing in the Sanctum. "Set on iron casters."
+It is pushable between rooms.
+The dry biscuit is in the Sanctum. "Crisp and salted."
+It is edible.
+
+The carved chalice is a relic in the Sanctum. "Engraved with suns."
+The broken idol is a mundane relic in the Lower Tomb. "Chipped basalt."
+
+The altar charge is a number that varies. The altar charge is 3.
+The gate word is a text that varies. The gate word is "ash".
+The seal broken is a truth state that varies. The seal broken is false.
+
+Charging is an action applying to one thing.
+Understand "charge [relic]" as charging.
+
+Carry out charging a relic (called the item):
+\tincrease the altar charge by 2;
+\tnow the item is blessed;
+\tnow the gate word is "ember";
+\tsay "Charge rises to [the altar charge] and [the item] glows ([gate word]).".
+
+Instead of examining the carved chalice:
+\tif the carved chalice is blessed:
+\t\tsay "The chalice shines with consecrated light.";
+\totherwise:
+\t\tsay "The chalice is dull metal.".
+
+When play ends:
+\tif the story has ended finally:
+\t\tsay "Chronicles end in triumph; charge=[the altar charge], word=[gate word].";
+\totherwise:
+\t\tsay "Death note: charge=[the altar charge], word=[gate word].".
+
+Instead of jumping:
+\tif the location is a flooded crypt:
+\t\tdecrease the altar charge by 1;
+\t\tnow the seal broken is true;
+\t\tend the story saying "The floor collapses beneath you!";
+\totherwise:
+\t\tsay "The stone holds firm; word=[gate word], seal=[seal broken].".
+
+After switching on the signal lamp:
+\tsay "The signal lamp casts a steady amber glow.".
+
+Before going to a flooded crypt:
+\tsay "Water laps at your boots.".
+
+Before eating the dry biscuit:
+\tif the seal broken is false:
+\t\tsay "Crumbs scatter as you bite down.";
+\tcontinue the action.
+
+Instead of sleeping:
+\tif the location is the Upper Belfry:
+\t\tif the warning beacon is switched on:
+\t\t\tincrease the altar charge by 4;
+\t\t\tend the story finally saying "You dawn as keeper of the tower!";
+\t\totherwise:
+\t\t\tsay "Too dark to rest.";
+\totherwise:
+\t\tsay "Not safe to sleep here.".
+'''
+
+    commands_death = [
+        "look",
+        "x carved chalice",
+        "jump",
+        "eat dry biscuit",
+        "charge carved chalice",
+        "x carved chalice",
+        "push rolling crate north",
+        "look",
+        "s",
+        "switch on signal lamp",
+        "n",
+        "look",
+        "jump",
+    ]
+    commands_win = [
+        "charge carved chalice",
+        "s",
+        "sleep",
+    ]
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    # Structural I7 source fidelity checks
+    assert "Crypt is a kind of Room." in decomp
+    assert "Relic is a kind of Thing." in decomp
+    assert "A crypt can be flooded." in decomp
+    assert "A relic can be blessed." in decomp
+    assert "A thing can be flooded." not in decomp
+    assert "A thing can be blessed." not in decomp
+    assert "The Lower Tomb is a crypt." in decomp
+    assert "It is flooded." in decomp
+    assert "It is pushable between rooms." in decomp
+    assert "It is edible." in decomp
+    assert "The Warning beacon is a device in the Upper Belfry. It is switched on." in decomp
+    assert "The Carved chalice is a relic in the Sanctum." in decomp
+    assert 'Understand "charge [relic]" as charging.' in decomp
+    assert "is a number that varies." in decomp and "is 3." in decomp
+    assert "is a text that varies." in decomp and 'is "ash".' in decomp
+    assert "is a truth state that varies." in decomp and "is false." in decomp
+    assert "increase " in decomp and " by 2" in decomp
+    assert "decrease " in decomp and " by 1" in decomp
+    assert "now the item is blessed" in decomp
+    assert 'now gvar_' in decomp and ' is "ember"' in decomp
+    assert "if the story has ended finally:" in decomp or "[if the story has ended finally]" in decomp
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+
+    for label, cmds, expected_substrs in [
+        (
+            "death",
+            commands_death,
+            [
+                "the chalice is dull metal.",
+                "the stone holds firm; word=ash, seal=false.",
+                "crumbs scatter as you bite down.",
+                "charge rises to 5 and the carved chalice glows (ember).",
+                "the chalice shines with consecrated light.",
+                "the signal lamp casts a steady amber glow.",
+                "water laps at your boots.",
+                "the floor collapses beneath you!",
+                "death note: charge=4, word=ember.",
+            ],
+        ),
+        (
+            "victory",
+            commands_win,
+            [
+                "you dawn as keeper of the tower!",
+                "chronicles end in triumph; charge=9, word=ember.",
+            ],
+        ),
+    ]:
+        orig_res = runner.run(orig_story, cmds)
+        recomp_res = runner.run(recomp_story, cmds)
+        o_lines = [ln.strip().lower() for ln in orig_res.raw_output.splitlines() if ln.strip()][5:]
+        r_lines = [ln.strip().lower() for ln in recomp_res.raw_output.splitlines() if ln.strip()][5:]
+        assert o_lines == r_lines, f"Transcript mismatch on {fmt} ({label}):\norig={o_lines}\nrecomp={r_lines}"
+        joined = "\n".join(r_lines)
+        for sub in expected_substrs:
+            assert sub in joined
+
+
+
 
 

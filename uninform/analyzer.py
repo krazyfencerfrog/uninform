@@ -193,6 +193,60 @@ class StoryAnalyzer:
             if reg_name and reg_obj.parent in reg_by_addr and reg_obj.parent != reg_obj.addr:
                 model.region_parents[reg_name] = reg_by_addr[reg_obj.parent]
 
+        def _extract_custom_conds(obj: GlulxObject, sorted_attrs: List[Tuple[int, str]], pool: List[GlulxObject], kind_name: str, owner_map: Dict[str, str], is_room_pool: bool = False) -> Tuple[List[str], Dict[str, bool]]:
+            c_list: List[str] = []
+            c_state: Dict[str, bool] = {}
+            for idx_ca, (attr_idx, cond_name) in enumerate(sorted_attrs):
+                clean_cn = cond_name.replace("_", " ")
+                owner_raw = owner_map.get(cond_name, "")
+                owner_kind = owner_raw.split("_", 1)[1].replace("_", " ").lower() if (owner_raw.startswith("K") and "_" in owner_raw) else ""
+                if is_room_pool and owner_kind and owner_kind not in ("room",) and owner_kind != kind_name.lower() and not any(rk.lower() == owner_kind and pk.lower() == "room" for rk, pk in self.story.custom_kinds):
+                    continue
+                if not is_room_pool and owner_kind in ("room",) or (not is_room_pool and owner_kind and any(rk.lower() == owner_kind and "room" in pk.lower() for rk, pk in self.story.custom_kinds)):
+                    continue
+                bit_num = (37 + idx_ca) if (is_zcode_early and attr_idx >= 48 and 37 + idx_ca < 48) else (37 + idx_ca if is_zcode_early and attr_idx == 37 + idx_ca else attr_idx)
+                byte_offset = bit_num // 8
+                bit_idx = bit_num % 8
+                is_set = False
+                if not is_zcode_early and (clean_cn in obj.attribute_names or any(an == f"p{bit_num}_{cond_name}" or (an.startswith("p") and an.endswith(f"_{cond_name}")) for an in obj.attribute_names)):
+                    is_set = True
+                elif byte_offset < len(obj.attributes):
+                    is_set = bool(obj.attributes[byte_offset] & (0x80 >> bit_idx)) if is_zcode_early else bool((obj.attributes[byte_offset] >> bit_idx) & 1)
+                maj_true = False
+                if is_zcode_early and len(pool) >= 4 and byte_offset < 6:
+                    true_cnt = sum(1 for rt in pool if byte_offset < len(rt.attributes) and bool(rt.attributes[byte_offset] & (0x80 >> bit_idx)))
+                    maj_true = (true_cnt > len(pool) // 2)
+                if is_set != maj_true:
+                    if clean_cn not in c_list:
+                        c_list.append(clean_cn)
+                    c_state[clean_cn] = is_set
+            return c_list, c_state
+
+        is_zcode_early = self.story.inform_version.startswith("Z-code")
+        scale_early = 8 if getattr(self.story, "version", 0) in (6, 7, 8) else 4
+        early_cond_owners: Dict[str, str] = {}
+        for attr_idx_e, cond_name_e in self.story.custom_attributes.items():
+            for sa_e in [a for a, s in self.story.all_strings.items() if s == cond_name_e]:
+                ndl_e = struct.pack(">H", sa_e // scale_early) if is_zcode_early else struct.pack(">I", sa_e)
+                stride_e = 2 if is_zcode_early else 4
+                pos_e = 0
+                while True:
+                    idx_e = self.story.raw_data.find(ndl_e, pos_e)
+                    if idx_e == -1:
+                        break
+                    pos_e = idx_e + 1
+                    if idx_e + stride_e * 2 <= len(self.story.raw_data):
+                        nw_e = struct.unpack(">H" if is_zcode_early else ">I", self.story.raw_data[idx_e+stride_e:idx_e+stride_e*2])[0]
+                        if nw_e in self.objects_by_addr:
+                            early_cond_owners[cond_name_e] = self.objects_by_addr[nw_e].short_name
+                            break
+
+        sorted_custom_attrs_early = sorted(self.story.custom_attributes.items())
+        room_custom_kinds = {
+            k.lower() for k, p in self.story.custom_kinds
+            if p.lower() == "room" or "room" in p.lower()
+        }
+
         room_rename_map: Dict[str, str] = {}
         for r_obj in raw_rooms:
             orig_r_name = _clean_entity_name(r_obj.short_name, r_obj.obj_index)
@@ -211,7 +265,30 @@ class StoryAnalyzer:
                 if p_reg and p_reg.words and p_reg.words[0] in reg_by_addr:
                     room_region = reg_by_addr[p_reg.words[0]]
                     break
-            model.rooms[clean_r_name] = Room(name=clean_r_name, description=desc, is_proper_named=is_proper, printed_name=printed_name, region=room_region)
+            r_kind = "room"
+            for pname in ("prop_2", "i7_kind"):
+                p2 = r_obj.props_by_name.get(pname)
+                if p2:
+                    for w in p2.words:
+                        ko = self.objects_by_addr.get(w)
+                        if ko and ko.short_name.startswith("K") and "_" in ko.short_name:
+                            kn_l = ko.short_name.split("_", 1)[1].replace("_", " ").lower()
+                            if kn_l in room_custom_kinds:
+                                r_kind = kn_l
+                                break
+                    if r_kind != "room":
+                        break
+            r_conds, r_state = _extract_custom_conds(r_obj, sorted_custom_attrs_early, raw_rooms, r_kind, early_cond_owners, is_room_pool=True)
+            model.rooms[clean_r_name] = Room(
+                name=clean_r_name,
+                description=desc,
+                kind=r_kind,
+                is_proper_named=is_proper,
+                can_be_conditions=r_conds,
+                conditions_state=r_state,
+                printed_name=printed_name,
+                region=room_region,
+            )
 
         # Check for room-room, room-region, and room-adjective collisions
         room_keys = list(model.rooms.keys())
@@ -547,6 +624,9 @@ class StoryAnalyzer:
                 is_wearable="clothing" in t_obj.attribute_names,
                 is_worn="worn" in t_obj.attribute_names,
                 is_edible="edible" in t_obj.attribute_names,
+                is_switchable="switchable" in t_obj.attribute_names,
+                is_switched_on="on" in t_obj.attribute_names,
+                is_pushable_between_rooms="pushable" in t_obj.attribute_names,
                 printed_name=printed_name,
                 dict_words=list(getattr(t_obj, "dict_words", [])),
             )
@@ -845,9 +925,27 @@ class StoryAnalyzer:
             return True
 
         either_or = set()
+        kind_eops: Dict[str, List[str]] = {}
         for attr in self.story.custom_attributes.values():
             clean_attr = attr.replace("_", " ")
-            if clean_attr not in ("ambiguously plural",) and not clean_attr.startswith(("new-", "new ")) and is_valid_adjective(clean_attr):
+            if clean_attr in ("ambiguously plural",) or clean_attr.startswith(("new-", "new ")) or not is_valid_adjective(clean_attr):
+                continue
+            owner_raw = early_cond_owners.get(attr, cond_owners.get(attr, ""))
+            owner_kind = ""
+            if owner_raw.startswith("K") and "_" in owner_raw:
+                owner_kind = owner_raw.split("_", 1)[1].replace("_", " ").lower()
+            elif owner_raw in model.rooms:
+                owner_kind = model.rooms[owner_raw].kind.lower()
+            elif owner_raw in model.things:
+                owner_kind = model.things[owner_raw].kind.lower()
+            elif any(clean_attr in getattr(rm, "can_be_conditions", []) for rm in model.rooms.values()):
+                rm_with = next(rm for rm in model.rooms.values() if clean_attr in rm.can_be_conditions)
+                owner_kind = rm_with.kind.lower()
+            if owner_kind and owner_kind != "thing":
+                lst = kind_eops.setdefault(owner_kind, [])
+                if clean_attr not in lst:
+                    lst.append(clean_attr)
+            else:
                 either_or.add(clean_attr)
 
         for pos, s in self.story.rule_strings:
@@ -906,7 +1004,9 @@ class StoryAnalyzer:
                 if is_valid_adjective(rest):
                     either_or.add(rest)
 
-        model.either_or_properties = sorted({p for p in either_or if is_valid_adjective(p)})
+        model.kind_either_or_properties = kind_eops
+        kind_owned_set = {p.lower() for ps in kind_eops.values() for p in ps}
+        model.either_or_properties = sorted({p for p in either_or if is_valid_adjective(p) and p.lower() not in kind_owned_set})
 
         # Extract decision phrases from "when [phrase]"
         cond_phrases = set()
@@ -1024,6 +1124,7 @@ class StoryAnalyzer:
                 and p.lower() not in entity_names_lower
                 and p.lower() not in all_kov_values
                 and p.lower() not in BUILTIN_THING_ADJS
+                and p.lower() not in kind_owned_set
             )
         ]
 
@@ -2476,11 +2577,13 @@ class StoryAnalyzer:
                     model.variables.append((gname, gkind, ginit))
                     existing_vars.add(gname)
 
-            # 5b. Auto-declare any referenced gvar_N (Global_Vars slots) as number that varies
+            # 5b. Auto-declare any referenced gvar_N (Global_Vars slots) with inferred type and initial value
+            gv_info = getattr(lifter, "gv_var_info", {})
             for m_gv in re.finditer(r"\bgvar_(\d+)\b", all_rule_blob):
                 gv_name = f"gvar_{m_gv.group(1)}"
                 if gv_name not in existing_vars:
-                    model.variables.append((gv_name, "number", "0"))
+                    vt_g, vi_g = gv_info.get(gv_name, ("number that varies", "0"))
+                    model.variables.append((gv_name, vt_g, vi_g))
                     existing_vars.add(gv_name)
 
             # 5c. Ensure To run phrase_... parameters compared against 0 use 'nothing' if called with or acting on objects
@@ -2501,13 +2604,28 @@ class StoryAnalyzer:
                         ]
 
             # 6. Auto-declare inferred test_attr_setters predicates (like 'concealing') if used in rules
-            eop_cur = {p.lower() for p in model.either_or_properties}
+            eop_cur = {p.lower() for p in model.either_or_properties} | kind_owned_set
             cond_blob = "\n".join(model.condition_phrases).lower()
             for pred_adj in set(getattr(lifter, "test_attr_setters", {}).values()):
                 pl = pred_adj.lower()
                 if pl not in eop_cur and pl not in cond_blob and pl not in BUILTIN_THING_ADJS and re.search(rf"\bis\s+(?:not\s+)?{re.escape(pl)}\b", all_rule_blob):
                     model.either_or_properties.append(pred_adj)
                     eop_cur.add(pl)
+
+        elif getattr(self.story, "raw_data", None) and self.story.raw_data.startswith(b"Glul"):
+            glx_lifter = GlulxLifter(self.story, model)
+            existing_vars_g = {v[0] for v in model.variables if isinstance(v, tuple) and v}
+            all_rule_blob_g = "\n".join(
+                ((r.body_text or "") + "\n" + "\n".join(r.code_actions) + "\n" + "\n".join(r.multiline_body or []))
+                for r in model.rules
+            )
+            gv_info_g = getattr(glx_lifter, "gv_var_info", {})
+            for m_gv in re.finditer(r"\bgvar_(\d+)\b", all_rule_blob_g):
+                gv_name = f"gvar_{m_gv.group(1)}"
+                if gv_name not in existing_vars_g:
+                    vt_g, vi_g = gv_info_g.get(gv_name, ("number that varies", "0"))
+                    model.variables.append((gv_name, vt_g, vi_g))
+                    existing_vars_g.add(gv_name)
 
         return model
 

@@ -1094,16 +1094,21 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                                                     scope_k = f"any {k_clean}"
                                                     break
                                 tokens.append(f"[{scope_k}]")
-                            elif tt == 3:  # ROUTINE_FILTER_TT (e.g. [window] or [something])
+                            elif tt == 3:  # ROUTINE_FILTER_TT (e.g. [window] or [relic] or [something])
                                 prev_was_alt = False
                                 filt_tok = "[something]"
                                 filt_addr = token_data * scale
                                 if parser.high_mem <= filt_addr < len(data) - 6:
-                                    fb = data[filt_addr : filt_addr + 12]
-                                    for b_i in range(len(fb) - 3):
+                                    fb = data[filt_addr : min(filt_addr + 28, len(data))]
+                                    for b_i in range(len(fb) - 6):
                                         if fb[b_i] == 0x41 and fb[b_i+1] in (0x59, 0x4c) and fb[b_i+2] in raw_by_num:
                                             filt_tok = f"[{raw_by_num[fb[b_i+2]].name}]"
                                             break
+                                        if fb[b_i] == 0xe0 and fb[b_i+1] == 0x27 and fb[b_i+6] == 0x00 and fb[b_i+5] in raw_by_num:
+                                            cname = raw_by_num[fb[b_i+5]].name
+                                            if cname.startswith("K") and "_" in cname and cname.split("_", 1)[0][1:].isdigit() and int(cname.split("_", 1)[0][1:]) > 15:
+                                                filt_tok = f"[{cname.split('_', 1)[1].replace('_', ' ').lower()}]"
+                                                break
                                 tokens.append(filt_tok)
                             elif tt == 4:  # ATTR_FILTER_TT
                                 prev_was_alt = False
@@ -1219,8 +1224,13 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                 }
                 PLURAL_KIND_MARKERS = {
                     "things", "rooms", "women", "men", "animals", "supporters",
-                    "containers", "doors", "scenery", "directions", "subjects"
+                    "containers", "doors", "scenery", "directions", "subjects",
+                    "devices", "vehicles", "backdrops"
                 }
+                for ck_nm, _ in custom_kinds:
+                    ck_l = ck_nm.lower().strip()
+                    PLURAL_KIND_MARKERS.add(ck_l)
+                    PLURAL_KIND_MARKERS.add(f"{ck_l}s")
                 # Pre-build 0-based scene_by_idx map from SceneQuestions trace strings for Property 17 conditional synonyms
                 scene_by_idx_z: Dict[int, str] = {}
                 for p_sq in range(parser.high_mem, len(data) - 30):
@@ -1314,8 +1324,12 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                                         if directive not in grammar_directives:
                                             grammar_directives.append(directive)
 
-    # 8.6 Release-mode stripped rulebook pointer array discovery (for 2009+ builds where DB_Rule strings are stripped)
-    if len(rule_routines) < 30 and parser.static_mem > 0x40:
+    # 8.6 Release-mode stripped rulebook pointer array discovery (only when named rule routines are absent)
+    if (
+        len(rule_routines) < 30
+        and not any(k in rule_routines for _, k in rule_strings if k.strip())
+        and parser.static_mem > 0x40
+    ):
         known_addrs = set(rule_routines.values())
         ram_min, ram_max = 0x40, parser.static_mem
         known_table_positions = []
