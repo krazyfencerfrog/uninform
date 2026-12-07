@@ -111,6 +111,7 @@ class Room:
     things: List[Thing] = field(default_factory=list)
     printed_name: str = ""
     dict_words: List[str] = field(default_factory=list)
+    region: str = ""
 
 
 @dataclass
@@ -183,6 +184,7 @@ class WorldModel:
     kinds_of_value: Dict[str, List[str]] = field(default_factory=dict)  # kov_name -> list of values
     thing_kov_properties: Dict[str, str] = field(default_factory=dict)  # prop_name -> kov_name
     regions: List[str] = field(default_factory=list)
+    region_parents: Dict[str, str] = field(default_factory=dict)  # child region -> parent region
     custom_say_phrases: List[CustomSayPhrase] = field(default_factory=list)
     has_exact_verb: bool = False
     scene_triggers: List[str] = field(default_factory=list)

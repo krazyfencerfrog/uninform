@@ -254,6 +254,15 @@ class GlulxLifter:
         self.ramstart = story.ramstart
 
         self.move_object_addr: Optional[int] = None
+        self.make_part_addr: Optional[int] = None
+        self.remove_from_play_addr: Optional[int] = None
+        self.holder_of_addr: Optional[int] = None
+        self.table_row_corr_addr: Optional[int] = None
+        self.table_lookup_addr: Optional[int] = None
+        self.text_ty_say_addr: Optional[int] = None
+        self.ram_to_table: Dict[int, Any] = {
+            t.ram_address: t for t in getattr(model, "tables", []) if getattr(t, "ram_address", None)
+        }
         self.set_either_or_addr: Optional[int] = None
         self.yes_or_no_addr: Optional[int] = None
         self.db_rule_addr: Optional[int] = None
@@ -481,14 +490,24 @@ class GlulxLifter:
         indiv_props = getattr(self.story, "indiv_props", {})
         if indiv_props:
             prop_call_counts: Dict[int, int] = {}
-            for rw in list(getattr(self.story, "rule_routines", {}).values())[:80]:
-                insts = self.disassemble_routine(rw, max_instructions=30)
+            rgp_scan = list(getattr(self.story, "rule_routines", {}).values())[:80]
+            for obj_p in getattr(self.story, "objects", []):
+                for pid_p in (10, 14, 21):
+                    pr_p = obj_p.properties.get(pid_p)
+                    if pr_p and pr_p.words:
+                        wp_r = pr_p.words[0]
+                        if self.ramstart <= wp_r < len(self.data) - 8 and struct.unpack(">II", self.data[wp_r:wp_r+8])[0] == 0x61:
+                            pa_r = struct.unpack(">I", self.data[wp_r+4:wp_r+8])[0]
+                            if 0x100 <= pa_r < self.ramstart and pa_r not in rgp_scan:
+                                rgp_scan.append(pa_r)
+            for rw in rgp_scan:
+                insts = self.disassemble_routine(rw, max_instructions=35)
                 for inst in insts:
-                    if inst.name in ("callfiii", "call") and len(inst.operands) >= 3:
+                    if inst.name in ("callfiii", "callfii", "call") and len(inst.operands) >= 3:
                         fn = inst.operands[0].val
-                        for op in inst.operands[1:]:
-                            if op.kind == "const" and op.val in indiv_props:
-                                prop_call_counts[fn] = prop_call_counts.get(fn, 0) + 1
+                        for op in inst.operands[1:-1]:
+                            if op.kind == "const" and (op.val in indiv_props or op.val == 8) and fn < self.ramstart:
+                                prop_call_counts[fn] = prop_call_counts.get(fn, 0) + (2 if op.val == 8 else 1)
             if prop_call_counts:
                 self.read_gproperty_addr = max(prop_call_counts.items(), key=lambda x: x[1])[0]
                 cand_write = self.read_gproperty_addr + 247
@@ -499,6 +518,95 @@ class GlulxLifter:
                         if self.data[off] in (0xc0, 0xc1) and self.data[off + 1] == 4:
                             self.write_gproperty_addr = off
                             break
+
+        # 8b. Discover MakePart, RemoveFromPlay, and HolderOf routines in ROM
+        mp_cnt: Dict[int, int] = {}
+        rfp_cnt: Dict[int, int] = {}
+        hold_cnt: Dict[int, int] = {}
+        for rw in list(getattr(self.story, "rule_routines", {}).values())[:80]:
+            insts_rw = self.disassemble_routine(rw, max_instructions=45)
+            for idx_rw, ins_rw in enumerate(insts_rw):
+                if ins_rw.name == "callfii" and len(ins_rw.operands) >= 4:
+                    fn_c = ins_rw.operands[0].val
+                    if (
+                        fn_c not in (self.move_object_addr, self.db_rule_addr, self.set_either_or_addr)
+                        and ins_rw.operands[1].val >= self.ramstart
+                        and ins_rw.operands[2].val >= self.ramstart
+                        and ins_rw.operands[3].mode == 0
+                        and fn_c < self.ramstart
+                    ):
+                        sub_i = self.disassemble_routine(fn_c, max_instructions=25)
+                        has_rtp63 = any(si.name == "callfii" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 63 for si in sub_i)
+                        has_rgp = bool(self.read_gproperty_addr and any(si.operands and si.operands[0].val == self.read_gproperty_addr for si in sub_i))
+                        if has_rtp63 or has_rgp:
+                            mp_cnt[fn_c] = mp_cnt.get(fn_c, 0) + 1
+                elif ins_rw.name == "callfi" and len(ins_rw.operands) >= 3:
+                    fn_c = ins_rw.operands[0].val
+                    dest_c = ins_rw.operands[2]
+                    if fn_c < self.ramstart and ins_rw.operands[1].val >= self.ramstart:
+                        if dest_c.mode == 0 and fn_c not in self.adj_helpers:
+                            sub_i = self.disassemble_routine(fn_c, max_instructions=20)
+                            if any(si.name == "callfi" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 16 for si in sub_i):
+                                rfp_cnt[fn_c] = rfp_cnt.get(fn_c, 0) + 1
+                        elif dest_c.kind == "stack" and idx_rw + 1 < len(insts_rw) and insts_rw[idx_rw + 1].name in ("jeq", "jne"):
+                            if fn_c not in self.test_attr_helpers:
+                                hold_cnt[fn_c] = hold_cnt.get(fn_c, 0) + 1
+        if mp_cnt:
+            self.make_part_addr = max(mp_cnt.items(), key=lambda x: x[1])[0]
+        if rfp_cnt:
+            self.remove_from_play_addr = max(rfp_cnt.items(), key=lambda x: x[1])[0]
+        if hold_cnt:
+            self.holder_of_addr = max(hold_cnt.items(), key=lambda x: x[1])[0]
+
+        # 8c. Discover TableRowCorr, TableLookUpEntry, TEXT_TY_Say, and topic understood RAM in Glulx
+        if self.ram_to_table:
+            trc_cnt: Dict[int, int] = {}
+            tlk_cnt: Dict[int, int] = {}
+            say_cnt: Dict[int, int] = {}
+            for rw in list(getattr(self.story, "rule_routines", {}).values()):
+                insts_rw = self.disassemble_routine(rw, max_instructions=90)
+                if not insts_rw:
+                    continue
+                loc_tbls: Dict[int, int] = {}
+                sim_st: List[int] = []
+                for idx_rw, ins_rw in enumerate(insts_rw):
+                    nm_r = ins_rw.name
+                    if nm_r == "copy" and len(ins_rw.operands) >= 2:
+                        s_op, d_op = ins_rw.operands[0], ins_rw.operands[1]
+                        if s_op.kind == "const" and s_op.val in self.ram_to_table:
+                            if d_op.kind == "local":
+                                loc_tbls[d_op.val] = s_op.val
+                            elif d_op.kind == "stack":
+                                sim_st.append(s_op.val)
+                        elif s_op.kind == "local" and s_op.val in loc_tbls and d_op.kind == "stack":
+                            sim_st.append(loc_tbls[s_op.val])
+                    elif nm_r == "callfiii" and len(ins_rw.operands) >= 5:
+                        fn_c = ins_rw.operands[0].val
+                        a0, a1, a2, dst_c = ins_rw.operands[1], ins_rw.operands[2], ins_rw.operands[3], ins_rw.operands[4]
+                        tbl_v = None
+                        if a0.kind == "const" and a0.val in self.ram_to_table:
+                            tbl_v = a0.val
+                        elif a0.kind == "local" and a0.val in loc_tbls:
+                            tbl_v = loc_tbls[a0.val]
+                        elif a0.kind == "stack" and sim_st:
+                            tbl_v = sim_st.pop()
+                        if tbl_v is not None and a1.kind == "const":
+                            if dst_c.kind == "local" and idx_rw + 1 < len(insts_rw) and insts_rw[idx_rw + 1].name in ("jz", "jnz"):
+                                trc_cnt[fn_c] = trc_cnt.get(fn_c, 0) + 1
+                                if a2.kind == "ram" and a2.val not in self.ram_to_var:
+                                    self.ram_to_var[a2.val] = "the topic understood"
+                            elif dst_c.kind == "stack" and idx_rw + 1 < len(insts_rw) and insts_rw[idx_rw + 1].name == "callfi":
+                                nxt_c = insts_rw[idx_rw + 1]
+                                if len(nxt_c.operands) >= 3 and nxt_c.operands[1].kind == "stack":
+                                    tlk_cnt[fn_c] = tlk_cnt.get(fn_c, 0) + 1
+                                    say_fn = nxt_c.operands[0].val
+                                    say_cnt[say_fn] = say_cnt.get(say_fn, 0) + 1
+            if trc_cnt:
+                self.table_row_corr_addr = max(trc_cnt.items(), key=lambda x: x[1])[0]
+            if tlk_cnt:
+                self.table_lookup_addr = max(tlk_cnt.items(), key=lambda x: x[1])[0]
+            if say_cnt:
+                self.text_ty_say_addr = max(say_cnt.items(), key=lambda x: x[1])[0]
 
         # 9. Discover Variable Table, Offsets, Quips, and Dispatchers
         rule_headings = []
@@ -1240,6 +1348,33 @@ class GlulxLifter:
                 elif dst.kind == "ram":
                     if self.deadflag_addr and dst.val == self.deadflag_addr:
                         end_story = True
+                        es_text: Optional[str] = None
+                        if src.kind == "const" and self.ramstart <= src.val < len(self.data) - 8:
+                            tag = struct.unpack(">I", self.data[src.val:src.val+4])[0]
+                            if tag in (0x23, 0x24, 0x61):
+                                s_ptr = struct.unpack(">I", self.data[src.val+4:src.val+8])[0]
+                                es_text = self.story.all_strings.get(s_ptr)
+                        elif src.kind == "const" and src.val in self.story.all_strings:
+                            es_text = self.story.all_strings.get(src.val)
+                        is_fin = False
+                        for la_idx in range(i + 1, min(i + 4, len(body_insts))):
+                            la = body_insts[la_idx]
+                            if (
+                                la.name == "copy"
+                                and len(la.operands) >= 2
+                                and la.operands[1].kind == "ram"
+                                and la.operands[1].val == self.deadflag_addr + 4
+                                and la.operands[0].kind == "const"
+                            ):
+                                is_fin = (la.operands[0].val == 1)
+                                break
+                        if es_text:
+                            clean_es = _safe_i7_string(es_text.strip())
+                            end_stmt = f'end the story {"finally " if is_fin else ""}saying "{clean_es}"'
+                            if end_stmt not in statements:
+                                statements.append(end_stmt)
+                        elif is_fin and "end the story finally" not in statements:
+                            statements.append("end the story finally")
                     elif dst.val in self.ram_to_var:
                         vname = self.ram_to_var[dst.val]
                         vtype = self.var_types.get(vname, "")
@@ -1399,6 +1534,12 @@ class GlulxLifter:
                         action_str = self._format_attribute_action(obj_name, attr_id, is_negated)
                         if action_str and action_str not in statements:
                             statements.append(action_str)
+                elif self.remove_from_play_addr and fn_addr == self.remove_from_play_addr and len(inst.operands) >= 2:
+                    obj_name = self.resolve_object_name(inst.operands[1], heading)
+                    if obj_name:
+                        stmt = f"remove {obj_name} from play"
+                        if stmt not in statements:
+                            statements.append(stmt)
 
 
             # 6. Callfii: MoveObject, SetEitherOrProperty, or quip availability
@@ -1429,6 +1570,15 @@ class GlulxLifter:
                     move_str = self._format_move_action(arg1, arg2, heading)
                     if move_str and move_str not in statements:
                         statements.append(move_str)
+
+                # MakePart(part, whole)
+                elif self.make_part_addr and fn_addr == self.make_part_addr:
+                    part_n = self.resolve_object_name(arg1, heading)
+                    whole_n = self.resolve_object_name(arg2, heading)
+                    if part_n and whole_n:
+                        stmt = f"now {part_n} is part of {whole_n}"
+                        if stmt not in statements:
+                            statements.append(stmt)
 
                 # SetEitherOrProperty(obj, attr_id)
                 elif fn_addr == self.set_either_or_addr and (dest_op and dest_op.mode == 0):
@@ -1560,10 +1710,36 @@ class GlulxLifter:
         if not instructions:
             return LiftedRule(heading=heading)
 
-        body_start_idx = self._find_body_start_index(instructions)
+        is_text_prop = heading.endswith(("_p10", "_p14", "_p21"))
+        body_start_idx = 0 if is_text_prop else self._find_body_start_index(instructions)
         body_insts = instructions[body_start_idx:]
         if not body_insts:
             return LiftedRule(heading=heading)
+
+        # General basic-block CFG & post-dominator + natural-loop pass for Glulx routines
+        try:
+            from uninform.glulx_cfg import lift_glulx_routine_via_cfg
+            from uninform.zcode_cfg import fold_inline_say
+            g_cfg = lift_glulx_routine_via_cfg(self, heading, body_insts)
+            has_ctrl = g_cfg and any(l.lstrip().startswith(("while ", "repeat:", "otherwise:", "if ")) for l in g_cfg)
+            has_unresolved = g_cfg and any("ram_" in l or "it is" in l or "__" in l or "local_" in l for l in g_cfg)
+            if has_ctrl and not has_unresolved:
+                is_pure_say = all(l.lstrip().startswith(('say "', "if ", "otherwise:")) for l in g_cfg)
+                if is_text_prop or (is_pure_say and not any(" and " in l for l in g_cfg)):
+                    folded = fold_inline_say(g_cfg)
+                    if folded:
+                        return LiftedRule(heading=heading, body_text=folded)
+                if not any(l.lstrip().startswith(("while ", "repeat:", "listed in ")) or "is part of" in l or "remove " in l or "listed in " in l for l in g_cfg):
+                    cond_pre = self._lift_conditional_rule(heading, body_insts)
+                    if cond_pre and cond_pre.multiline_body and any(" and " in l or " or " in l for l in cond_pre.multiline_body):
+                        return cond_pre
+                out_g = [
+                    l if l.rstrip().endswith((":", ";", ".")) else (f"{l}." if idx_g == len(g_cfg) - 1 else f"{l};")
+                    for idx_g, l in enumerate(g_cfg)
+                ]
+                return LiftedRule(heading=heading, multiline_body=out_g)
+        except Exception:
+            pass
 
         # Check for control flow (if the player consents)
         for i, inst in enumerate(body_insts):
@@ -1579,19 +1755,6 @@ class GlulxLifter:
         cond_lifted = self._lift_conditional_rule(heading, body_insts)
         if cond_lifted and cond_lifted.multiline_body:
             return cond_lifted
-
-        # General basic-block CFG + post-dominator + natural-loop pass for Glulx routines
-        try:
-            from uninform.glulx_cfg import lift_glulx_routine_via_cfg
-            g_cfg = lift_glulx_routine_via_cfg(self, heading, body_insts)
-            if g_cfg and any(l.lstrip().startswith(("while ", "repeat:", "otherwise:")) for l in g_cfg):
-                out_g = [
-                    l if l.rstrip().endswith((":", ";", ".")) else (f"{l}." if idx_g == len(g_cfg) - 1 else f"{l};")
-                    for idx_g, l in enumerate(g_cfg)
-                ]
-                return LiftedRule(heading=heading, multiline_body=out_g)
-        except Exception:
-            pass
 
         # Sequential statement lifting
         statements, body_texts, end_story, last_return_val = self._lift_instruction_sequence(body_insts, heading)
@@ -1640,11 +1803,29 @@ class GlulxLifter:
         for extra_txt in body_texts[1:]:
             statements.append(f'say "{_safe_i7_string(extra_txt)}"')
 
+        end_story_saying: Optional[str] = None
+        end_story_finally = False
+        rem_stmts: List[str] = []
+        for s_item in statements:
+            m_end = re.match(r'^end the story(?:\s+(finally))?\s+saying\s+"(.*)"$', s_item)
+            if m_end and end_story_saying is None:
+                end_story = True
+                end_story_finally = bool(m_end.group(1))
+                end_story_saying = m_end.group(2)
+            elif s_item == "end the story finally":
+                end_story = True
+                end_story_finally = True
+            else:
+                rem_stmts.append(s_item)
+        statements = rem_stmts
+
         return LiftedRule(
             heading=heading,
             body_text=main_body_text,
             code_actions=statements,
-            end_story=end_story
+            end_story=end_story,
+            end_story_saying=end_story_saying,
+            end_story_finally=end_story_finally,
         )
 
     def _lift_consents_rule(self, heading: str, body_insts: List[GlulxInstruction], consents_idx: int) -> LiftedRule:
@@ -2036,6 +2217,12 @@ class ZCodeLifter:
         self.rulebook_fails_fn: Optional[int] = None
         self.rulebook_succeeds_fn: Optional[int] = None
         self.table_lookup_fn: Optional[int] = None
+        self.table_row_corr_fn: Optional[int] = None
+        self.text_print_fn: Optional[int] = None
+        self.topic_var: Optional[int] = None
+        self.ram_to_table: Dict[int, Any] = {
+            t.ram_address: t for t in getattr(model, "tables", []) if getattr(t, "ram_address", None)
+        }
         self.set_timed_event_fn: Optional[int] = None
         self.holder_of_fn: Optional[int] = None
         self.print_in_caps_fn: Optional[int] = None
@@ -2289,6 +2476,7 @@ class ZCodeLifter:
                 if self.print_str_fn == top_db:
                     self.print_str_fn = None
         self.deadflag_vars: Set[int] = {0x30, 0x31, 0x32}
+        self.rulebook_succeeds_fns: Set[int] = set()
         # Dynamically discover deadflag global variable from store gv, <end_str>; store (gv+1), <0|1|2>
         for _, addr_df in getattr(self.story, "rule_routines", {}).items():
             if not (high_mem <= addr_df < len(self.data) - 8):
@@ -2308,17 +2496,23 @@ class ZCodeLifter:
                     es_cand = self.resolve_string_block(val_w) or getattr(self.story, "all_strings", {}).get(val_w * self.scale)
                     if es_cand and 3 <= len(es_cand) < 80 and any(c.isalpha() for c in es_cand):
                         self.deadflag_vars.add(gv_df)
+                        for look_d in range(i_df + 8, min(i_df + 20, len(sl_df) - 3)):
+                            if sl_df[look_d] == 0x8f and sl_df[look_d + 3] == 0xb0:
+                                self.rulebook_succeeds_fns.add((sl_df[look_d + 1] << 8) | sl_df[look_d + 2])
+                                break
 
         rb_delta = max(1, 16 // self.scale)  # 2 for v8 (scale=8), 4 for v5 (scale=4)
         for fn_rb, cnt_rb in sorted(c1n_rtrue.items(), key=lambda x: -x[1])[:12]:
-            if cnt_rb >= 3 and c1n_rtrue.get(fn_rb + rb_delta, 0) >= 3:
+            if cnt_rb >= 1 and c1n_rtrue.get(fn_rb + rb_delta, 0) >= 1:
                 self.rulebook_fails_fn = fn_rb
                 self.rulebook_succeeds_fn = fn_rb + rb_delta
                 break
-            if cnt_rb >= 3 and c1n_rtrue.get(fn_rb - rb_delta, 0) >= 3:
+            if cnt_rb >= 1 and c1n_rtrue.get(fn_rb - rb_delta, 0) >= 1:
                 self.rulebook_fails_fn = fn_rb - rb_delta
                 self.rulebook_succeeds_fn = fn_rb
                 break
+        if self.rulebook_succeeds_fn:
+            self.rulebook_succeeds_fns.add(self.rulebook_succeeds_fn)
 
         # 1e. Dynamically discover TableLookUpEntry (call_vs with RAM table pointer + col + row) & SetTimedEvent (call_vn routine + turns)
         tl_c: Dict[int, int] = {}
@@ -2350,6 +2544,71 @@ class ZCodeLifter:
             top_tl, cnt_tl = max(tl_c.items(), key=lambda x: x[1])
             if cnt_tl >= 3:
                 self.table_lookup_fn = top_tl
+        if self.ram_to_table:
+            from uninform.zcode_cfg import decode_z_inst
+            trc_z: Dict[int, int] = {}
+            tlk_z: Dict[int, int] = {}
+            tp_z: Dict[int, int] = {}
+            tv_z: Dict[int, int] = {}
+            known_globals = {
+                self.player_var, self.actor_var, self.action_var,
+                self.location_var, self.noun_var, self.second_var,
+            }
+            for h_t, addr_r in getattr(self.story, "rule_routines", {}).items():
+                if not (high_mem <= addr_r < len(self.data) - 10):
+                    continue
+                pc_t = addr_r + 1
+                tbl_locs: Dict[int, int] = {}
+                st_t: List[int] = []
+                prev_ins = None
+                insts_t = []
+                for _ in range(90):
+                    zi_t = decode_z_inst(self, pc_t)
+                    if not zi_t:
+                        break
+                    insts_t.append(zi_t)
+                    if zi_t.op in ("rtrue", "rfalse", "ret_popped", "ret"):
+                        break
+                    pc_t = zi_t.next_pc
+                for idx_t, zi_t in enumerate(insts_t):
+                    if zi_t.op == "store" and len(zi_t.ops) == 2:
+                        lv_t = zi_t.ops[0][1] if isinstance(zi_t.ops[0], tuple) else zi_t.ops[0]
+                        if isinstance(lv_t, int) and 1 <= lv_t <= 15 and isinstance(zi_t.ops[1], int) and zi_t.ops[1] in self.ram_to_table:
+                            tbl_locs[lv_t] = zi_t.ops[1]
+                    elif zi_t.op == "push" and zi_t.ops:
+                        op_p = zi_t.ops[0]
+                        if isinstance(op_p, int) and op_p in self.ram_to_table:
+                            st_t.append(op_p)
+                        elif isinstance(op_p, tuple) and op_p[0] == "var" and op_p[1] in tbl_locs:
+                            st_t.append(tbl_locs[op_p[1]])
+                    elif zi_t.op in ("call_vs", "call_vs2") and len(zi_t.ops) >= 4 and isinstance(zi_t.ops[0], int):
+                        fn_z = zi_t.ops[0]
+                        a0, a1, a2 = zi_t.ops[1], zi_t.ops[2], zi_t.ops[3]
+                        tbl_v = None
+                        if isinstance(a0, int) and a0 in self.ram_to_table:
+                            tbl_v = a0
+                        elif a0 == ("var", 0) and st_t:
+                            tbl_v = st_t.pop()
+                        elif isinstance(a0, tuple) and a0[0] == "var" and a0[1] in tbl_locs:
+                            tbl_v = tbl_locs[a0[1]]
+                        if tbl_v is not None and isinstance(a1, int):
+                            if zi_t.store and 1 <= zi_t.store <= 15 and idx_t + 1 < len(insts_t) and insts_t[idx_t + 1].op == "jz":
+                                trc_z[fn_z] = trc_z.get(fn_z, 0) + 1
+                                if isinstance(a2, tuple) and a2[0] == "var" and a2[1] >= 0x10 and a2[1] not in known_globals:
+                                    tv_z[a2[1]] = tv_z.get(a2[1], 0) + 1
+                            elif zi_t.store == 0 and idx_t + 1 < len(insts_t) and insts_t[idx_t + 1].op == "call_2n":
+                                nxt_z = insts_t[idx_t + 1]
+                                if nxt_z.ops and isinstance(nxt_z.ops[0], int) and nxt_z.ops[1] == ("var", 0):
+                                    tlk_z[fn_z] = tlk_z.get(fn_z, 0) + 1
+                                    tp_z[nxt_z.ops[0]] = tp_z.get(nxt_z.ops[0], 0) + 1
+            if trc_z:
+                self.table_row_corr_fn = max(trc_z.items(), key=lambda x: x[1])[0]
+            if tlk_z and not self.table_lookup_fn:
+                self.table_lookup_fn = max(tlk_z.items(), key=lambda x: x[1])[0]
+            if tp_z:
+                self.text_print_fn = max(tp_z.items(), key=lambda x: x[1])[0]
+            if tv_z:
+                self.topic_var = max(tv_z.items(), key=lambda x: x[1])[0]
         # Discover para-break 0-arg helper (8f <fn> before print / print_paddr / print_str_fn)
         self.para_helper_fn: Optional[int] = None
         ph_c: Dict[int, int] = {}
@@ -2546,19 +2805,31 @@ class ZCodeLifter:
         if ts_counts:
             self.test_scope_fn = max(ts_counts.items(), key=lambda x: x[1])[0]
 
-        # Discover veneer helpers: mstack_fns, holder_of_fn, holder_of_fns, location_of_fns, write_marked_list_fn
+        # Discover veneer helpers: mstack_fns, holder_of_fn, holder_of_fns, location_of_fns, write_marked_list_fn, read_gprop_fn, remove_from_play_fns
         self.mstack_fn: Optional[int] = None
         self.mstack_fns: Set[int] = set()
         self.holder_of_fn: Optional[int] = None
         self.holder_of_fns: Set[int] = set()
         self.location_of_fns: Set[int] = set()
         self.write_marked_list_fn: Optional[int] = None
+        self.read_gprop_fn: Optional[int] = None
+        self.remove_from_play_fns: Set[int] = set()
         oc_bytes = self.of_class_fn.to_bytes(2, "big") if self.of_class_fn else None
         cand_2s_fns: Set[int] = set()
+        rgp_counts: Dict[int, int] = {}
         scan_addrs: List[int] = list(getattr(self.story, "rule_routines", {}).values())
         for _, addr_r in getattr(self.story, "routines", {}).items():
             if addr_r not in scan_addrs:
                 scan_addrs.append(addr_r)
+        for obj_z in getattr(self.story, "objects", []):
+            for pid_z in (10, 14, 21):
+                pr_z = obj_z.properties.get(pid_z)
+                if pr_z and pr_z.words:
+                    wz = pr_z.words[0]
+                    if 0 < wz < len(self.data) - 4:
+                        tz, pz = struct.unpack(">HH", self.data[wz:wz+4])
+                        if tz == 0x0061 and high_mem <= pz * self.scale < len(self.data) and (pz * self.scale) not in scan_addrs:
+                            scan_addrs.append(pz * self.scale)
         for addr_r in scan_addrs:
             if not (high_mem <= addr_r < len(self.data) - 10):
                 continue
@@ -2567,8 +2838,13 @@ class ZCodeLifter:
                 op_b = sl_r[i_r]
                 if op_b in (0xd9, 0xda, 0xe0, 0xf9) and (sl_r[i_r+1] >> 6) == 0 and i_r + 3 < len(sl_r):
                     cand_2s_fns.add((sl_r[i_r+2] << 8) | sl_r[i_r+3])
+                    if op_b == 0xe0 and i_r + 6 < len(sl_r) and sl_r[i_r+1] in (0x17, 0x27, 0x25) and sl_r[i_r+5] in (7, 8, 9):
+                        fn_rgp = (sl_r[i_r+2] << 8) | sl_r[i_r+3]
+                        rgp_counts[fn_rgp] = rgp_counts.get(fn_rgp, 0) + 1
                 elif op_b in (0x88, 0x8f) and i_r + 2 < len(sl_r):
                     cand_2s_fns.add((sl_r[i_r+1] << 8) | sl_r[i_r+2])
+        if rgp_counts:
+            self.read_gprop_fn = max(rgp_counts.items(), key=lambda x: x[1])[0]
         # Also include direct callees inside conditional routines
         for r_pack in list(cand_2s_fns):
             ra = r_pack * self.scale
@@ -2579,6 +2855,11 @@ class ZCodeLifter:
             if self.data[ra] > 6:
                 continue
             body_b = self.data[ra + 1 : min(ra + 95, len(self.data))]
+            if oc_bytes and oc_bytes in body_b and self.data[ra] in (1, 2) and b"\xb2" not in body_b and r_pack not in (self.try_action_addr, self.of_class_fn):
+                m_op_rfp, m_sub_rfp = _decode_ops_and_callees(ra, max_insts=32)
+                if "je" in m_op_rfp and any("remove_obj" in _decode_ops_and_callees(sp * self.scale, 25)[0] for sp in m_sub_rfp):
+                    if b"\x16" in body_b or "clear_attr" in m_op_rfp:
+                        self.remove_from_play_fns.add(r_pack)
             if b"\xb2" in body_b:
                 for idx_p, bt_v in enumerate(body_b):
                     if bt_v == 0xb2 and ra + 2 + idx_p < len(self.data):
@@ -2593,6 +2874,12 @@ class ZCodeLifter:
                     if self.holder_of_fn is None:
                         self.holder_of_fn = r_pack
                     self.holder_of_fns.add(r_pack)
+                elif body_b.count(oc_bytes) == 1 and r_pack not in self.remove_from_play_fns:
+                    ops_h, _ = _decode_ops_and_callees(ra, max_insts=25)
+                    if "get_parent" in ops_h and "test_attr" in ops_h and "insert_obj" not in ops_h:
+                        if self.holder_of_fn is None:
+                            self.holder_of_fn = r_pack
+                        self.holder_of_fns.add(r_pack)
                 elif body_b.count(oc_bytes) >= 2 and (
                     b"\xa3\x01" in body_b
                     or b"\x11\x01\x10" in body_b
@@ -3123,6 +3410,8 @@ class ZCodeLifter:
             return "the current action"
         if var == getattr(self, "location_var", None):
             return "the location"
+        if var == getattr(self, "topic_var", None):
+            return "the topic understood"
         if var == getattr(self, "noun_var", None):
             return "the noun"
         if var == getattr(self, "second_var", None):
@@ -4398,6 +4687,11 @@ class ZCodeLifter:
             if b0 == 0x8f:  # call_1n
                 fn = (data[curr + 1] << 8) | data[curr + 2]
                 fn_addr = fn * scale
+                if (self.rulebook_succeeds_fn and fn == self.rulebook_succeeds_fn) or fn in getattr(self, "rulebook_succeeds_fns", ()):
+                    if not end_story and not heading.strip().lower().startswith(("instead", "after", "before", "check", "carry out", "report")):
+                        emit_stmt("rule succeeds")
+                    curr = next_pc
+                    continue
                 if fn_addr in self.say_phrases:
                     emit_stmt(f'say "[{self.say_phrases[fn_addr]}]"')
                     curr = next_pc
@@ -5391,6 +5685,13 @@ class ZCodeLifter:
                             curr = next_pc
                             continue
 
+                if isinstance(op1, int) and op1 in getattr(self, "remove_from_play_fns", ()):
+                    obj_rm = self.resolve_object_name(op2)
+                    if obj_rm:
+                        emit_stmt(f"remove {obj_rm} from play")
+                        curr = next_pc
+                        continue
+
                 if isinstance(op1, int) and getattr(self, "write_marked_list_fn", None) and op1 == self.write_marked_list_fn:
                     if "carrying capacity of the player" in heading.lower():
                         emit_stmt('say "[list of things carried by the player]"')
@@ -5701,15 +6002,24 @@ class ZCodeLifter:
                     val_op = ('var', data[curr+2]) if (b0 & 0x20) else data[curr+2]
 
                 if v_num in getattr(self, "deadflag_vars", {0x30, 0x31, 0x32}) and isinstance(val_op, int):
-                    end_str = self.resolve_string_block(val_op)
-                    if not end_str and val_op * scale in getattr(self.story, "all_strings", {}):
+                    is_fin = next_pc + 3 <= len(data) and data[next_pc:next_pc+3] == bytes([0x0d, v_num + 1, 0x01])
+                    if val_op in (1, 2, 3):
+                        fin_flag = is_fin or (val_op == 2)
+                        if branch_stack:
+                            emit_stmt("end the story finally" if fin_flag else "end the story")
+                        else:
+                            end_story = True
+                            end_story_finally = fin_flag
+                        curr = next_pc
+                        continue
+                    end_str = self.resolve_string_block(val_op) if val_op >= 0x100 else None
+                    if not end_str and val_op >= 0x100 and val_op * scale in getattr(self.story, "all_strings", {}):
                         cand_es = self.story.all_strings[val_op * scale]
                         if cand_es and len(cand_es) < 80:
                             end_str = cand_es
                     if end_str:
-                        is_fin = any(w in end_str.lower() for w in ("married", "wed", "triumph", "won")) or (
-                            next_pc + 3 <= len(data) and data[next_pc:next_pc+3] == bytes([0x0d, v_num + 1, 0x01])
-                        )
+                        if any(w in end_str.lower() for w in ("married", "wed", "triumph", "won")):
+                            is_fin = True
                         if branch_stack:
                             emit_stmt(f'end the story {"finally " if is_fin else ""}saying "{end_str}"')
                         else:
@@ -5717,6 +6027,8 @@ class ZCodeLifter:
                             end_story_saying = end_str
                             if is_fin:
                                 end_story_finally = True
+                        curr = next_pc
+                        continue
 
                 v_name = self.resolve_var_name(v_num)
                 if v_name and isinstance(val_op, int):
@@ -5771,8 +6083,19 @@ class ZCodeLifter:
         has_timed_ev = bool(self.set_timed_event_fn and self.set_timed_event_fn.to_bytes(2, "big") in data[rw:r_end])
         has_gv_op = bool(getattr(self, "gv_base", None) and self.gv_base.to_bytes(2, "big") in data[rw:r_end])
         has_move_fn = any(fn_m.to_bytes(2, "big") in data[rw:r_end] for fn_m in (getattr(self, "move_obj_fns", set()) | ({self.move_obj_fn} if self.move_obj_fn else set())))
+        has_cfg_helper = any(
+            fn_h.to_bytes(2, "big") in data[rw:r_end]
+            for fn_h in (
+                getattr(self, "holder_of_fns", set())
+                | ({self.holder_of_fn} if getattr(self, "holder_of_fn", None) else set())
+                | ({self.read_gprop_fn} if getattr(self, "read_gprop_fn", None) else set())
+                | getattr(self, "remove_from_play_fns", set())
+                | ({self.table_lookup_fn} if getattr(self, "table_lookup_fn", None) else set())
+                | ({self.table_row_corr_fn} if getattr(self, "table_row_corr_fn", None) else set())
+            )
+        )
         has_sw_255 = (b"\x2d\xff" in data[rw:r_end] or b"\x0d\xff" in data[rw:r_end] or b"\xcd\x9f\xff" in data[rw:r_end])
-        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_sw_255 or is_text_prop or (not statements and not cond_rule):
+        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or (not statements and not cond_rule):
             try:
                 from uninform.zcode_cfg import lift_routine_via_cfg
                 cfg_start = (rw + 1) if body_start_pc <= rw else body_start_pc
@@ -5787,7 +6110,7 @@ class ZCodeLifter:
                     has_richer_cfg = any(
                         tok in lc
                         for lc in cfg_lines
-                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ")
+                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]")
                     )
                     if (
                         (self.scale == 4)
@@ -5798,7 +6121,8 @@ class ZCodeLifter:
                         or has_richer_cfg
                         or (is_text_prop and len(cfg_lines) > len(statements))
                     ):
-                        if is_text_prop:
+                        is_pure_say_cfg = all(l.lstrip().startswith(('say "', "if ", "otherwise:")) for l in cfg_lines)
+                        if is_text_prop or (is_pure_say_cfg and any(l.lstrip().startswith("if ") for l in cfg_lines)):
                             from uninform.zcode_cfg import fold_inline_say
                             folded_txt = fold_inline_say(cfg_lines)
                             if folded_txt:

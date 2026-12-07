@@ -150,3 +150,173 @@ Instead of answering the bronze sentry that "solstice":
             report = tester.compare(orig_ulx, recomp_ulx, w)
             assert report.matches, f"Glulx discrepancy in mode '{mode}':\n{report.summary}"
 
+
+@pytest.mark.skipif(not NI_BIN or not I6_BIN or not DFROTZ_BIN or not GLULXE_BIN, reason="Inform 7 / dfrotz / glulxe toolchain missing")
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch1_speak_tables_move_deadstate_say_conditionals_and_regions(tmp_path, fmt):
+    """Verify source fidelity and differential parity for speak tables, move object, deadstate, inline say conditionals, and regions."""
+    import re
+
+    src = '''
+"Archive Vault" by "SynthTester"
+
+Chapter 1 - Regions and Geography
+
+The Citadel is a region.
+The Inner Sanctum is a region. The Inner Sanctum is in the Citadel.
+
+The Lobby is a room in the Citadel.
+The description of the Lobby is "Stone walls [if the brass lantern is lit]shine warmly[otherwise]loom in shadow[end if]. [sanctum status]."
+
+The Archive is a room in the Inner Sanctum. It is north of the Lobby. "Shelves hold ancient scrolls."
+The Cellar is a room in the Citadel. It is down from the Lobby. "Damp stone smells of ozone."
+
+To say sanctum status:
+\tif the player carries the brass key:
+\t\tsay "you feel prepared";
+\totherwise:
+\t\tsay "you feel exposed".
+
+Chapter 2 - Objects and Parts
+
+A thing can be glowing or dull. A thing is usually dull.
+The brass lantern is in the Lobby. It is wearable. It is lit.
+The brass key is in the Archive.
+The iron cabinet is a fixed in place closed openable container in the Archive.
+The bronze dial is part of the iron cabinet.
+The oak pedestal is a supporter in the Lobby.
+The ruby gem is on the oak pedestal.
+The crystal sphere is in the Archive. "A sphere sits here, [if the crystal sphere is glowing]pulsing softly[otherwise]dark and still[end if]."
+
+The archivist is a person in the Archive.
+The description of the archivist is "[unless the brass key is part of the brass lantern]Calm and watchful.[otherwise]Startled![end if]".
+
+Chapter 3 - Speak Table
+
+Table of Lore
+topic\treply
+"lantern"\t"An heirloom forged beneath the Citadel."
+"citadel/sanctum"\t"Older than any record in this archive."
+"ancient artifact"\t"Locked deep inside the cellar vault."
+
+Querying is an action applying to one topic.
+Understand "ask archivist about [text]" or "query [text]" as querying.
+
+Carry out querying:
+\tif the topic understood is a topic listed in the Table of Lore:
+\t\tsay "[reply entry][line break]";
+\totherwise:
+\t\tsay "The archivist shakes his head.[line break]".
+
+Chapter 4 - Move Object and Deadstate
+
+Every turn when the player is in the Inner Sanctum:
+\tif the crystal sphere is dull:
+\t\tnow the crystal sphere is glowing.
+
+Before taking the crystal sphere when the player is in the Citadel:
+\tsay "The sphere slides into your pack and the pedestal seals.";
+\tnow the crystal sphere is carried by the player;
+\tmove the brass key to the Lobby;
+\tnow the bronze dial is part of the brass lantern;
+\tremove the ruby gem from play;
+\tstop the action.
+
+After dropping the brass lantern:
+\tif the location is the Cellar:
+\t\tend the story saying "Darkness claims the lower vault.";
+\totherwise:
+\t\tsay "The lantern clangs against the floor."
+
+After jumping:
+\tif the player carries the crystal sphere:
+\t\tend the story finally saying "You ascend victorious!";
+\totherwise:
+\t\tend the story.
+'''
+
+    orig_bin = compile_source(src, target_format=fmt, build_dir=tmp_path / f"orig_{fmt}")
+    data = orig_bin.read_bytes()
+    model = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp_src = decompile_to_source(model)
+
+    # 1. Verify structural source fidelity across all 5 elements
+    assert "Citadel is a region." in decomp_src
+    assert "Inner Sanctum is a region." in decomp_src
+    assert "Inner Sanctum is in Citadel." in decomp_src
+    assert "The Lobby is in Citadel." in decomp_src
+    assert "The Archive is in Inner Sanctum." in decomp_src
+    assert "The Cellar is in Citadel." in decomp_src
+    assert "when the player is in the Inner Sanctum:" in decomp_src
+    assert "when the player is in the Citadel:" in decomp_src
+
+    assert "Table of Lore" in decomp_src
+    assert "\ntopic\t" in decomp_src
+    assert '"lantern"\t"An heirloom forged beneath the Citadel."' in decomp_src
+    assert '"citadel/sanctum"\t"Older than any record in this archive."' in decomp_src
+    assert '"ancient artifact"\t"Locked deep inside the cellar vault."' in decomp_src
+    assert "if the topic understood is a topic listed in the Table of Lore:" in decomp_src or "[if the topic understood is a topic listed in the Table of Lore]" in decomp_src
+    assert "entry]" in decomp_src
+
+    assert "[if the brass lantern is lit]shine warmly[otherwise]loom in shadow[end if]" in decomp_src
+    assert "[if the crystal sphere is glowing]pulsing softly[otherwise]dark and still[end if]" in decomp_src
+    assert "[if the brass key is part of the brass lantern]Startled![otherwise]Calm and watchful.[end if]" in decomp_src
+    assert "you feel prepared" in decomp_src and "you feel exposed" in decomp_src
+
+    assert ("now the crystal sphere is carried by the player" in decomp_src or "now the player carries the crystal sphere" in decomp_src)
+    assert "move the brass key to Lobby" in decomp_src
+    assert "now the bronze dial is part of the brass lantern" in decomp_src
+    assert "remove the ruby gem from play" in decomp_src
+
+    assert 'end the story saying "Darkness claims the lower vault."' in decomp_src
+    assert 'end the story finally saying "You ascend victorious!"' in decomp_src
+    assert re.search(r"\bend the story\.", decomp_src)
+
+    # 2. Verify clean recompilation
+    recomp_bin = compile_source(decomp_src, target_format=fmt, build_dir=tmp_path / f"recomp_{fmt}")
+
+    # 3. Verify turn-by-turn differential execution across speak tables, move/part/remove, conditionals, regions, and all 3 endings
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+
+    def _run_norm(path: Path, cmds: list[str]) -> list[str]:
+        res = runner.run(path, cmds)
+        out = []
+        for ln in res.raw_output.splitlines():
+            s = ln.strip()
+            if not s or "Inform 7 build" in s or "Interpreter" in s or "Serial number" in s or "Release " in s:
+                continue
+            if fmt == "z8" and (s.endswith("/1") or re.search(r"\s+0/\d+$", ln)):
+                s = re.sub(r"\s+0/\d+$", "", s).strip()
+            if s in ("Archive Vault", "An Interactive Fiction by SynthTester", "Untitled", "An Interactive Fiction by Anonymous"):
+                continue
+            out.append(s.lower())
+        return out
+
+    vault_death_cmds = [
+        "look",
+        "north",
+        "examine archivist",
+        "examine sphere",
+        "query lantern",
+        "query sanctum",
+        "query ancient artifact",
+        "query nonsense",
+        "take sphere",
+        "south",
+        "look",
+        "inventory",
+        "drop lantern",
+        "take lantern",
+        "down",
+        "drop lantern",
+        "quit",
+    ]
+    victory_cmds = ["north", "take sphere", "jump", "quit"]
+    bare_end_cmds = ["jump", "quit"]
+
+    for seq in (vault_death_cmds, victory_cmds, bare_end_cmds):
+        o_lines = _run_norm(orig_bin, seq)
+        r_lines = _run_norm(recomp_bin, seq)
+        assert o_lines == r_lines, f"Transcript mismatch on {fmt} for {seq}:\norig={o_lines}\nrecomp={r_lines}"
+
+

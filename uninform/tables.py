@@ -65,6 +65,53 @@ def extract_tables_from_glulx(story: GlulxStory) -> List[Table]:
             return struct.unpack(">I", data[addr:addr + 4])[0]
         return 0
 
+    from uninform.bytecode import GlulxLifter
+    _disasm = GlulxLifter.__new__(GlulxLifter)
+    _disasm.data = data
+    _disasm.ramstart = ramstart
+
+    def decode_glulx_gpr(r_addr: int) -> Optional[str]:
+        if r_addr < 0x100 or r_addr >= ramstart - 12 or data[r_addr] not in (0xc0, 0xc1):
+            return None
+        try:
+            insns = _disasm.disassemble_routine(r_addr, max_instructions=80)
+        except Exception:
+            return None
+        if not insns:
+            return None
+        branches: List[Tuple[bool, List[str]]] = []
+        cur_words: List[str] = []
+        cur_has_wn_restore = False
+        for ins in insns:
+            mnem = ins.name
+            if mnem == "copy" and len(ins.operands) >= 2 and ins.operands[0].kind == "local" and ins.operands[1].kind == "ram":
+                if cur_words:
+                    cur_has_wn_restore = True
+            elif mnem in ("jeq", "jne"):
+                for op in ins.operands:
+                    if op.kind == "const" and ramstart <= op.val < len(data) - 4 and data[op.val] == 0x60:
+                        end_w = data.find(b"\x00", op.val + 1, min(op.val + 32, len(data)))
+                        if end_w > op.val + 1:
+                            wb = data[op.val + 1:end_w]
+                            try:
+                                ws = wb.decode("ascii")
+                            except UnicodeDecodeError:
+                                continue
+                            if ws.isprintable() and ws not in cur_words:
+                                cur_words.append(ws)
+            elif mnem == "return" and ins.operands:
+                ret_op = ins.operands[0]
+                if ret_op.kind == "const" and ret_op.val in (1, 0x400) and cur_words:
+                    branches.append((cur_has_wn_restore, cur_words))
+                    cur_words = []
+                    cur_has_wn_restore = False
+        if cur_words:
+            branches.append((cur_has_wn_restore, cur_words))
+        if not branches:
+            return None
+        phrases = [("/" if is_alt and len(bw) > 1 else " ").join(bw) for is_alt, bw in branches if bw]
+        return '" or "'.join(phrases) if phrases else None
+
     def resolve_val(v: int) -> str:
         # Table sentinels: 0xdeadce11 ($deadce11), 0x7fe3 ($7fe3), 0xffffffff, -1
         if v in (0xdeadce11, 0xffffffff, 0x7fe3, -1):
@@ -79,6 +126,11 @@ def extract_tables_from_glulx(story: GlulxStory) -> List[Table]:
         if v >= 0x100 and v in story.all_strings:
             clean_s = story.all_strings[v].replace('"', "'")
             return f'"{clean_s}"'
+        # Topic GPR routine in ROM
+        if 0x100 <= v < ramstart - 12:
+            gpr_text = decode_glulx_gpr(v)
+            if gpr_text:
+                return f'"{gpr_text}"'
         # Object reference
         if v in story.objects_by_addr:
             return story.objects_by_addr[v].short_name
@@ -141,15 +193,20 @@ def extract_tables_from_glulx(story: GlulxStory) -> List[Table]:
             # The actual data rows are at elements 2 .. count-1 (byte offset c_ptr + 12 + r * 4)
             num_rows = count - 2
             raw_vals = []
+            has_gpr_topic = False
             for r in range(num_rows):
                 val_addr = c_ptr + 12 + r * 4
                 if val_addr + 4 <= len(data):
                     val = read_u32(val_addr)
+                    if 0x100 <= val < ramstart - 12 and decode_glulx_gpr(val) is not None:
+                        has_gpr_topic = True
                     raw_vals.append(resolve_val(val))
                 else:
                     raw_vals.append("--")
 
             col_kind, norm_vals = infer_col_kind_and_normalize(raw_vals)
+            if has_gpr_topic and col_kind == "text":
+                col_kind = "topic"
             col_name = f"{clean_prefix}_c{c_idx + 1}"
             columns.append(TableColumn(name=col_name, col_type=col_kind, values=norm_vals))
 
@@ -157,6 +214,40 @@ def extract_tables_from_glulx(story: GlulxStory) -> List[Table]:
             tables.append(Table(name=table_name, columns=columns, ram_address=table_ptr))
 
     return tables
+
+
+def get_table_col_ids(story: GlulxStory, tbl: Table) -> Dict[int, TableColumn]:
+    """Map binary Inform 7 table column IDs (stored in column header word 1) to TableColumn objects."""
+    col_map: Dict[int, TableColumn] = {}
+    if not tbl.ram_address or not story.raw_data:
+        return col_map
+    data = story.raw_data
+    is_z = getattr(story, "inform_version", "").startswith("Z-code")
+    if is_z:
+        if tbl.ram_address + 2 > len(data):
+            return col_map
+        n_cols = struct.unpack(">H", data[tbl.ram_address:tbl.ram_address+2])[0]
+        for ci in range(min(n_cols, len(tbl.columns))):
+            pt_off = tbl.ram_address + 2 + ci * 2
+            if pt_off + 2 > len(data):
+                break
+            cp = struct.unpack(">H", data[pt_off:pt_off+2])[0]
+            if cp + 4 <= len(data):
+                cid = struct.unpack(">H", data[cp+2:cp+4])[0] & 0x01FF
+                col_map[cid] = tbl.columns[ci]
+    else:
+        if tbl.ram_address + 4 > len(data):
+            return col_map
+        n_cols = struct.unpack(">I", data[tbl.ram_address:tbl.ram_address+4])[0]
+        for ci in range(min(n_cols, len(tbl.columns))):
+            pt_off = tbl.ram_address + 4 + ci * 4
+            if pt_off + 4 > len(data):
+                break
+            cp = struct.unpack(">I", data[pt_off:pt_off+4])[0]
+            if cp + 8 <= len(data):
+                cid = struct.unpack(">I", data[cp+4:cp+8])[0] & 0x01FF
+                col_map[cid] = tbl.columns[ci]
+    return col_map
 
 
 def extract_tables_from_zcode(story: GlulxStory) -> List[Table]:
@@ -576,3 +667,37 @@ def extract_tables_from_zcode(story: GlulxStory) -> List[Table]:
             col.values = new_vals
 
     return tables
+
+
+def get_table_col_ids(story: GlulxStory, tbl: Table) -> Dict[int, TableColumn]:
+    """Map binary Inform 7 table column IDs (stored in column header word 1) to TableColumn objects."""
+    col_map: Dict[int, TableColumn] = {}
+    if not tbl.ram_address or not story.raw_data:
+        return col_map
+    data = story.raw_data
+    is_z = getattr(story, "inform_version", "").startswith("Z-code")
+    if is_z:
+        if tbl.ram_address + 2 > len(data):
+            return col_map
+        n_cols = struct.unpack(">H", data[tbl.ram_address:tbl.ram_address+2])[0]
+        for ci in range(min(n_cols, len(tbl.columns))):
+            pt_off = tbl.ram_address + 2 + ci * 2
+            if pt_off + 2 > len(data):
+                break
+            cp = struct.unpack(">H", data[pt_off:pt_off+2])[0]
+            if cp + 4 <= len(data):
+                cid = struct.unpack(">H", data[cp+2:cp+4])[0] & 0x01FF
+                col_map[cid] = tbl.columns[ci]
+    else:
+        if tbl.ram_address + 4 > len(data):
+            return col_map
+        n_cols = struct.unpack(">I", data[tbl.ram_address:tbl.ram_address+4])[0]
+        for ci in range(min(n_cols, len(tbl.columns))):
+            pt_off = tbl.ram_address + 4 + ci * 4
+            if pt_off + 4 > len(data):
+                break
+            cp = struct.unpack(">I", data[pt_off:pt_off+4])[0]
+            if cp + 8 <= len(data):
+                cid = struct.unpack(">I", data[cp+4:cp+8])[0] & 0x01FF
+                col_map[cid] = tbl.columns[ci]
+    return col_map

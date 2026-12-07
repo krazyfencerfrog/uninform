@@ -480,7 +480,15 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
             cur = co.sibling
 
     num_dirs = max(12, len(dir_objs))
-    direction_names = [d.hardware_name for d in dir_objs] if dir_objs else list(STANDARD_DIRECTIONS)
+    if dir_objs:
+        direction_names = []
+        for idx_d, d in enumerate(dir_objs):
+            if idx_d < len(STANDARD_DIRECTIONS) and d.hardware_name.lower().startswith(STANDARD_DIRECTIONS[idx_d]):
+                direction_names.append(STANDARD_DIRECTIONS[idx_d])
+            else:
+                direction_names.append(d.hardware_name)
+    else:
+        direction_names = list(STANDARD_DIRECTIONS)
     while len(direction_names) < num_dirs:
         direction_names.append(f"dir_{len(direction_names)}")
 

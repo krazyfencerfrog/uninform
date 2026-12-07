@@ -454,6 +454,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
     natural_loops = find_natural_loops(blocks, start_pc)
     scale = lifter.scale
     sw_aliases: Dict[int, str] = {}
+    local_tables: Dict[int, Any] = {}
+    local_exprs: Dict[int, str] = {}
 
     def _res_val(op: Any, stack: List[str]) -> Optional[str]:
         if isinstance(op, tuple) and op[0] == "var":
@@ -461,6 +463,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 return stack.pop() if stack else None
             if op[1] in sw_aliases:
                 return sw_aliases[op[1]]
+            if op[1] in local_exprs:
+                return local_exprs[op[1]]
             o = lifter.resolve_object_name(op)
             if o:
                 return o
@@ -650,14 +654,25 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 stmts.append("restart the game")
                 continue
 
+            if op == "rtrue":
+                if heading.strip().lower().startswith("before ") and stmts and "stop the action" not in stmts and not any("end the story" in s for s in stmts):
+                    stmts.append("stop the action")
+                continue
+
             if op == "quit":
                 stmts.append("stop game abruptly")
                 continue
 
             if op == "call_1n" and zi.ops and isinstance(zi.ops[0], int):
                 fn = zi.ops[0]
-                if getattr(lifter, "rulebook_succeeds_fn", None) and fn == lifter.rulebook_succeeds_fn:
-                    stmts.append("rule succeeds")
+                if (getattr(lifter, "rulebook_succeeds_fn", None) and fn == lifter.rulebook_succeeds_fn) or fn in getattr(lifter, "rulebook_succeeds_fns", ()):
+                    has_end = any("end the story" in s for s in stmts)
+                    if not has_end:
+                        h_low_rb = heading.strip().lower()
+                        if h_low_rb.startswith("before ") and stmts:
+                            stmts.append("stop the action")
+                        elif not h_low_rb.startswith(("instead", "before", "after", "check", "carry out", "report")):
+                            stmts.append("rule succeeds")
                 elif getattr(lifter, "rulebook_fails_fn", None) and fn == lifter.rulebook_fails_fn:
                     stmts.append("rule fails")
                 elif getattr(lifter, "para_helper_fn", None) and fn == lifter.para_helper_fn:
@@ -669,11 +684,14 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     inlined_say = False
                     if heading.endswith(("_p10", "_p14", "_p21")) and _text_depth < 2:
                         sub_addr = fn * scale
-                        if lifter.data[sub_addr] <= 4:
-                            sub_lines = lift_routine_via_cfg(lifter, heading, sub_addr + 1, min(sub_addr + 180, len(lifter.data)), _text_depth=_text_depth + 1)
+                        if lifter.data[sub_addr] <= 6:
+                            sub_lines = lift_routine_via_cfg(lifter, heading, sub_addr + 1, min(sub_addr + 220, len(lifter.data)), _text_depth=_text_depth + 1)
                             folded = fold_inline_say(sub_lines)
                             if folded:
                                 stmts.append(f'say "{folded}"')
+                                inlined_say = True
+                            elif not sub_lines:
+                                # Tiny helper with no output (e.g., say__p paragraph spacing hook)
                                 inlined_say = True
                     if not inlined_say:
                         stmts.append(f"run phrase_{fn:x}")
@@ -690,6 +708,17 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         s_v = lifter.story.all_strings.get(sa)
                     if s_v and _safe_i7_str(s_v):
                         stmts.append(f'say "{_safe_i7_str(s_v)}"')
+                elif fn == getattr(lifter, "text_print_fn", None):
+                    txt_arg = _res_val(zi.ops[1], stack)
+                    if txt_arg:
+                        if txt_arg.startswith('"') and txt_arg.endswith('"'):
+                            stmts.append(f"say {txt_arg}")
+                        else:
+                            stmts.append(f'say "{txt_arg}"')
+                elif fn in getattr(lifter, "remove_from_play_fns", ()):
+                    o_n = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack)
+                    if o_n:
+                        stmts.append(f"remove {o_n} from play")
                 elif fn in lifter.adj_setters:
                     o_n = lifter.resolve_object_name(zi.ops[1])
                     if o_n:
@@ -756,8 +785,29 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     stmts.append(f"place {sc_o} in scope")
                 elif lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     arg_strs = [_res_val(a, stack) or ("0" if isinstance(a, tuple) else str(a)) for a in zi.ops[1:]]
-                    stmts.append(f"run phrase_{fn:x} with {' and '.join(arg_strs)}")
+                    if not any("__" in a_s for a_s in arg_strs):
+                        stmts.append(f"run phrase_{fn:x} with {' and '.join(arg_strs)}")
                 continue
+
+            def _store_val(store_t: Optional[int], val_s: str) -> None:
+                if store_t == 0:
+                    stack.append(val_s)
+                elif store_t == 255:
+                    sw_aliases[255] = val_s
+                elif store_t is not None and 1 <= store_t <= 15:
+                    local_exprs[store_t] = val_s
+
+            def _resolve_tbl_arg(t_arg: Any) -> Any:
+                ram_map = getattr(lifter, "ram_to_table", {})
+                if isinstance(t_arg, int) and t_arg in ram_map:
+                    return ram_map[t_arg]
+                if t_arg == ("var", 0):
+                    s_t = stack.pop() if stack else ""
+                    if s_t.startswith("__TBL__:"):
+                        return ram_map.get(int(s_t.split(":", 1)[1]))
+                if isinstance(t_arg, tuple) and t_arg[0] == "var" and t_arg[1] in local_tables:
+                    return local_tables[t_arg[1]]
+                return None
 
             def _handle_value_call(fn: int, c_args: List[Any], store_t: Optional[int]) -> None:
                 if not c_args:
@@ -765,48 +815,66 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 if lifter.follow_rule_fn and fn == lifter.follow_rule_fn and isinstance(c_args[0], int):
                     rh = lifter.addr_to_rule_heading.get(c_args[0] * scale)
                     stmts.append(f"follow the {rh}" if rh else f"follow the rule_{c_args[0]:x} rule")
-                    if store_t == 0:
-                        stack.append("rule_result")
+                    _store_val(store_t, "rule_result")
                 elif fn in getattr(lifter, "test_attr_setters", {}):
                     o_n = _res_val(c_args[0], stack)
-                    if o_n and store_t == 0:
-                        stack.append(f"{o_n} is {lifter.test_attr_setters[fn]}")
-                elif getattr(lifter, "table_lookup_fn", None) and fn == lifter.table_lookup_fn and len(c_args) >= 3 and isinstance(c_args[0], int):
+                    if o_n:
+                        _store_val(store_t, f"{o_n} is {lifter.test_attr_setters[fn]}")
+                elif getattr(lifter, "table_row_corr_fn", None) and fn == lifter.table_row_corr_fn and len(c_args) >= 3:
+                    tbl_obj = _resolve_tbl_arg(c_args[0])
+                    val_s = _res_val(c_args[2], stack) or "the topic understood"
+                    if tbl_obj:
+                        from uninform.tables import get_table_col_ids
+                        col_id = c_args[1] if isinstance(c_args[1], int) else None
+                        col_m = get_table_col_ids(lifter.story, tbl_obj).get(col_id) if col_id is not None else None
+                        ctype = col_m.col_type if col_m else "topic"
+                        _store_val(store_t, f"__TBL_LISTED__:{tbl_obj.name}:{ctype}:{val_s}")
+                elif getattr(lifter, "table_lookup_fn", None) and fn == lifter.table_lookup_fn and len(c_args) >= 3:
+                    tbl_obj = _resolve_tbl_arg(c_args[0])
                     col_s = str(c_args[1]) if isinstance(c_args[1], int) else (_res_val(c_args[1], stack) or str(c_args[1]))
                     row_s = str(c_args[2]) if isinstance(c_args[2], int) else (_res_val(c_args[2], stack) or str(c_args[2]))
-                    if store_t == 0:
-                        stack.append(f"entry {col_s} of row {row_s} of Table_{c_args[0]:x}")
+                    if tbl_obj and isinstance(c_args[1], int):
+                        from uninform.tables import get_table_col_ids
+                        col_m = get_table_col_ids(lifter.story, tbl_obj).get(c_args[1])
+                        if col_m:
+                            _store_val(store_t, f"[{col_m.name} entry]")
+                            return
+                    t_name = tbl_obj.name if tbl_obj else (f"Table_{c_args[0]:x}" if isinstance(c_args[0], int) else "the table")
+                    _store_val(store_t, f"entry {col_s} of row {row_s} of {t_name}")
                 elif fn == getattr(lifter, "of_class_fn", None) and len(c_args) >= 2 and isinstance(c_args[1], int) and c_args[1] in getattr(lifter, "kind_id_to_name", {}):
                     o1 = _res_val(c_args[0], stack)
                     kn = lifter.kind_id_to_name[c_args[1]]
-                    if o1 and store_t == 0:
+                    if o1:
                         art = "an" if kn[0] in "aeiou" else "a"
-                        stack.append(f"{o1} is {art} {kn}")
+                        _store_val(store_t, f"{o1} is {art} {kn}")
                 elif fn in getattr(lifter, "rel_test_fns", {}) and len(c_args) >= 2:
                     o1 = _res_val(c_args[0], stack)
                     o2 = _res_val(c_args[1], stack)
-                    if o1 and o2 and store_t == 0:
-                        stack.append(f"{o1} {lifter.rel_test_fns[fn]} {o2}")
+                    if o1 and o2:
+                        _store_val(store_t, f"{o1} {lifter.rel_test_fns[fn]} {o2}")
                 elif fn == getattr(lifter, "test_scope_fn", None) and len(c_args) >= 2:
                     o1 = _res_val(c_args[0], stack)
                     o2 = _res_val(c_args[1], stack)
-                    if o1 and o2 and store_t == 0:
-                        stack.append(f"{o1} can see {o2}")
+                    if o1 and o2:
+                        _store_val(store_t, f"{o1} can see {o2}")
+                elif fn == getattr(lifter, "read_gprop_fn", None) and len(c_args) >= 2 and c_args[1] == 8:
+                    o1 = _res_val(c_args[0], stack)
+                    if o1:
+                        _store_val(store_t, f"__COMP_PARENT__:{o1}")
                 elif fn in getattr(lifter, "location_of_fns", ()):
                     o1 = _res_val(c_args[0], stack)
-                    if o1 and store_t == 0:
-                        stack.append(f"the location of {o1}")
+                    if o1:
+                        _store_val(store_t, f"the location of {o1}")
                 elif fn == getattr(lifter, "holder_of_fn", None) or fn in getattr(lifter, "holder_of_fns", ()):
                     o1 = _res_val(c_args[0], stack)
-                    if o1 and store_t == 0:
-                        stack.append(f"the holder of {o1}")
+                    if o1:
+                        _store_val(store_t, f"the holder of {o1}")
                 elif fn == getattr(lifter, "mstack_fn", None) or fn in getattr(lifter, "mstack_fns", ()):
                     _res_val(c_args[0], stack)
-                    if store_t == 0:
-                        stack.append("__MSTACK_PARAM__")
-                elif store_t == 0:
+                    _store_val(store_t, "__MSTACK_PARAM__")
+                else:
                     o1 = _res_val(c_args[0], stack) or "0"
-                    stack.append(f"(result of fn_{fn:x} for {o1})")
+                    _store_val(store_t, f"(result of fn_{fn:x} for {o1})")
 
             if op in ("call_2s", "call_vs") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
                 _handle_value_call(zi.ops[0], zi.ops[1:], zi.store)
@@ -880,16 +948,27 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             if op == "store" and len(zi.ops) == 2:
                 v_num = zi.ops[0][1] if isinstance(zi.ops[0], tuple) else zi.ops[0]
                 val_op = zi.ops[1]
+                if isinstance(v_num, int) and 1 <= v_num <= 15 and isinstance(val_op, int) and val_op in getattr(lifter, "ram_to_table", {}):
+                    local_tables[v_num] = lifter.ram_to_table[val_op]
+                    continue
+                if isinstance(v_num, int) and (v_num - 1) in getattr(lifter, "deadflag_vars", set()):
+                    continue
                 if isinstance(v_num, int) and v_num in getattr(lifter, "deadflag_vars", {0x30, 0x31, 0x32}) and isinstance(val_op, int):
-                    es = lifter.resolve_string_block(val_op) or lifter.story.all_strings.get(val_op * scale)
+                    is_fin = False
+                    if idx + 1 < len(blk.insts):
+                        nxt = blk.insts[idx + 1]
+                        if nxt.op == "store" and len(nxt.ops) == 2:
+                            nv = nxt.ops[0][1] if isinstance(nxt.ops[0], tuple) else nxt.ops[0]
+                            if nv == v_num + 1 and nxt.ops[1] == 1:
+                                is_fin = True
+                    if val_op in (1, 2, 3):
+                        fin_flag = is_fin or (val_op == 2)
+                        stmts.append("end the story finally" if fin_flag else "end the story")
+                        continue
+                    es = (lifter.resolve_string_block(val_op) or lifter.story.all_strings.get(val_op * scale)) if val_op >= 0x100 else None
                     if es and len(es) < 80:
-                        is_fin = any(w in es.lower() for w in ("married", "wed", "triumph", "won"))
-                        if idx + 1 < len(blk.insts):
-                            nxt = blk.insts[idx + 1]
-                            if nxt.op == "store" and len(nxt.ops) == 2:
-                                nv = nxt.ops[0][1] if isinstance(nxt.ops[0], tuple) else nxt.ops[0]
-                                if nv == v_num + 1 and nxt.ops[1] == 1:
-                                    is_fin = True
+                        if any(w in es.lower() for w in ("married", "wed", "triumph", "won")):
+                            is_fin = True
                         stmts.append(f'end the story {"finally " if is_fin else ""}saying "{_safe_i7_str(es)}"')
                         continue
                 vn = lifter.resolve_var_name(v_num)
@@ -903,6 +982,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     vs = _res_val(val_op, stack)
                     if vs:
                         stmts.append(f"now global_{v_num} is {vs}")
+                continue
+
+            if op == "push" and zi.ops:
+                if isinstance(zi.ops[0], tuple) and zi.ops[0][0] == "var" and zi.ops[0][1] in local_tables:
+                    stack.append(f"__TBL__:{local_tables[zi.ops[0][1]].ram_address}")
+                else:
+                    val_p = _res_val(zi.ops[0], stack)
+                    if val_p:
+                        stack.append(val_p)
                 continue
 
             if op == "pull" and zi.ops:
@@ -1022,7 +1110,16 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         v1 = _res_val(zi.ops[0], stack)
                         v2 = _res_val(zi.ops[1], stack)
                         if v1 and v2:
-                            cond_expr = f"{v1} is {v2}"
+                            if v1.startswith("__COMP_PARENT__:"):
+                                cond_expr = f"{v1.split(':', 1)[1]} is part of {v2}"
+                            elif v2.startswith("__COMP_PARENT__:"):
+                                cond_expr = f"{v2.split(':', 1)[1]} is part of {v1}"
+                            elif v1 == "the player" and v2.startswith("the holder of "):
+                                cond_expr = f"the player carries {v2.removeprefix('the holder of ')}"
+                            elif v2 == "the player" and v1.startswith("the holder of "):
+                                cond_expr = f"the player carries {v1.removeprefix('the holder of ')}"
+                            else:
+                                cond_expr = f"{v1} is {v2}"
                 elif op in ("jl", "jg") and len(zi.ops) == 2:
                     dbg_v = getattr(lifter, "debug_rules_var", None)
                     if dbg_v is not None and isinstance(zi.ops[0], tuple) and zi.ops[0] == ("var", dbg_v):
@@ -1050,7 +1147,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             cond_expr = "__DEBUG_RULES_FALSE__" if (blk.true_target is not None and blk.false_target is not None and blk.true_target > blk.false_target) else "__DEBUG_RULES_ZERO__"
                         elif v1:
                             # jz branches when value == 0 (false), so true_target means value == 0
-                            if " is " in v1 or " can " in v1:
+                            if v1.startswith("__TBL_LISTED__:"):
+                                _, tname, ctype, vexpr = v1.split(":", 3)
+                                cond_expr = f"not ({vexpr} is a {ctype} listed in the {tname})"
+                            elif " is " in v1 or " can " in v1:
                                 cond_expr = f"not ({v1})"
                             elif v1.startswith(("the holder of ", "the noun", "the second noun", "the player")):
                                 cond_expr = f"{v1} is nothing"
@@ -1062,6 +1162,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
     def _negate_simple(c: str) -> str:
         if c.startswith("not (") and c.endswith(")"):
             return c[5:-1]
+        if " does not carry " in c:
+            return c.replace(" does not carry ", " carries ", 1)
+        if " carries " in c:
+            return c.replace(" carries ", " does not carry ", 1)
         if " is not " in c:
             return c.replace(" is not ", " is ", 1)
         if " is at most " in c:

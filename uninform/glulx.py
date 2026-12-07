@@ -905,7 +905,16 @@ class GlulxParser:
                             if ttype == 0:
                                 tokens.append("[something]")
                             elif ttype == 1:
-                                tokens.append("[something]")
+                                if tdata == 6:
+                                    tokens.append("[someone]")
+                                elif tdata == 8:
+                                    tokens.append("[number]")
+                                elif tdata == 9:
+                                    tokens.append("[text]")
+                                elif tdata in (2, 3, 4, 5):
+                                    tokens.append("[things]")
+                                else:
+                                    tokens.append("[something]")
                             elif ttype == 2:
                                 w = dict_words.get(tdata, "")
                                 if w:
