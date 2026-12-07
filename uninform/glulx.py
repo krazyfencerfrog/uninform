@@ -883,6 +883,22 @@ class GlulxParser:
                     else:
                         action_map[i] = clean.lower()
 
+                # Scan RAM class objects early so grammar GPR tokens can resolve custom kinds like [relic]
+                ram_classes: Dict[int, str] = {}
+                cls_idx = self.ramstart
+                while True:
+                    cp = self.data.find(b"\x70\x00\x00\x00", cls_idx)
+                    if cp == -1:
+                        break
+                    cls_idx = cp + 1
+                    if cp + 32 <= len(self.data):
+                        cs_ptr = struct.unpack(">I", self.data[cp+12:cp+16])[0]
+                        cname = self.decode_string(cs_ptr)
+                        if cname and cname.startswith("K") and "_" in cname:
+                            knum_s = cname[1:].split("_", 1)[0]
+                            if knum_s.isdigit() and int(knum_s) > 15:
+                                ram_classes[cp] = cname.split("_", 1)[1].replace("_", " ")
+
                 for vnum, words in sorted(verb_words.items()):
                     offset = grammar_addr + (vnum + 1) * 4
                     if offset + 4 > len(self.data):
@@ -921,7 +937,14 @@ class GlulxParser:
                                 if w:
                                     tokens.append(w)
                             elif ttype == 3:
-                                tokens.append("[things]")
+                                matched_kind = None
+                                if 0x100 <= tdata < self.ramstart and ram_classes:
+                                    rout_slice = self.data[tdata : min(tdata + 96, len(self.data))]
+                                    for c_addr, c_kind in ram_classes.items():
+                                        if struct.pack(">I", c_addr) in rout_slice:
+                                            matched_kind = c_kind
+                                            break
+                                tokens.append(f"[{matched_kind}]" if matched_kind else "[things]")
                             elif ttype == 4:
                                 tokens.append("[things]")
                             elif ttype == 6:

@@ -21,7 +21,7 @@ def _append_say_chunk(buf: str, chunk: str) -> str:
     if (
         chunk[0] in " \n.,;:!?)]"
         or chunk.startswith(("[otherwise]", "[end if]", "[paragraph break]", "[line break]", "[roman type]", "[bold type]", "[italic type]"))
-        or buf.endswith((" ", "[", "\n", "("))
+        or buf.endswith((" ", "[", "\n", "(", "="))
     ):
         return buf + chunk
     return buf + " " + chunk
@@ -723,11 +723,17 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         s_v = lifter.story.all_strings.get(sa)
                     if s_v and _safe_i7_str(s_v):
                         stmts.append(f'say "{_safe_i7_str(s_v)}"')
+                elif fn == getattr(lifter, "da_truthstate_fn", None):
+                    v_ts = _res_val(zi.ops[1], stack)
+                    if v_ts:
+                        stmts.append(f'say "[{v_ts}]"')
                 elif fn == getattr(lifter, "text_print_fn", None):
                     txt_arg = _res_val(zi.ops[1], stack)
                     if txt_arg:
                         if txt_arg.startswith('"') and txt_arg.endswith('"'):
                             stmts.append(f"say {txt_arg}")
+                        elif txt_arg in getattr(lifter, "gv_slot_names", {}).values() or txt_arg.startswith(("gvar_", "local_", "global_")) or (lifter.model and any(v[0] == txt_arg for v in getattr(lifter.model, "variables", []))):
+                            stmts.append(f'say "[{txt_arg}]"')
                         else:
                             stmts.append(f'say "{txt_arg}"')
                 elif fn in getattr(lifter, "remove_from_play_fns", ()):
@@ -750,6 +756,11 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         else:
                             neg = "not " if is_neg else ""
                             stmts.append(f"now {o_n} is {neg}{cond_s}")
+                elif getattr(lifter, "text_ty_copy_fn", None) and fn == lifter.text_ty_copy_fn and len(zi.ops) >= 3 and isinstance(zi.ops[2], int):
+                    dst_v = _res_val(zi.ops[1], stack)
+                    s_cp = lifter.resolve_string_block(zi.ops[2]) or _decode_sa(zi.ops[2] * scale)
+                    if dst_v and s_cp is not None:
+                        stmts.append(f'now {dst_v} is "{_safe_i7_str(s_cp)}"')
                 elif getattr(lifter, "place_in_scope_fn", None) and fn == lifter.place_in_scope_fn:
                     sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
                     stmts.append(f"place {sc_o} in scope")
@@ -820,6 +831,11 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     v_n = _res_val(zi.ops[3], stack) or ("0" if isinstance(zi.ops[3], tuple) else str(zi.ops[3]))
                     if o_n:
                         stmts.append(f"now the {p_n} of {o_n} is {v_n}")
+                elif getattr(lifter, "text_ty_copy_fn", None) and fn == lifter.text_ty_copy_fn and len(zi.ops) >= 3 and isinstance(zi.ops[2], int):
+                    dst_v = _res_val(zi.ops[1], stack)
+                    s_cp = lifter.resolve_string_block(zi.ops[2]) or _decode_sa(zi.ops[2] * scale)
+                    if dst_v and s_cp is not None:
+                        stmts.append(f'now {dst_v} is "{_safe_i7_str(s_cp)}"')
                 elif getattr(lifter, "place_in_scope_fn", None) and fn == lifter.place_in_scope_fn:
                     sc_o = lifter.resolve_object_name(zi.ops[1]) or ("0" if isinstance(zi.ops[1], tuple) else str(zi.ops[1]))
                     stmts.append(f"place {sc_o} in scope")
@@ -834,8 +850,17 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     stack.append(val_s)
                 elif store_t == 255:
                     sw_aliases[255] = val_s
-                elif store_t is not None and 1 <= store_t <= 15:
-                    local_exprs[store_t] = val_s
+                elif store_t is not None and store_t > 0:
+                    reserved = {
+                        getattr(lifter, "action_var", -1),
+                        getattr(lifter, "actor_var", -1),
+                        getattr(lifter, "player_var", -1),
+                        getattr(lifter, "location_var", -1),
+                        getattr(lifter, "noun_var", -1),
+                        getattr(lifter, "second_var", -1),
+                    } | getattr(lifter, "deadflag_vars", set())
+                    if store_t not in reserved:
+                        local_exprs[store_t] = val_s
 
             def _resolve_tbl_arg(t_arg: Any) -> Any:
                 ram_map = getattr(lifter, "ram_to_table", {})
@@ -961,14 +986,16 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     stmts.append(f"remove {o1} from play")
                 continue
 
-            if op == "loadw" and len(zi.ops) >= 2 and zi.store == 0:
+            if op == "loadw" and len(zi.ops) >= 2 and zi.store is not None:
                 gv_b = getattr(lifter, "gv_base", None)
                 gv_slots = getattr(lifter, "gv_slot_names", {})
-                if zi.ops[1] == ("var", 0) and stack and stack[-1] == "__MSTACK_PARAM__":
+                if zi.store == 0 and zi.ops[1] == ("var", 0) and stack and stack[-1] == "__MSTACK_PARAM__":
                     stack.pop()
                     stack.append("__MSTACK_VAL__")
                 elif gv_b is not None and zi.ops[0] == gv_b and isinstance(zi.ops[1], int) and zi.ops[1] in gv_slots:
-                    stack.append(gv_slots[zi.ops[1]])
+                    _store_val(zi.store, gv_slots[zi.ops[1]])
+                elif zi.store > 0:
+                    local_exprs.pop(zi.store, None)
                 continue
 
             if op == "storew" and len(zi.ops) >= 3:
@@ -982,6 +1009,9 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         verb_g = "increase" if m_inc_g.group(1) == "+" else "decrease"
                         stmts.append(f"{verb_g} {vn_g} by {m_inc_g.group(2)}")
                     else:
+                        vinfo = getattr(lifter, "gv_var_info", {}).get(vn_g)
+                        if vinfo and "truth state" in vinfo[0] and vs_g in ("0", "1"):
+                            vs_g = "true" if vs_g == "1" else "false"
                         stmts.append(f"now {vn_g} is {vs_g}")
                 continue
 
@@ -1179,6 +1209,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     dbg_v = getattr(lifter, "debug_rules_var", None)
                     if dbg_v is not None and isinstance(zi.ops[0], tuple) and zi.ops[0] == ("var", dbg_v):
                         cond_expr = "__DEBUG_RULES_ZERO__"
+                    elif isinstance(zi.ops[0], tuple) and (zi.ops[0][1] - 1) in getattr(lifter, "deadflag_vars", set()):
+                        cond_expr = "not (the story has ended finally)"
+                    elif isinstance(zi.ops[0], tuple) and zi.ops[0][1] in getattr(lifter, "deadflag_vars", set()):
+                        cond_expr = "not (the story has ended)"
                     elif isinstance(zi.ops[0], int):
                         cond_expr = "__DEBUG_RULES_ZERO__" if zi.ops[0] == 0 else "__DEBUG_RULES_FALSE__"
                     else:
@@ -1190,12 +1224,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             if v1.startswith("__TBL_LISTED__:"):
                                 _, tname, ctype, vexpr = v1.split(":", 3)
                                 cond_expr = f"not ({vexpr} is a {ctype} listed in the {tname})"
+                            elif v1.startswith("__BOOL__:"):
+                                cond_expr = f"not ({v1.split(':', 1)[1]})"
                             elif " is " in v1 or " can " in v1:
                                 cond_expr = f"not ({v1})"
                             elif v1.startswith(("the holder of ", "the noun", "the second noun", "the player")):
                                 cond_expr = f"{v1} is nothing"
                             else:
-                                cond_expr = f"{v1} is 0"
+                                gv_i = getattr(lifter, "gv_var_info", {}).get(v1)
+                                cond_expr = f"{v1} is false" if (gv_i and "truth state" in gv_i[0]) else f"{v1} is 0"
 
         return stmts, cond_expr, stack
 
@@ -1305,8 +1342,39 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     cond = cond[5:-1]
                     t_blk, f_blk = f_blk, t_blk
 
+                def _z_bool_leaf(b_pc: Optional[int], stop_pc: Optional[int], steps: int = 0) -> Optional[Tuple[int, int]]:
+                    if b_pc is None or b_pc not in blocks or steps > 2:
+                        return None
+                    bb = blocks[b_pc]
+                    st_l, c_l, stk_l = _lift_block_insts(bb, [])
+                    if st_l:
+                        return None
+                    if c_l == "__DEBUG_RULES_FALSE__" and bb.false_target is not None:
+                        return _z_bool_leaf(bb.false_target, stop_pc, steps + 1)
+                    if c_l == "__DEBUG_RULES_ZERO__" and bb.true_target is not None:
+                        return _z_bool_leaf(bb.true_target, stop_pc, steps + 1)
+                    if bb.true_target is None and bb.false_target is None and bb.succs == [stop_pc]:
+                        if len(bb.insts) <= 2 and bb.insts[0].op == "push" and bb.insts[0].ops in ([0], [1]):
+                            return (bb.insts[0].ops[0], b_pc)
+                    return None
+
+                if cond and merge is not None:
+                    tb_res = _z_bool_leaf(t_blk, merge)
+                    fb_res = _z_bool_leaf(f_blk, merge)
+                    if tb_res is not None and fb_res is not None and tb_res[0] != fb_res[0]:
+                        t_v, f_v = tb_res[0], fb_res[0]
+                        bool_c = cond if t_v == 1 else _negate_simple(cond)
+                        carry_stack = list(out_stack) + [f"__BOOL__:{bool_c}"]
+                        curr = merge
+                        continue
+
+                saved_vis = set(visited_region)
                 then_lines = _lift_region(t_blk, merge if merge is not None else stop, depth + 1) if (t_blk is not None and t_blk != merge and t_blk != stop) else []
+                visited_after_then = set(visited_region)
+                visited_region.clear()
+                visited_region.update(saved_vis)
                 else_lines = _lift_region(f_blk, merge if merge is not None else stop, depth + 1) if (f_blk is not None and f_blk != merge and f_blk != stop) else []
+                visited_region.update(visited_after_then)
 
                 if cond and (then_lines or else_lines):
                     if then_lines and else_lines:

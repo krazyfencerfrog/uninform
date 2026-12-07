@@ -158,6 +158,7 @@ class Inform7CodeGenerator:
             self.model.custom_kinds or self.model.custom_actions or
             self.model.has_rating_property or self.model.player_properties or
             self.model.thing_properties or self.model.either_or_properties or
+            self.model.kind_either_or_properties or
             self.model.variables or self.model.active_flags or
             self.model.scenes or self.model.custom_quips or self.model.directions or
             self.model.custom_say_phrases or self.model.has_exact_verb
@@ -273,13 +274,24 @@ class Inform7CodeGenerator:
                 self.lines.append(f"A thing has a thing called {prop}.")
                 has_decls = True
 
+        # Kind-scoped either-or properties (e.g. "A crypt can be flooded.")
+        for k_owner, k_props in sorted(getattr(self.model, "kind_either_or_properties", {}).items()):
+            for k_prop in k_props:
+                pl_k = k_prop.lower()
+                if pl_k.startswith("not "):
+                    continue
+                art_k = "An" if k_owner[0].lower() in "aeiou" else "A"
+                self.lines.append(f"{art_k} {k_owner.lower()} can be {k_prop}.")
+                has_decls = True
+
         # Custom either-or properties
         antonym_pairs = {"damp": "dry", "wet": "dry", "hot": "cold", "warm": "cold", "full": "empty"}
         eop_set = {p.lower() for p in self.model.either_or_properties}
+        kind_owned_eop = {p.lower() for ps in getattr(self.model, "kind_either_or_properties", {}).values() for p in ps}
         handled_eop: Set[str] = set()
         for prop in self.model.either_or_properties:
             pl = prop.lower()
-            if pl.startswith("not ") or pl in handled_eop:
+            if pl.startswith("not ") or pl in handled_eop or pl in kind_owned_eop:
                 continue
             if pl == "examined":
                 self.lines.append("A thing can be examined or unexamined.")
@@ -597,24 +609,25 @@ class Inform7CodeGenerator:
         for r_name, room in self.model.rooms.items():
             cap_name = _format_name(r_name, is_proper=room.is_proper_named, leading_the=True)
 
-            # Check if room name matches or contains a custom room kind
-            room_kind = "room"
-            for k_name, p_kind in self.model.custom_kinds:
-                if p_kind.lower() in ("room", "labyrinth room") or "room" in p_kind.lower():
-                    if k_name.lower() in r_name.lower():
-                        room_kind = k_name.lower()
-                        break
+            # Check declared room kind first, fallback to name match
+            room_kind = getattr(room, "kind", "room").lower() or "room"
+            if room_kind == "room":
+                for k_name, p_kind in self.model.custom_kinds:
+                    if p_kind.lower() in ("room", "labyrinth room") or "room" in p_kind.lower():
+                        if k_name.lower() in r_name.lower():
+                            room_kind = k_name.lower()
+                            break
 
             # Emit room declaration
-            has_kind_collision = any(kn in r_name.lower() for kn, _ in self.model.custom_kinds)
+            has_kind_collision = any(kn.lower() in r_name.lower() for kn, _ in self.model.custom_kinds)
             is_plural = r_name.lower().endswith(("chambers", "barracks", "quarters", "grounds", "ruins", "gardens", "remains", "depths", "heights"))
+            rk_art = "an" if room_kind[0] in "aeiou" else "a"
+            Rk_Art = "An" if room_kind[0] in "aeiou" else "A"
             if r_name.lower().startswith(("in ", "on ", "at ")) or " with " in r_name.lower() or is_plural:
                 call_target = r_name if room.is_proper_named else (r_name if r_name.lower().startswith("the ") else f"the {r_name}")
-                room_line = f"A room called {call_target} is a room."
+                room_line = f"{Rk_Art} {room_kind} called {call_target} is {rk_art} {room_kind}."
             elif room_kind != "room":
-                Article = "An" if room_kind[0] in "aeiou" else "A"
-                call_target = r_name if room.is_proper_named else f"the {r_name}"
-                room_line = f"{Article} {room_kind} called {call_target} is a room."
+                room_line = f"{cap_name} is {rk_art} {room_kind}."
             elif has_kind_collision:
                 call_target = r_name if room.is_proper_named else (r_name if r_name.lower().startswith("the ") else f"the {r_name}")
                 room_line = f"A room called {call_target} is a room."
@@ -630,6 +643,12 @@ class Inform7CodeGenerator:
                     self.lines.append(f'The description of {cap_name} is "{desc}".')
             else:
                 self.lines.append(room_line)
+            active_r_conds = [
+                c for c in getattr(room, "can_be_conditions", [])
+                if getattr(room, "conditions_state", {}).get(c, False)
+            ]
+            if active_r_conds:
+                self.lines.append(f"It is {' and '.join(active_r_conds)}.")
             if room.printed_name:
                 self.lines.append(f'The printed name of {cap_name} is "{room.printed_name}".')
             if getattr(room, "region", ""):
@@ -915,6 +934,12 @@ class Inform7CodeGenerator:
                 qualities.append("lit")
             if thing.is_edible:
                 qualities.append("edible")
+            if getattr(thing, "is_pushable_between_rooms", False):
+                qualities.append("pushable between rooms")
+            if getattr(thing, "is_switchable", False) and thing.kind != "device":
+                qualities.append("switchable")
+            if getattr(thing, "is_switched_on", False):
+                qualities.append("switched on")
             if thing.is_wearable:
                 qualities.append("wearable")
 
@@ -939,7 +964,9 @@ class Inform7CodeGenerator:
 
             # Custom conditions
             if thing.can_be_conditions:
-                global_eops = {p.lower() for p in self.model.either_or_properties}
+                global_eops = {p.lower() for p in self.model.either_or_properties} | {
+                    p.lower() for ps in getattr(self.model, "kind_either_or_properties", {}).values() for p in ps
+                }
                 subj_ref = _format_name(thing.name, is_proper=thing.is_proper_named, leading_the=True)
                 for cond in thing.can_be_conditions:
                     is_set = thing.conditions_state.get(cond, False)
