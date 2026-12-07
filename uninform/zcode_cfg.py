@@ -734,11 +734,22 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     o_n = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack)
                     if o_n:
                         stmts.append(f"remove {o_n} from play")
+                elif fn == getattr(lifter, "change_player_fn", None):
+                    o_n = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack)
+                    if o_n:
+                        stmts.append(f"now the player is {'yourself' if o_n in ('the player', 'yourself', 'the yourself') else o_n}")
                 elif fn in lifter.adj_setters:
                     o_n = lifter.resolve_object_name(zi.ops[1])
                     if o_n:
-                        neg = "not " if lifter.adj_setter_negated.get(fn, False) else ""
-                        stmts.append(f"now {o_n} is {neg}{lifter.adj_setters[fn]}")
+                        cond_s = lifter.adj_setters[fn]
+                        is_neg = lifter.adj_setter_negated.get(fn, False)
+                        if is_neg and cond_s in ("undescribed", "concealed"):
+                            stmts.append(f"now {o_n} is described")
+                        elif is_neg and cond_s == "fixed in place":
+                            stmts.append(f"now {o_n} is portable")
+                        else:
+                            neg = "not " if is_neg else ""
+                            stmts.append(f"now {o_n} is {neg}{cond_s}")
                 elif getattr(lifter, "place_in_scope_fn", None) and fn == lifter.place_in_scope_fn:
                     sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
                     stmts.append(f"place {sc_o} in scope")

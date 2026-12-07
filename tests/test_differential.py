@@ -524,4 +524,174 @@ Instead of jumping:
     assert "you check your pulse: steady as clockwork." in joined
 
 
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch3_flags_prepositions_room_and_object_containers_and_you_reassignment(tmp_path, fmt):
+    """End-to-end differential & source fidelity test for Batch 3 features:
+    dynamic hidden/unmovable flags, prepositions & reversed nouns, room inside/outside nesting,
+    object containers/supporters/transparency/keys, and 'you' player reassignment.
+    """
+    if NI_BIN is None or I6_BIN is None:
+        pytest.skip("Inform 7 toolchain unavailable")
+    if fmt == "z8" and DFROTZ_BIN is None:
+        pytest.skip("dfrotz interpreter unavailable")
+    if fmt == "glulx" and GLULXE_BIN is None:
+        pytest.skip("glulxe interpreter unavailable")
+
+    source = '''"Batch 3 Fidelity" by "Tester"
+
+The Grand Hall is a room. "A wide stone hall."
+The Coat Closet is inside from the Grand Hall. "A cramped wooden closet."
+The Secret Alcove is inside from the Coat Closet. "A narrow hidden recess."
+The Courtyard is outside from the Grand Hall. "Open air beneath slate clouds."
+
+The marble statue is scenery in the Grand Hall. "Carved in pale stone."
+The iron lever is scenery in the Grand Hall. "Bolted near the archway."
+The heavy anvil is fixed in place in the Courtyard. "A massive smithy anvil."
+The hidden ledger is undescribed in the Coat Closet. "Bound in dark leather."
+
+The wooden booth is an enterable openable open container in the Grand Hall. "A paneled oak booth."
+The velvet cushion is inside the wooden booth. "Soft crimson velvet."
+The glass showcase is a closed openable transparent container in the Grand Hall. "Clear glass walls."
+The crystal prism is inside the glass showcase. "A sharp glass triangle."
+The oak chest is a closed openable lockable locked container in the Coat Closet. "Banded in iron."
+The brass key is in the Courtyard. The brass key unlocks the oak chest.
+The felt tray is a supporter in the Secret Alcove. "Lined with green felt."
+The silver coin is on the felt tray. "Stamped with an owl."
+
+The scholar is a man in the Grand Hall. "A quiet scholar in grey robes."
+The brass monocle is carried by the scholar. "Polished brass rim."
+
+Prying it with is an action applying to two things.
+Understand "pry [something] with [something]" as prying it with.
+Understand "use [something] on [something]" as prying it with (with nouns reversed).
+
+Carry out prying it with:
+\tif the noun is the iron lever and the second noun is the brass key:
+\t\tnow the iron lever is not scenery;
+\t\tnow the heavy anvil is portable;
+\t\tnow the hidden ledger is described;
+\t\tsay "The lever clicks free, and bolts clatter.";
+\totherwise:
+\t\tsay "Nothing yields to that."
+
+Peeking under is an action applying to one thing.
+Understand "peek under [something]" as peeking under.
+
+Instead of peeking under the velvet cushion:
+\tif the player is in the wooden booth:
+\t\tsay "You spot a scratched rune beneath the cushion.";
+\totherwise:
+\t\tsay "Step inside the wooden booth first."
+
+Stashing it behind is an action applying to two things.
+Understand "stash [something] behind [something]" as stashing it behind.
+
+Carry out stashing it behind:
+\tnow the noun is undescribed;
+\tmove the noun to the Grand Hall;
+\tsay "You tuck [the noun] quietly behind [the second noun]."
+
+Becoming the scholar is an action applying to nothing.
+Understand "become scholar" as becoming the scholar.
+
+Carry out becoming the scholar:
+\tnow the player is the scholar;
+\tsay "You now see through the scholar's eyes."
+
+Returning to self is an action applying to nothing.
+Understand "become self" as returning to self.
+
+Carry out returning to self:
+\tnow the player is yourself;
+\tsay "You return to your own body."
+
+Instead of examining the marble statue:
+\tif the player is the scholar:
+\t\tsay "As the scholar, you recognize the ancient runes.";
+\totherwise:
+\t\tsay "Just carved stone to your eyes."
+
+Check examining the heavy anvil:
+\tif the heavy anvil is fixed in place:
+\t\tsay "It looks immovable right now.";
+\totherwise:
+\t\tsay "Its bolts are loose enough to carry."
+'''
+
+    commands = [
+        "look",
+        "x marble statue",
+        "become scholar",
+        "i",
+        "x marble statue",
+        "become self",
+        "peek under velvet cushion",
+        "enter wooden booth",
+        "peek under velvet cushion",
+        "exit",
+        "out",
+        "x heavy anvil",
+        "take anvil",
+        "take brass key",
+        "in",
+        "use brass key on iron lever",
+        "take iron lever",
+        "stash iron lever behind marble statue",
+        "look",
+        "in",
+        "look",
+        "take hidden ledger",
+        "in",
+        "take silver coin",
+        "out",
+        "unlock oak chest with brass key",
+        "open oak chest",
+        "put silver coin in oak chest",
+        "lock oak chest with brass key",
+        "out",
+        "out",
+        "take anvil",
+    ]
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    # Structural I7 source fidelity checks
+    assert "Coat Closet is inside from the Grand Hall." in decomp
+    assert "Secret Alcove is inside from the Coat Closet." in decomp
+    assert "Courtyard is outside from the Grand Hall." in decomp
+    assert "transparent" in decomp
+    assert "undescribed" in decomp
+    assert "matching key of the oak chest is the brass key." in decomp
+    assert "now the iron lever is not scenery" in decomp
+    assert "now the heavy anvil is portable" in decomp
+    assert "now the hidden ledger is described" in decomp
+    assert "now the noun is undescribed" in decomp
+    assert "now the player is the scholar" in decomp
+    assert "now the player is yourself" in decomp
+    assert '(with nouns reversed)' in decomp
+    assert "To run phrase_" not in decomp
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    orig_res = runner.run(orig_story, commands)
+    recomp_res = runner.run(recomp_story, commands)
+
+    o_lines = [ln.strip().lower() for ln in orig_res.raw_output.splitlines() if ln.strip()][5:]
+    r_lines = [ln.strip().lower() for ln in recomp_res.raw_output.splitlines() if ln.strip()][5:]
+    assert o_lines == r_lines, f"Transcript mismatch on {fmt}:\norig={o_lines}\nrecomp={r_lines}"
+    assert "The Brass key" not in recomp_res.raw_output
+    joined = "\n".join(r_lines)
+    assert "a brass monocle" in joined
+    assert "as the scholar, you recognize the ancient runes." in joined
+    assert "you spot a scratched rune beneath the cushion." in joined
+    assert "step inside the wooden booth first." in joined
+    assert "the lever clicks free, and bolts clatter." in joined
+    assert "you unlock the oak chest." in joined
+    assert "taken." in joined
+
+
+
 

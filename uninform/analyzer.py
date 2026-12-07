@@ -542,6 +542,8 @@ class StoryAnalyzer:
                 is_lockable="lockable" in t_obj.attribute_names,
                 is_lit="light" in t_obj.attribute_names,
                 is_scenery="scenery" in t_obj.attribute_names,
+                is_transparent=("transparent" in t_obj.attribute_names and kind == "container"),
+                is_undescribed="concealed" in t_obj.attribute_names,
                 is_wearable="clothing" in t_obj.attribute_names,
                 is_worn="worn" in t_obj.attribute_names,
                 is_edible="edible" in t_obj.attribute_names,
@@ -584,6 +586,13 @@ class StoryAnalyzer:
                 if comp_parent.addr in things_dict:
                     cp_name = things_dict[comp_parent.addr].name
                 thing.part_of = cp_name
+            if "with_key" in t_obj.props_by_name:
+                kw = t_obj.props_by_name["with_key"].words
+                if kw and kw[0] in things_dict:
+                    thing.matching_key = things_dict[kw[0]].name
+                elif kw and kw[0] in self.objects_by_addr:
+                    k_nm = _clean_entity_name(self.objects_by_addr[kw[0]].short_name, kw[0])
+                    thing.matching_key = thing_rename_map.get(k_nm, k_nm)
             if parent_addr in self.objects_by_addr:
                 parent_obj = self.objects_by_addr[parent_addr]
                 parent_name = _clean_entity_name(parent_obj.short_name, parent_addr)
@@ -1611,6 +1620,8 @@ class StoryAnalyzer:
                                 ot.location = cand_l
                             if getattr(ot, "part_of", None) == t_key:
                                 ot.part_of = cand_l
+                            if ot.matching_key == t_key:
+                                ot.matching_key = cand_l
                         for d_o in model.doors.values():
                             if d_o.matching_key == t_key:
                                 d_o.matching_key = cand_l

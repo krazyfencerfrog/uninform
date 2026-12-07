@@ -75,6 +75,8 @@ class Thing:
     is_lockable: bool = False
     is_lit: bool = False
     is_scenery: bool = False
+    is_transparent: bool = False
+    is_undescribed: bool = False
     is_wearable: bool = False
     is_worn: bool = False
     is_edible: bool = False

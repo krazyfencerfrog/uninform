@@ -909,6 +909,8 @@ class Inform7CodeGenerator:
                 qualities.append("fixed in place")
             if thing.is_scenery:
                 qualities.append("scenery")
+            if thing.is_undescribed:
+                qualities.append("undescribed")
             if thing.is_lit:
                 qualities.append("lit")
             if thing.is_edible:
@@ -917,6 +919,8 @@ class Inform7CodeGenerator:
                 qualities.append("wearable")
 
             if thing.kind == "container":
+                if thing.is_transparent:
+                    qualities.append("transparent")
                 if thing.is_openable:
                     qualities.append("openable")
                     if thing.is_open:
@@ -947,6 +951,13 @@ class Inform7CodeGenerator:
                         line += f" {subj_ref} is {cond}."
 
             self.lines.append(line)
+
+            if thing.matching_key:
+                k_th = self.model.things.get(thing.matching_key)
+                k_prop = bool(k_th and k_th.is_proper_named)
+                k_ref = _format_name(thing.matching_key, is_proper=k_prop)
+                t_ref = _format_name(thing.name, is_proper=thing.is_proper_named)
+                self.lines.append(f"The matching key of {t_ref} is {k_ref}.")
 
             clean_name = _format_name(thing.name, is_proper=thing.is_proper_named)
             if thing.description:

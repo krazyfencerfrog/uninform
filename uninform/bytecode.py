@@ -258,6 +258,7 @@ class GlulxLifter:
         self.make_part_addr: Optional[int] = None
         self.remove_from_play_addr: Optional[int] = None
         self.holder_of_addr: Optional[int] = None
+        self.change_player_addr: Optional[int] = None
         self.def_art_addrs: Set[int] = set()
         self.table_row_corr_addr: Optional[int] = None
         self.table_lookup_addr: Optional[int] = None
@@ -526,6 +527,7 @@ class GlulxLifter:
         mp_cnt: Dict[int, int] = {}
         rfp_cnt: Dict[int, int] = {}
         hold_cnt: Dict[int, int] = {}
+        cp_cnt: Dict[int, int] = {}
         for rw in list(getattr(self.story, "rule_routines", {}).values())[:80]:
             insts_rw = self.disassemble_routine(rw, max_instructions=45)
             for idx_rw, ins_rw in enumerate(insts_rw):
@@ -548,14 +550,26 @@ class GlulxLifter:
                     dest_c = ins_rw.operands[2]
                     if fn_c < self.ramstart and ins_rw.operands[1].val >= self.ramstart:
                         if dest_c.mode == 0 and fn_c not in self.adj_helpers:
-                            sub_i = self.disassemble_routine(fn_c, max_instructions=20)
-                            if any(si.name == "callfi" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 16 for si in sub_i):
+                            sub_i = self.disassemble_routine(fn_c, max_instructions=25)
+                            has_rtp4 = any(
+                                si.name == "callfii"
+                                and len(si.operands) >= 3
+                                and si.operands[1].kind == "const"
+                                and si.operands[1].val == 4
+                                and si.operands[2].kind == "local"
+                                for si in sub_i
+                            )
+                            if has_rtp4:
+                                cp_cnt[fn_c] = cp_cnt.get(fn_c, 0) + 1
+                            elif any(si.name == "callfi" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 16 for si in sub_i):
                                 rfp_cnt[fn_c] = rfp_cnt.get(fn_c, 0) + 1
                         elif dest_c.kind == "stack" and idx_rw + 1 < len(insts_rw) and insts_rw[idx_rw + 1].name in ("jeq", "jne"):
                             if fn_c not in self.test_attr_helpers:
                                 hold_cnt[fn_c] = hold_cnt.get(fn_c, 0) + 1
         if mp_cnt:
             self.make_part_addr = max(mp_cnt.items(), key=lambda x: x[1])[0]
+        if cp_cnt:
+            self.change_player_addr = max(cp_cnt.items(), key=lambda x: x[1])[0]
         if rfp_cnt:
             self.remove_from_play_addr = max(rfp_cnt.items(), key=lambda x: x[1])[0]
         if hold_cnt:
@@ -1601,6 +1615,20 @@ class GlulxLifter:
                         action_str = self._format_attribute_action(obj_name, attr_id, is_negated)
                         if action_str and action_str not in statements:
                             statements.append(action_str)
+                elif self.change_player_addr and fn_addr == self.change_player_addr and len(inst.operands) >= 2:
+                    t_op = inst.operands[1]
+                    t_obj = self.story.objects_by_addr.get(t_op.val) if t_op.kind == "const" else None
+                    raw_nm = ((t_obj.short_name or t_obj.hardware_name) if t_obj else "").lower()
+                    if raw_nm in ("yourself", "selfobj", "player"):
+                        stmt = "now the player is yourself"
+                    else:
+                        obj_name = self.resolve_object_name(t_op, heading)
+                        if obj_name:
+                            stmt = f"now the player is {'yourself' if obj_name in ('the player', 'yourself', 'the yourself') else obj_name}"
+                        else:
+                            stmt = None
+                    if stmt and stmt not in statements:
+                        statements.append(stmt)
                 elif self.remove_from_play_addr and fn_addr == self.remove_from_play_addr and len(inst.operands) >= 2:
                     obj_name = self.resolve_object_name(inst.operands[1], heading)
                     if obj_name:
@@ -2311,6 +2339,7 @@ class ZCodeLifter:
         }
         self.set_timed_event_fn: Optional[int] = None
         self.holder_of_fn: Optional[int] = None
+        self.change_player_fn: Optional[int] = None
         self.print_in_caps_fn: Optional[int] = None
         self.clear_connections_fn: Optional[int] = None
         self.custom_rulebooks: Dict[int, str] = {}
@@ -2327,7 +2356,7 @@ class ZCodeLifter:
         ANTONYM_MAP = {}
         STD_PROP_TO_COND = {
             2: ("wearable", "not wearable"),
-            3: ("concealed", "unconcealed"),
+            3: ("undescribed", "described"),
             6: ("edible", "inedible"),
             7: ("enterable", "not enterable"),
             8: ("lit", "unlit"),
@@ -2928,9 +2957,10 @@ class ZCodeLifter:
         if ts_counts:
             self.test_scope_fn = max(ts_counts.items(), key=lambda x: x[1])[0]
 
-        # Discover veneer helpers: mstack_fns, holder_of_fn, holder_of_fns, location_of_fns, write_marked_list_fn, read_gprop_fn, remove_from_play_fns
+        # Discover veneer helpers: mstack_fns, change_player_fn, holder_of_fn, holder_of_fns, location_of_fns, write_marked_list_fn, read_gprop_fn, remove_from_play_fns
         self.mstack_fn: Optional[int] = None
         self.mstack_fns: Set[int] = set()
+        self.change_player_fn: Optional[int] = None
         self.holder_of_fn: Optional[int] = None
         self.holder_of_fns: Set[int] = set()
         self.location_of_fns: Set[int] = set()
@@ -2992,25 +3022,31 @@ class ZCodeLifter:
                                 self.mstack_fn = r_pack
                             self.mstack_fns.add(r_pack)
                             break
-            if oc_bytes and oc_bytes in body_b and self.data[ra] <= 3 and b"\xb2" not in body_b:
+            if oc_bytes and oc_bytes in body_b[:12] and self.change_player_fn is None and self.data[ra] >= 1 and b"\x04\x01" in body_b and b"\x2d\x01" in body_b and b"\x3f\x01" in body_b:
+                self.change_player_fn = r_pack
+            if oc_bytes and oc_bytes in body_b and self.data[ra] <= 3 and b"\xb2" not in body_b and r_pack != self.change_player_fn:
                 if body_b[:2] == b"\xa3\x01":
                     if self.holder_of_fn is None:
                         self.holder_of_fn = r_pack
                     self.holder_of_fns.add(r_pack)
-                elif body_b.count(oc_bytes) == 1 and r_pack not in self.remove_from_play_fns:
+                elif r_pack not in self.remove_from_play_fns:
                     ops_h, _ = _decode_ops_and_callees(ra, max_insts=25)
-                    if "get_parent" in ops_h and "test_attr" in ops_h and "insert_obj" not in ops_h:
+                    if (
+                        "get_parent" in ops_h
+                        and "insert_obj" not in ops_h
+                        and "remove_obj" not in ops_h
+                        and ("test_attr" in ops_h or (b"\x01\x10" in body_b[:24] and oc_bytes in body_b[:12]))
+                    ):
                         if self.holder_of_fn is None:
                             self.holder_of_fn = r_pack
                         self.holder_of_fns.add(r_pack)
-                elif body_b.count(oc_bytes) >= 2 and (
+                if r_pack not in self.holder_of_fns and r_pack not in self.remove_from_play_fns and body_b.count(oc_bytes) >= 2 and (
                     b"\xa3\x01" in body_b
                     or b"\x11\x01\x10" in body_b
                     or b"\x51\x01\x10" in body_b
                     or (body_b[:3] == b"\xe0\x27" + oc_bytes[:1] and body_b.count(oc_bytes) >= 4)
                 ):
-                    if r_pack not in self.holder_of_fns:
-                        self.location_of_fns.add(r_pack)
+                    self.location_of_fns.add(r_pack)
         # Scan 1-argument predicate routines in high memory for visible / linked / unlinked / damning / other / concealing
         for p in range(aligned_start, min(len(self.data) - 24, high_mem + 0x25000), 8):
             if self.data[p] == 1 and self.data[p+1] == 0xe0 and self.data[p+2] == 0x27 and self.data[p+7] == 0x00 and self.data[p+8:p+10] == b"\xa0\x00":
@@ -3400,7 +3436,7 @@ class ZCodeLifter:
         return "to"
 
     def is_declared_attr(self, name: str) -> bool:
-        if name in ("open", "closed", "lit", "unlit", "fixed in place", "portable", "scenery", "locked", "unlocked", "switched on", "switched off", "worn", "wearable", "edible", "enterable", "transparent", "opaque", "visited", "unvisited", "handled"):
+        if name in ("open", "closed", "lit", "unlit", "fixed in place", "portable", "scenery", "undescribed", "described", "concealed", "locked", "unlocked", "switched on", "switched off", "worn", "wearable", "edible", "enterable", "transparent", "opaque", "visited", "unvisited", "handled"):
             return True
         if not self.model:
             return False
@@ -3447,6 +3483,8 @@ class ZCodeLifter:
                     }
                     if c.lower() in known_kinds:
                         return None
+                if c.lower() in ("yourself", "selfobj"):
+                    return "yourself"
                 if self.model and hasattr(self.model, "rooms") and c in self.model.rooms:
                     return c
                 if self.model and hasattr(self.model, "things") and c in self.model.things:
@@ -3469,6 +3507,7 @@ class ZCodeLifter:
             if name in ("absent", "workflag", "workflag2", "mentioned", "mark_as_room", "mark_as_thing", "proper", "remove_proper", "privately_named", "pluralname", "ambigpluralname", "door", "container", "supporter"):
                 return None
             attr_map = {
+                "concealed": "undescribed",
                 "clothing": "wearable",
                 "open": "open",
                 "openable": "openable",
@@ -5817,13 +5856,27 @@ class ZCodeLifter:
                         curr = next_pc
                         continue
 
+                if isinstance(op1, int) and op1 == self.change_player_fn:
+                    obj_name = self.resolve_object_name(op2)
+                    if obj_name:
+                        emit_stmt(f"now the player is {'yourself' if obj_name in ('the player', 'yourself', 'the yourself') else obj_name}")
+                        curr = next_pc
+                        continue
+
                 if isinstance(op1, int) and op1 in self.adj_setters:
                     cond = self.adj_setters[op1]
                     if self.is_declared_attr(cond):
                         obj_name = self.resolve_object_name(op2)
                         if obj_name:
                             is_neg = self.adj_setter_negated.get(op1, False)
-                            state_str = "ruined" if (is_neg and cond == "whole" and heading.startswith("To ")) else (f"not {cond}" if is_neg else cond)
+                            if is_neg and cond in ("undescribed", "concealed"):
+                                state_str = "described"
+                            elif is_neg and cond == "fixed in place":
+                                state_str = "portable"
+                            elif is_neg and cond == "whole" and heading.startswith("To "):
+                                state_str = "ruined"
+                            else:
+                                state_str = f"not {cond}" if is_neg else cond
                             emit_stmt(f"now {obj_name} is {state_str}")
                             curr = next_pc
                             continue
