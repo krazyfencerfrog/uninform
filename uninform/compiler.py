@@ -4,6 +4,7 @@ Inform 7 toolchain compiler interface.
 Compiles Inform 7 source text into playable story packages (.ulx for Glulx, .z8 for Z-machine).
 """
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,6 +15,31 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_NI_BIN = REPO_ROOT / "toolchain/lib/x86_64-linux-gnu/inform7-ide/retrospective/6M62/ni"
 DEFAULT_INTERNAL_DIR = REPO_ROOT / "toolchain/share/inform7-ide/retrospective/6M62/Internal"
 DEFAULT_INFORM6_BIN = REPO_ROOT / "toolchain/lib/x86_64-linux-gnu/inform7-ide/inform6"
+
+
+def resolve_toolchain_paths(
+    ni_bin: Optional[Path] = None,
+    internal_dir: Optional[Path] = None,
+    inform6_bin: Optional[Path] = None,
+) -> tuple[Optional[Path], Path, Optional[Path]]:
+    """Resolve Inform 7 (ni), Internal directory, and Inform 6 compiler paths."""
+    env_ni = os.environ.get("UNINFORM_NI_BIN")
+    env_internal = os.environ.get("UNINFORM_INTERNAL_DIR")
+    env_i6 = os.environ.get("UNINFORM_INFORM6_BIN")
+
+    ni = ni_bin or (Path(env_ni) if env_ni else DEFAULT_NI_BIN)
+    if not ni.is_file():
+        sys_ni = shutil.which("ni")
+        ni = Path(sys_ni) if sys_ni else None
+
+    internal = internal_dir or (Path(env_internal) if env_internal else DEFAULT_INTERNAL_DIR)
+
+    i6 = inform6_bin or (Path(env_i6) if env_i6 else DEFAULT_INFORM6_BIN)
+    if not i6.is_file():
+        sys_i6 = shutil.which("inform6")
+        i6 = Path(sys_i6) if sys_i6 else None
+
+    return ni, internal, i6
 
 
 class CompilerError(Exception):
@@ -30,23 +56,11 @@ def compile_source(
     inform6_bin: Optional[Path] = None
 ) -> Path:
     """Compile Inform 7 source text into a Glulx (.ulx) or Z-code (.z8) story file."""
-    ni = ni_bin or DEFAULT_NI_BIN
-    internal = internal_dir or DEFAULT_INTERNAL_DIR
-    i6 = inform6_bin or DEFAULT_INFORM6_BIN
-
-    if not ni.is_file():
-        sys_ni = shutil.which("ni")
-        if sys_ni:
-            ni = Path(sys_ni)
-        else:
-            raise CompilerError(f"Inform 7 compiler 'ni' not found at {ni}")
-
-    if not i6.is_file():
-        sys_i6 = shutil.which("inform6")
-        if sys_i6:
-            i6 = Path(sys_i6)
-        else:
-            raise CompilerError(f"Inform 6 compiler not found at {i6}")
+    ni, internal, i6 = resolve_toolchain_paths(ni_bin, internal_dir, inform6_bin)
+    if ni is None:
+        raise CompilerError(f"Inform 7 compiler 'ni' not found at {ni_bin or DEFAULT_NI_BIN} or on PATH")
+    if i6 is None:
+        raise CompilerError(f"Inform 6 compiler not found at {inform6_bin or DEFAULT_INFORM6_BIN} or on PATH")
 
     if not build_dir:
         base_dir = Path(tempfile.mkdtemp(prefix="i7_build_"))
@@ -77,7 +91,7 @@ def compile_source(
     if target_format.lower() in ("z8", "zcode"):
         ni_args.insert(1, "-format=z8")
 
-    ni_res = subprocess.run(ni_args, capture_output=True, text=True, errors="replace")
+    ni_res = subprocess.run(ni_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if ni_res.returncode != 0:
         err = ni_res.stderr or ni_res.stdout
         raise CompilerError(f"ni compilation failed:\n{err}")
@@ -90,18 +104,24 @@ def compile_source(
     if target_format.lower() in ("z8", "zcode"):
         output_file = b_dir / "output.z8"
         i6_args = [str(i6), "-v8", "-w", str(auto_inf), str(output_file)]
-        i6_res = subprocess.run(i6_args, capture_output=True, text=True, errors="replace")
+        i6_res = subprocess.run(i6_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if i6_res.returncode != 0 and "exceeds version-8 limit" in (i6_res.stderr + i6_res.stdout):
             # Story exceeds the 512KB Z8 architectural limit; recompile to Glulx
             output_file = b_dir / "output.ulx"
-            ni_args = [str(ni), "-internal", str(internal), "-project", str(proj_dir)]
-            subprocess.run(ni_args, capture_output=True, text=True, errors="replace")
+            ni_args = [
+                str(ni),
+                "-internal", str(internal),
+                "-external", str(ext_dir),
+                "-transient", str(trans_dir),
+                "-project", str(proj_dir),
+            ]
+            subprocess.run(ni_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
             i6_args = [str(i6), "-G", "-w", str(auto_inf), str(output_file)]
-            i6_res = subprocess.run(i6_args, capture_output=True, text=True, errors="replace")
+            i6_res = subprocess.run(i6_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
     else:
         output_file = b_dir / "output.ulx"
         i6_args = [str(i6), "-G", "-w", str(auto_inf), str(output_file)]
-        i6_res = subprocess.run(i6_args, capture_output=True, text=True, errors="replace")
+        i6_res = subprocess.run(i6_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if i6_res.returncode != 0:
         err = i6_res.stderr or i6_res.stdout
         raise CompilerError(f"inform6 compilation failed:\n{err}")

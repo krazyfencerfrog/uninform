@@ -7,6 +7,7 @@ analysis comparing original story packages against recompiled story packages.
 """
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import re
 import shutil
@@ -18,6 +19,27 @@ from uninform.solver import Walkthrough
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_GLULXE = REPO_ROOT / "toolchain/bin/glulxe"
 DEFAULT_DFROTZ = REPO_ROOT / "toolchain/bin/dfrotz"
+
+
+def resolve_interpreter_paths(
+    glulxe_path: Optional[Path] = None,
+    dfrotz_path: Optional[Path] = None,
+) -> Tuple[Optional[Path], Optional[Path]]:
+    """Resolve Glulxe and Dumb Frotz binary paths from args, env, bundled toolchain, or PATH."""
+    env_glulxe = os.environ.get("UNINFORM_GLULXE")
+    env_dfrotz = os.environ.get("UNINFORM_DFROTZ")
+
+    glulxe = glulxe_path or (Path(env_glulxe) if env_glulxe else DEFAULT_GLULXE)
+    if not glulxe.is_file():
+        sys_glulxe = shutil.which("glulxe")
+        glulxe = Path(sys_glulxe) if sys_glulxe else None
+
+    dfrotz = dfrotz_path or (Path(env_dfrotz) if env_dfrotz else DEFAULT_DFROTZ)
+    if not dfrotz.is_file():
+        sys_dfrotz = shutil.which("dfrotz") or shutil.which("frotz")
+        dfrotz = Path(sys_dfrotz) if sys_dfrotz else None
+
+    return glulxe, dfrotz
 
 
 @dataclass
@@ -72,18 +94,9 @@ class GameRunner:
     """Executes story files using glulxe or dfrotz and captures transcripts."""
 
     def __init__(self, glulxe_path: Optional[Path] = None, dfrotz_path: Optional[Path] = None):
-        self.glulxe = glulxe_path or DEFAULT_GLULXE
-        self.dfrotz = dfrotz_path or DEFAULT_DFROTZ
-
-        if not self.glulxe.is_file():
-            sys_glulxe = shutil.which("glulxe")
-            if sys_glulxe:
-                self.glulxe = Path(sys_glulxe)
-
-        if not self.dfrotz.is_file():
-            sys_dfrotz = shutil.which("dfrotz") or shutil.which("frotz")
-            if sys_dfrotz:
-                self.dfrotz = Path(sys_dfrotz)
+        resolved_glulxe, resolved_dfrotz = resolve_interpreter_paths(glulxe_path, dfrotz_path)
+        self.glulxe = resolved_glulxe or glulxe_path or DEFAULT_GLULXE
+        self.dfrotz = resolved_dfrotz or dfrotz_path or DEFAULT_DFROTZ
 
     def run(self, story_path: Path, commands: List[str], timeout: int = 15) -> GameTranscript:
         """Run a list of commands against a story file and parse the transcript."""
@@ -123,6 +136,7 @@ class GameRunner:
                 input=input_data,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=timeout,
                 errors="replace"
             )
