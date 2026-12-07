@@ -117,6 +117,7 @@ class Room:
 class Player:
     start_location: str = ""  # room or container name
     inventory: List[Thing] = field(default_factory=list)
+    carrying_capacity: Optional[int] = None
 
 
 @dataclass

@@ -252,11 +252,15 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
             bc_addr = struct.unpack(">H", pbytes)[0]
             if bc_addr == 0:
                 return ("", 0)
-            if bc_addr < parser.high_mem and bc_addr + 4 <= len(data) and struct.unpack(">H", data[bc_addr:bc_addr+2])[0] == 0x23:
-                sptr = struct.unpack(">H", data[bc_addr+2:bc_addr+4])[0]
-                s_addr = sptr * scale
-                s_dec, _ = parser.decode_zstring(s_addr)
-                return (s_dec, s_addr) if s_dec else ("", 0)
+            if bc_addr < parser.high_mem and bc_addr + 4 <= len(data):
+                tag_bc = struct.unpack(">H", data[bc_addr:bc_addr+2])[0]
+                if tag_bc == 0x23:
+                    sptr = struct.unpack(">H", data[bc_addr+2:bc_addr+4])[0]
+                    s_addr = sptr * scale
+                    s_dec, _ = parser.decode_zstring(s_addr)
+                    return (s_dec, s_addr) if s_dec else ("", 0)
+                if tag_bc == 0x61:
+                    return ("", 0)
             p_addr = bc_addr * scale
             if parser.high_mem <= p_addr < len(data):
                 # Z-routines always start with local count byte 0x00..0x0f; byte < 0x04 starts Z-string with leading space.

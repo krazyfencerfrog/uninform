@@ -175,6 +175,9 @@ class Inform7CodeGenerator:
                 loc = self.model.player.start_location
                 is_prop = loc in self.model.rooms and self.model.rooms[loc].is_proper_named
                 self.lines.append(f"The player is in {_format_name(loc, is_proper=is_prop)}.")
+            if getattr(self.model.player, "carrying_capacity", None) is not None:
+                self.lines.append(f"The carrying capacity of the player is {self.model.player.carrying_capacity}.")
+            if self.model.player.start_location or getattr(self.model.player, "carrying_capacity", None) is not None:
                 self.lines.append("")
 
         # 3. Doors
@@ -271,16 +274,29 @@ class Inform7CodeGenerator:
                 has_decls = True
 
         # Custom either-or properties
+        antonym_pairs = {"damp": "dry", "wet": "dry", "hot": "cold", "warm": "cold", "full": "empty"}
+        eop_set = {p.lower() for p in self.model.either_or_properties}
+        handled_eop: Set[str] = set()
         for prop in self.model.either_or_properties:
-            if prop.lower() == "examined":
+            pl = prop.lower()
+            if pl.startswith("not ") or pl in handled_eop:
+                continue
+            if pl == "examined":
                 self.lines.append("A thing can be examined or unexamined.")
-            elif prop.lower() == "solved":
+            elif pl == "solved":
                 self.lines.append("A thing can be solved or unsolved.")
-            elif prop.lower() == "active":
+            elif pl == "active":
                 self.lines.append("A thing can be active.")
                 self.lines.append("A room can be active or inactive.")
+            elif pl in antonym_pairs and antonym_pairs[pl] in eop_set:
+                opp = antonym_pairs[pl]
+                self.lines.append(f"A thing can be {prop} or {opp}.")
+                handled_eop.add(opp)
+            elif any(pos in eop_set and neg == pl for pos, neg in antonym_pairs.items()):
+                continue
             else:
                 self.lines.append(f"A thing can be {prop}.")
+            handled_eop.add(pl)
             has_decls = True
 
         # Custom relations detected in rule headings

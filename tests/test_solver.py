@@ -229,6 +229,84 @@ def test_solver_dict_words_two_noun_timed_event_and_numeric_var():
     assert "examine copper pipe" not in exp_cmds
 
 
+def test_solver_every_turn_numeric_win_dialogue_and_room_fallback():
+    """Verify Every turn terminal rules, numeric decrement comparisons, player carrying capacity, and dialogue goals."""
+    model = WorldModel(
+        rooms={
+            "Atrium": Room(name="Atrium", exits={"west": "Archive"}),
+            "Archive": Room(name="Archive", exits={"east": "Atrium"}),
+        },
+        things={
+            "brass cell": Thing(name="brass cell", location="Atrium"),
+            "control console": Thing(name="control console", location="Archive", is_fixed_in_place=True),
+            "archivist": Thing(name="archivist", kind="person", location="Archive", is_fixed_in_place=True),
+        },
+        player=Player(start_location="Atrium", carrying_capacity=1),
+        variables=[("charge", "number", "2")],
+        rules=[
+            Rule(
+                heading="Instead of inserting the brass cell into the control console",
+                multiline_body=[
+                    "remove the brass cell from play;",
+                    "decrease charge by 1;",
+                    "now the console is powered;",
+                ],
+            ),
+            Rule(
+                heading="Instead of touching the control console when the console is powered",
+                code_actions=["decrease charge by 1"],
+            ),
+            Rule(
+                heading="Every turn when the console is powered",
+                multiline_body=[
+                    "if charge is 0:",
+                    '\tend the story finally saying "Reactor online!".',
+                ],
+                end_story=True,
+                end_story_finally=True,
+                end_story_saying="Reactor online!",
+            ),
+            Rule(
+                heading='Instead of answering the archivist that "aurora" in the presence of the archivist',
+                code_actions=['say "Confirmed."'],
+            ),
+        ],
+    )
+
+    solver = Inform7Solver(model)
+    assert solver.carrying_capacity == 1
+
+    minimal = solver.find_all_walkthroughs(mode="minimal")
+    assert minimal
+    cmds = minimal[0].commands
+    assert "take brass cell" in cmds
+    assert "west" in cmds
+    assert "insert brass cell into control console" in cmds
+    assert "touch control console" in cmds
+
+    dialogue = solver.find_all_walkthroughs(mode="dialogue")
+    assert dialogue
+    d_cmds = dialogue[0].commands
+    assert "west" in d_cmds
+    assert "say aurora" in d_cmds
+
+    # Single-room story with no win rule should fall back cleanly to Room Exploration Tour
+    single_room = WorldModel(
+        rooms={"Shed": Room(name="Shed")},
+        things={
+            "cot": Thing(name="cot", location="Shed", is_enterable=True),
+            "wrench": Thing(name="wrench", location="Shed"),
+        },
+        player=Player(start_location="Shed"),
+    )
+    single_walks = Inform7Solver(single_room).find_all_walkthroughs(mode="minimal")
+    assert single_walks
+    assert single_walks[0].goal_type == "exploration"
+    assert "enter cot" in single_walks[0].commands
+    assert "take wrench" in single_walks[0].commands
+
+
+
 
 
 

@@ -2350,33 +2350,38 @@ class ZCodeLifter:
             top_tl, cnt_tl = max(tl_c.items(), key=lambda x: x[1])
             if cnt_tl >= 3:
                 self.table_lookup_fn = top_tl
-        # Discover para-break 0-arg helper (8f <fn> right before da 0f <print_str_fn>)
+        # Discover para-break 0-arg helper (8f <fn> before print / print_paddr / print_str_fn)
         self.para_helper_fn: Optional[int] = None
-        if self.print_str_fn:
-            ph_c: Dict[int, int] = {}
-            ps_hi = (self.print_str_fn >> 8) & 0xff
-            ps_lo = self.print_str_fn & 0xff
-            for _, addr_r in getattr(self.story, "rule_routines", {}).items():
-                if not (high_mem <= addr_r < len(self.data) - 10):
-                    continue
-                sl_r = self.data[addr_r:min(addr_r + 220, len(self.data))]
-                for i_r in range(len(sl_r) - 7):
-                    if sl_r[i_r] == 0x8f and sl_r[i_r+3] in (0xda, 0xf9) and sl_r[i_r+5] == ps_hi and sl_r[i_r+6] == ps_lo:
+        ph_c: Dict[int, int] = {}
+        ps_hi = ((self.print_str_fn >> 8) & 0xff) if self.print_str_fn else None
+        ps_lo = (self.print_str_fn & 0xff) if self.print_str_fn else None
+        for _, addr_r in getattr(self.story, "rule_routines", {}).items():
+            if not (high_mem <= addr_r < len(self.data) - 10):
+                continue
+            sl_r = self.data[addr_r:min(addr_r + 220, len(self.data))]
+            for i_r in range(len(sl_r) - 7):
+                if sl_r[i_r] == 0x8f:
+                    nxt_b = sl_r[i_r+3]
+                    matches_print = nxt_b in (0xb2, 0x8d) or (
+                        ps_hi is not None and nxt_b in (0xda, 0xf9) and sl_r[i_r+5] == ps_hi and sl_r[i_r+6] == ps_lo
+                    )
+                    if matches_print:
                         fn_ph = (sl_r[i_r+1] << 8) | sl_r[i_r+2]
                         if high_mem <= fn_ph * self.scale < len(self.data):
                             ph_c[fn_ph] = ph_c.get(fn_ph, 0) + 1
-            if ph_c:
-                top_ph, cnt_ph = max(ph_c.items(), key=lambda x: x[1])
-                if cnt_ph >= 3:
-                    self.para_helper_fn = top_ph
+        if ph_c:
+            top_ph, cnt_ph = max(ph_c.items(), key=lambda x: x[1])
+            if cnt_ph >= 2:
+                self.para_helper_fn = top_ph
 
         if ste_c:
             top_st, cnt_st = max(ste_c.items(), key=lambda x: x[1])
             if cnt_st >= 2:
                 self.set_timed_event_fn = top_st
 
-        # Discover Z-code MoveObject helper (call_vn [fn, obj, dest] whose target routine executes insert_obj)
+        # Discover Z-code MoveObject helper(s) (call_vn [fn, obj, dest] whose target executes insert_obj)
         self.move_obj_fn: Optional[int] = None
+        self.move_obj_fns: Set[int] = set()
         mov_c: Dict[int, int] = {}
         world_oids = {o.obj_index for o in getattr(self.story, "objects", []) if o.obj_index > 15}
         for _, addr_r in getattr(self.story, "rule_routines", {}).items():
@@ -2384,7 +2389,7 @@ class ZCodeLifter:
                 continue
             sl_r = self.data[addr_r:min(addr_r + 250, len(self.data))]
             for i_r in range(len(sl_r) - 6):
-                if sl_r[i_r] == 0xf9 and sl_r[i_r+1] in (0x17, 0x15, 0x11):
+                if sl_r[i_r] == 0xf9 and sl_r[i_r+1] in (0x17, 0x15, 0x11, 0x1b):
                     fn_m = (sl_r[i_r+2] << 8) | sl_r[i_r+3]
                     if fn_m in (self.print_str_fn, self.db_rule_fn, getattr(self, "place_in_scope_fn", None), getattr(self, "set_timed_event_fn", None)):
                         continue
@@ -2396,9 +2401,25 @@ class ZCodeLifter:
                         if has_ins or has_rem_clr:
                             mov_c[fn_m] = mov_c.get(fn_m, 0) + 1
         if mov_c:
+            self.move_obj_fns = set(mov_c.keys())
             self.move_obj_fn = max(mov_c.items(), key=lambda x: x[1])[0]
+            # Second pass: catch thin wrapper helpers (e.g. GiveObject / CarryObject) that call move_obj_fns
+            for _, addr_r in getattr(self.story, "rule_routines", {}).items():
+                if not (high_mem <= addr_r < len(self.data) - 12):
+                    continue
+                sl_r = self.data[addr_r:min(addr_r + 250, len(self.data))]
+                for i_r in range(len(sl_r) - 6):
+                    if sl_r[i_r] == 0xf9 and sl_r[i_r+1] in (0x17, 0x15, 0x11, 0x1b):
+                        fn_m = (sl_r[i_r+2] << 8) | sl_r[i_r+3]
+                        if fn_m in self.move_obj_fns or fn_m in (self.print_str_fn, self.db_rule_fn, getattr(self, "place_in_scope_fn", None), getattr(self, "set_timed_event_fn", None)):
+                            continue
+                        m_addr = fn_m * self.scale
+                        if high_mem <= m_addr < len(self.data) - 10 and self.data[m_addr] <= 8:
+                            m_body = self.data[m_addr + 1 : min(m_addr + 220, len(self.data))]
+                            if any(mv.to_bytes(2, "big") in m_body for mv in self.move_obj_fns):
+                                self.move_obj_fns.add(fn_m)
 
-        # Discover Global_Vars base and slot -> model variable names from rule headings 'when <var> is <N>'
+        # Discover Global_Vars base and slot -> model variable names from rule headings or storew ops
         self.gv_base: Optional[int] = None
         self.gv_slot_names: Dict[int, str] = {}
         var_names_m = [v[0] for v in getattr(self.model, "variables", []) if isinstance(v, tuple) and v] if self.model else []
@@ -2417,10 +2438,27 @@ class ZCodeLifter:
                             if gv_cand == self.gv_base:
                                 self.gv_slot_names[slot_c] = vn_m
                             break
+        if self.gv_base is None:
+            gv_base_counts: Dict[int, int] = {}
+            gv_slots_seen: Dict[int, Set[int]] = {}
+            for _, addr_gv in getattr(self.story, "rule_routines", {}).items():
+                if not (high_mem <= addr_gv < len(self.data) - 15):
+                    continue
+                sl_gv = self.data[addr_gv:min(addr_gv + 220, len(self.data))]
+                for i_g in range(len(sl_gv) - 6):
+                    if sl_gv[i_g] == 0xe1 and sl_gv[i_g+1] in (0x17, 0x1b, 0x1f):
+                        gv_cand = (sl_gv[i_g+2] << 8) | sl_gv[i_g+3]
+                        slot_c = sl_gv[i_g+4]
+                        if 0x100 <= gv_cand < high_mem and 8 <= slot_c < 200:
+                            gv_base_counts[gv_cand] = gv_base_counts.get(gv_cand, 0) + 1
+                            gv_slots_seen.setdefault(gv_cand, set()).add(slot_c)
+            if gv_base_counts:
+                self.gv_base = max(gv_base_counts.items(), key=lambda x: x[1])[0]
+                for s_c in gv_slots_seen.get(self.gv_base, ()):
+                    self.gv_slot_names.setdefault(s_c, f"gvar_{s_c}")
 
         # 2. TryAction discovery (5-argument call_vn2 passing dynamic player/actor global)
         try_counts: Dict[int, int] = {}
-        call5_counts: Dict[int, int] = {}
         actor_globals = {self.player_var, self.actor_var}
         for h, addr in getattr(self.story, "rule_routines", {}).items():
             if addr < high_mem or addr >= len(self.data) - 15:
@@ -2430,15 +2468,10 @@ class ZCodeLifter:
                     t1 = self.data[p+1]
                     if (t1 >> 6) & 3 == 0:  # large constant routine
                         fn = (self.data[p+3] << 8) | self.data[p+4]
-                        call5_counts[fn] = call5_counts.get(fn, 0) + 1
                         if self.data[p] == 0xfa and (t1 & 0x3c) == 0x18 and self.data[p+5] in (0, 1) and self.data[p+6] in actor_globals:
                             try_counts[fn] = try_counts.get(fn, 0) + 1
         if try_counts:
             self.try_action_addr = max(try_counts.items(), key=lambda x: x[1])[0]
-        elif call5_counts:
-            top_fn, count = max(call5_counts.items(), key=lambda x: x[1])
-            if count >= 2:
-                self.try_action_addr = top_fn
 
         # 2b. Discover compiler-generated relation wrapper routines (Rel_Assert, Rel_Deassert, Rel_Test)
         self.rel_assert_fns: Dict[int, str] = {}
@@ -4990,7 +5023,7 @@ class ZCodeLifter:
 
                 # 1. MoveObject call (5-arg call_vn2 or 3-arg call_vn)
                 is_mv5 = len(ops) == 5 and ops[3] == 0 and ops[4] == 0 and ops[0] != self.try_action_addr
-                is_mv3 = len(ops) == 3 and getattr(self, "move_obj_fn", None) and ops[0] == self.move_obj_fn
+                is_mv3 = len(ops) == 3 and ops[0] in getattr(self, "move_obj_fns", set())
                 if is_mv5 or is_mv3:
                     if ops[1] in (('var', 60), ('var', 44), ('var', self.player_var), 60, 44):
                         dest_name = self.resolve_object_name(ops[2])
@@ -5629,10 +5662,12 @@ class ZCodeLifter:
         while len(statements) > 1 and statements[0] in ("rule fails", "rule succeeds") and any(s not in ("rule fails", "rule succeeds") for s in statements[1:]):
             statements = statements[1:]
 
-        # Basic-block CFG & post-dominator pass for early-build routines, timed events, property text routines, or fallback stubs
+        # Basic-block CFG & post-dominator pass for early-build routines, timed events, Global_Vars, move helpers, text props, or fallback stubs
         is_text_prop = heading.endswith(("_p10", "_p14", "_p21"))
         has_timed_ev = bool(self.set_timed_event_fn and self.set_timed_event_fn.to_bytes(2, "big") in data[rw:r_end])
-        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or is_text_prop or (not statements and not cond_rule):
+        has_gv_op = bool(getattr(self, "gv_base", None) and self.gv_base.to_bytes(2, "big") in data[rw:r_end])
+        has_move_fn = any(fn_m.to_bytes(2, "big") in data[rw:r_end] for fn_m in getattr(self, "move_obj_fns", ()))
+        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or is_text_prop or (not statements and not cond_rule):
             try:
                 from uninform.zcode_cfg import lift_routine_via_cfg
                 cfg_start = (rw + 1) if body_start_pc <= rw else body_start_pc
@@ -5644,41 +5679,31 @@ class ZCodeLifter:
                     lin_ow = sum(1 for l in statements if "otherwise:" in l)
                     cfg_if = sum(1 for l in cfg_lines if l.lstrip().startswith("if "))
                     lin_if = sum(1 for l in statements if l.lstrip().startswith("if "))
+                    has_richer_cfg = any(
+                        tok in lc
+                        for lc in cfg_lines
+                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ")
+                    )
                     if (
                         (self.scale == 4)
                         or (not statements)
                         or (cfg_ow > lin_ow)
                         or (cfg_if > lin_if and len(cfg_lines) >= len(statements))
                         or (cfg_if >= lin_if and len(cfg_lines) > len(statements))
-                        or any("triggers in " in lc or "run phrase_" in lc for lc in cfg_lines)
+                        or has_richer_cfg
                         or (is_text_prop and len(cfg_lines) > len(statements))
                     ):
                         if is_text_prop:
-                            say_chunks = [
-                                s_c[5:-1]
-                                for s_c in cfg_lines
-                                if s_c.startswith('say "') and s_c.endswith('"')
-                            ]
-                            if say_chunks and all(
-                                (s_c.startswith('say "') and s_c.endswith('"')) or s_c in ("stop the action", "continue the action", "rule succeeds", "rule fails")
-                                for s_c in cfg_lines
-                            ):
-                                merged_text = ""
-                                for sc in say_chunks:
-                                    if not sc:
-                                        continue
-                                    if not merged_text or sc[0] in ".,;:!?)[]" or merged_text.endswith((" ", "[", "\n")):
-                                        merged_text += sc
-                                    else:
-                                        merged_text += " " + sc
-                                if merged_text:
-                                    return LiftedRule(
-                                        heading=heading,
-                                        body_text=merged_text,
-                                        end_story=end_story,
-                                        end_story_saying=end_story_saying,
-                                        end_story_finally=end_story_finally,
-                                    )
+                            from uninform.zcode_cfg import fold_inline_say
+                            folded_txt = fold_inline_say(cfg_lines)
+                            if folded_txt:
+                                return LiftedRule(
+                                    heading=heading,
+                                    body_text=folded_txt,
+                                    end_story=end_story,
+                                    end_story_saying=end_story_saying,
+                                    end_story_finally=end_story_finally,
+                                )
                         out_cfg = []
                         for idx_c, s_c in enumerate(cfg_lines):
                             if s_c.rstrip().endswith((":", ";", ".")):
