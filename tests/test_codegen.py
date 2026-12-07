@@ -280,3 +280,34 @@ def test_duplicate_dpm_rule_deduplicated():
     assert dpm[0].is_unlikely is True
 
 
+def test_codegen_transparent_undescribed_and_container_matching_key():
+    from uninform.codegen import decompile_to_source
+    from uninform.model import WorldModel, Room, Thing, Player
+
+    model = WorldModel(
+        rooms={"Hall": Room(name="Hall")},
+        things={
+            "display case": Thing(
+                name="display case",
+                kind="container",
+                location="Hall",
+                is_transparent=True,
+                is_openable=True,
+                is_open=False,
+                is_lockable=True,
+                is_locked=True,
+                matching_key="silver key",
+            ),
+            "silver key": Thing(name="silver key", location="Hall"),
+            "secret note": Thing(name="secret note", location="Hall", is_undescribed=True),
+        },
+        player=Player(start_location="Hall"),
+    )
+    src = decompile_to_source(model)
+    assert "transparent" in src
+    assert "The matching key of the display case is the silver key." in src
+    assert "The Secret note is in the Hall. It is undescribed." in src
+    assert "The Silver key is" not in src or "matching key of the display case is The Silver key" not in src
+
+
+

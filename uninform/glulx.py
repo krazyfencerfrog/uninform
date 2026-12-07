@@ -896,6 +896,7 @@ class GlulxParser:
                         if line_ptr + 3 > len(self.data):
                             break
                         act = struct.unpack(">H", self.data[line_ptr:line_ptr+2])[0]
+                        flags = self.data[line_ptr + 2]
                         tok_ptr = line_ptr + 3
                         tokens = []
                         cond_room = None
@@ -962,7 +963,8 @@ class GlulxParser:
                                 is_custom_phrase = (vnum == 37 and tokens == ["ah"]) or (cond_room is not None)
                                 is_custom_act = not is_standard and ((act >= 78) or ("_" in raw_act_name))
                                 if is_custom_phrase or is_custom_act or (is_custom_v and not is_standard):
-                                    grammar_directives.append((phrase, target_action, cond_room))
+                                    rev_cond = "(with nouns reversed)" if (flags & 1) else cond_room
+                                    grammar_directives.append((phrase, target_action, rev_cond))
 
             # 4b. Extract Understand object synonyms from post-kind dict_words in Glulx objects
             KIND_MARKERS_G = {

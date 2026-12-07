@@ -378,6 +378,17 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     n_turns = max(0, args[1].val - 1)
                     stmts.append(f"event_{args[0].val:x} triggers in {n_turns} turns from now")
                     continue
+                if fn_a == getattr(lifter, "change_player_addr", None) and args:
+                    t_op = args[0]
+                    t_obj = lifter.story.objects_by_addr.get(t_op.val) if t_op.kind == "const" else None
+                    raw_nm = ((t_obj.short_name or t_obj.hardware_name) if t_obj else "").lower()
+                    if raw_nm in ("yourself", "selfobj", "player"):
+                        stmts.append("now the player is yourself")
+                    else:
+                        r_n = _res_obj(t_op)
+                        if r_n:
+                            stmts.append(f"now the player is {'yourself' if r_n in ('the player', 'yourself', 'the yourself') else r_n}")
+                    continue
                 if fn_a == getattr(lifter, "remove_from_play_addr", None) and args:
                     r_n = _res_obj(args[0])
                     if r_n:
