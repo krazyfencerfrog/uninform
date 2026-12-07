@@ -352,6 +352,17 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         if act_s:
                             stmts.append(act_s)
                     continue
+                if fn_a in getattr(lifter, "def_art_addrs", ()) and args:
+                    o_n = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
+                    if o_n:
+                        stmts.append(f'say "[{o_n}]"')
+                    continue
+                if fn_a == getattr(lifter, "wear_object_addr", None) and len(args) >= 2:
+                    o_w = _res_obj(args[0])
+                    a_w = _res_obj(args[1]) or "the player"
+                    if o_w:
+                        stmts.append(f"now {o_w} is worn by {a_w}")
+                    continue
                 if fn_a == getattr(lifter, "move_object_addr", None) and len(args) >= 2 and hasattr(lifter, "_format_move_action"):
                     ms = lifter._format_move_action(args[0], args[1], heading)
                     if ms:
@@ -362,6 +373,10 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     w_n = _res_obj(args[1])
                     if p_n and w_n:
                         stmts.append(f"now {p_n} is part of {w_n}")
+                    continue
+                if fn_a == getattr(lifter, "set_timed_event_addr", None) and len(args) >= 2 and args[0].kind == "const" and args[1].kind == "const":
+                    n_turns = max(0, args[1].val - 1)
+                    stmts.append(f"event_{args[0].val:x} triggers in {n_turns} turns from now")
                     continue
                 if fn_a == getattr(lifter, "remove_from_play_addr", None) and args:
                     r_n = _res_obj(args[0])
@@ -508,6 +523,18 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                             cond = f"the player {'carries' if nm == 'jeq' else 'does not carry'} {held_o}"
                             continue
                     cond = f"{lhs} {sym} {rhs}"
+            elif nm == "return" and inst.operands:
+                op_r = inst.operands[0]
+                if (
+                    op_r.kind == "const"
+                    and op_r.val == 0
+                    and heading.strip().lower().startswith("instead ")
+                    and "continue the action" not in stmts
+                    and not any("end the story" in s for s in stmts)
+                    and not any(ik.name == "jle" for ik in blk.insts)
+                    and (stmts or blk.start_addr > entry)
+                ):
+                    stmts.append("continue the action")
 
         return stmts, cond
 

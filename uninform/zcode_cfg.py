@@ -46,7 +46,7 @@ def fold_inline_say(s_lines: List[str]) -> Optional[str]:
                 sub_ln = s_lines[idx_s][1:]
                 if sub_ln.startswith('say "') and sub_ln.endswith('"'):
                     then_s = _append_say_chunk(then_s, sub_ln[5:-1])
-                elif sub_ln not in ("stop the action", "continue the action", "rule succeeds", "rule fails"):
+                else:
                     return None
                 idx_s += 1
             else_s = ""
@@ -56,7 +56,7 @@ def fold_inline_say(s_lines: List[str]) -> Optional[str]:
                     sub_ln = s_lines[idx_s][1:]
                     if sub_ln.startswith('say "') and sub_ln.endswith('"'):
                         else_s = _append_say_chunk(else_s, sub_ln[5:-1])
-                    elif sub_ln not in ("stop the action", "continue the action", "rule succeeds", "rule fails"):
+                    else:
                         return None
                     idx_s += 1
             if not then_s or "[if " in then_s or "[if " in else_s:
@@ -659,6 +659,20 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     stmts.append("stop the action")
                 continue
 
+            if op == "rfalse":
+                if (
+                    heading.strip().lower().startswith("instead ")
+                    and "continue the action" not in stmts
+                    and not any("end the story" in s for s in stmts)
+                    and not any(
+                        zi_k.op == "jg" and zi_k.ops and zi_k.ops[0] == ("var", getattr(lifter, "debug_rules_var", -1))
+                        for zi_k in blk.insts
+                    )
+                    and (stmts or blk.start > start_pc)
+                ):
+                    stmts.append("continue the action")
+                continue
+
             if op == "quit":
                 stmts.append("stop game abruptly")
                 continue
@@ -674,7 +688,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         elif not h_low_rb.startswith(("instead", "before", "after", "check", "carry out", "report")):
                             stmts.append("rule succeeds")
                 elif getattr(lifter, "rulebook_fails_fn", None) and fn == lifter.rulebook_fails_fn:
-                    stmts.append("rule fails")
+                    if not heading.strip().lower().startswith("instead "):
+                        stmts.append("rule fails")
                 elif getattr(lifter, "para_helper_fn", None) and fn == lifter.para_helper_fn:
                     pass
                 elif lifter.place_in_scope_fn and fn == lifter.place_in_scope_fn:
@@ -760,8 +775,17 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     else:
                         stmts.append(f"try {act_n}")
                 elif getattr(lifter, "set_timed_event_fn", None) and fn == lifter.set_timed_event_fn and len(zi.ops) >= 3 and isinstance(zi.ops[1], int):
-                    t_s = str(zi.ops[2]) if isinstance(zi.ops[2], int) else (_res_val(zi.ops[2], stack) or str(zi.ops[2]))
+                    if isinstance(zi.ops[2], int):
+                        t_s = str(max(0, zi.ops[2] - 1))
+                    else:
+                        t_s = _res_val(zi.ops[2], stack) or str(zi.ops[2])
                     stmts.append(f"event_{zi.ops[1]:x} triggers in {t_s} turns from now")
+                elif fn in getattr(lifter, "wear_obj_fns", ()) and len(zi.ops) >= 3:
+                    o1 = lifter.resolve_object_name(zi.ops[1]) or (None if isinstance(zi.ops[1], int) else _res_val(zi.ops[1], stack))
+                    o2 = lifter.resolve_object_name(zi.ops[2]) or (None if isinstance(zi.ops[2], int) else _res_val(zi.ops[2], stack))
+                    if o1:
+                        actor_s = "the player" if not o2 or o2 in ("the player", "yourself") else o2
+                        stmts.append(f"now {o1} is worn by {actor_s}")
                 elif (fn == getattr(lifter, "move_obj_fn", None) or fn in getattr(lifter, "move_obj_fns", ())) and len(zi.ops) >= 3:
                     o1 = lifter.resolve_object_name(zi.ops[1]) or (None if isinstance(zi.ops[1], int) else _res_val(zi.ops[1], stack))
                     o2 = lifter.resolve_object_name(zi.ops[2]) or (None if isinstance(zi.ops[2], int) else _res_val(zi.ops[2], stack))

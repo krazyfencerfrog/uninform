@@ -536,7 +536,8 @@ def test_zcode_timed_event_and_global_var_storew_lifting():
     lifter.gv_slot_names = {1: "stage count"}
 
     lines = lift_routine_via_cfg(lifter, "Instead of pulling lever", r_addr + 1, p)
-    assert f"event_{ev_addr // 8:x} triggers in 3 turns from now" in lines
+    # Inform 7 SetTimedEvent passes N+1 (raw constant 3 => 2 turns from now)
+    assert f"event_{ev_addr // 8:x} triggers in 2 turns from now" in lines
     assert "now stage count is 7" in lines
 
 

@@ -254,12 +254,15 @@ class GlulxLifter:
         self.ramstart = story.ramstart
 
         self.move_object_addr: Optional[int] = None
+        self.wear_object_addr: Optional[int] = None
         self.make_part_addr: Optional[int] = None
         self.remove_from_play_addr: Optional[int] = None
         self.holder_of_addr: Optional[int] = None
+        self.def_art_addrs: Set[int] = set()
         self.table_row_corr_addr: Optional[int] = None
         self.table_lookup_addr: Optional[int] = None
         self.text_ty_say_addr: Optional[int] = None
+        self.set_timed_event_addr: Optional[int] = None
         self.ram_to_table: Dict[int, Any] = {
             t.ram_address: t for t in getattr(model, "tables", []) if getattr(t, "ram_address", None)
         }
@@ -608,6 +611,47 @@ class GlulxLifter:
             if say_cnt:
                 self.text_ty_say_addr = max(say_cnt.items(), key=lambda x: x[1])[0]
 
+        # 8d. Discover SetTimedEvent (callfiii [fn, ev_routine, turns, 0, 0]) in Glulx ROM
+        ste_g: Dict[int, int] = {}
+        for rw in list(getattr(self.story, "rule_routines", {}).values()):
+            for ins_rw in self.disassemble_routine(rw, max_instructions=70):
+                if ins_rw.name == "callfiii" and len(ins_rw.operands) >= 5:
+                    fn_c = ins_rw.operands[0].val
+                    ev_op, t_op, z_op, d_op = ins_rw.operands[1], ins_rw.operands[2], ins_rw.operands[3], ins_rw.operands[4]
+                    if (
+                        fn_c < self.ramstart
+                        and ev_op.kind == "const"
+                        and 0x100 <= ev_op.val < self.ramstart - 4
+                        and ev_op.val != rw
+                        and self.data[ev_op.val] in (0xc0, 0xc1)
+                        and t_op.kind == "const"
+                        and 1 <= t_op.val <= 200
+                        and z_op.kind == "const"
+                        and z_op.val == 0
+                        and d_op.mode == 0
+                    ):
+                        ste_g[fn_c] = ste_g.get(fn_c, 0) + 1
+        if ste_g:
+            self.set_timed_event_addr = max(ste_g.items(), key=lambda x: x[1])[0]
+
+        # 8e. Discover WearObject (callfii passing actor, inner MoveObject + worn=0x16) and DefArt (aloadbit 0x24)
+        for rw in list(getattr(self.story, "rule_routines", {}).values()):
+            for ins_rw in self.disassemble_routine(rw, max_instructions=70):
+                if ins_rw.name == "callfii" and len(ins_rw.operands) >= 4:
+                    fn_c = ins_rw.operands[0].val
+                    if fn_c < self.ramstart and fn_c not in (self.move_object_addr, self.make_part_addr, self.db_rule_addr, self.set_either_or_addr):
+                        sub_i = self.disassemble_routine(fn_c, max_instructions=30)
+                        has_mv = self.move_object_addr and any(si.operands and si.operands[0].val == self.move_object_addr for si in sub_i)
+                        has_worn = any(any(op.kind == "const" and op.val == 0x16 for op in si.operands) for si in sub_i)
+                        if has_mv and has_worn:
+                            self.wear_object_addr = fn_c
+                elif ins_rw.name == "callfi" and len(ins_rw.operands) >= 3:
+                    fn_c = ins_rw.operands[0].val
+                    if fn_c < self.ramstart and fn_c not in self.def_art_addrs and fn_c not in self.adj_helpers and fn_c not in self.test_attr_helpers:
+                        sub_i = self.disassemble_routine(fn_c, max_instructions=25)
+                        if any(si.name == "aloadbit" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 0x24 for si in sub_i):
+                            self.def_art_addrs.add(fn_c)
+
         # 9. Discover Variable Table, Offsets, Quips, and Dispatchers
         rule_headings = []
         if getattr(self.story, "rule_strings", None):
@@ -954,7 +998,7 @@ class GlulxLifter:
 
         if call5_counts:
             top_fn, count = max(call5_counts.items(), key=lambda x: x[1])
-            if count >= 2:
+            if count >= 1:
                 self.try_action_addr = top_fn
 
     def _get_action_preposition(self, act_name: str) -> str:
@@ -1273,10 +1317,18 @@ class GlulxLifter:
         end_story = False
         simulated_stack: List[GlulxOperand] = []
         last_return_val: Optional[int] = None
+        same_say_line = False
 
         i = 0
         while i < len(body_insts):
             inst = body_insts[i]
+
+            if inst.name == "streamchar" and inst.operands and inst.operands[0].kind == "const" and inst.operands[0].val == 10:
+                if body_texts and same_say_line:
+                    body_texts[-1] = body_texts[-1].strip()
+                same_say_line = False
+                i += 1
+                continue
 
             if heading.startswith("Does the player mean"):
                 for op in inst.operands:
@@ -1402,10 +1454,15 @@ class GlulxLifter:
             elif inst.name == "streamstr":
                 str_ptr = inst.operands[0].val
                 if str_ptr in self.story.all_strings:
-                    s = self.story.all_strings[str_ptr].strip()
+                    raw_s = self.story.all_strings[str_ptr]
+                    s = raw_s.strip()
                     if s and len(s) >= 1 and not s.startswith(("[", "Instead", "After", "Before", "Check", "Rule")):
-                        clean_s = s.replace('"', "'")
-                        body_texts.append(clean_s)
+                        clean_s = raw_s.replace('"', "'") if same_say_line or raw_s.endswith(" ") else s.replace('"', "'")
+                        if same_say_line and body_texts:
+                            body_texts[-1] = body_texts[-1] + clean_s.lstrip() if clean_s in (".", "!", "?", ",") else body_texts[-1] + clean_s
+                        else:
+                            body_texts.append(clean_s)
+                        same_say_line = True
 
             # 5. Calls: callfi and call
             elif inst.name in ("callfi", "call"):
@@ -1524,6 +1581,16 @@ class GlulxLifter:
                             clean_s = s.replace('"', "'")
                             body_texts.append(clean_s)
 
+                elif fn_addr in self.def_art_addrs and len(inst.operands) >= 2:
+                    o_art = self.resolve_object_name(inst.operands[1], heading)
+                    if o_art:
+                        tok_art = f"[{o_art}]"
+                        if same_say_line and body_texts:
+                            body_texts[-1] = body_texts[-1] + tok_art
+                        else:
+                            body_texts.append(tok_art)
+                        same_say_line = True
+
                 # Adjective helper call
                 dest_op = inst.operands[-1] if inst.operands else None
                 if fn_addr in self.adj_helpers and len(inst.operands) >= 2 and (dest_op and dest_op.mode == 0):
@@ -1562,6 +1629,15 @@ class GlulxLifter:
                     qname = self.quip_to_name.get(arg1.val)
                     if qname:
                         stmt = f"now {qname} is available"
+                        if stmt not in statements:
+                            statements.append(stmt)
+
+                # WearObject(obj, actor)
+                elif self.wear_object_addr and fn_addr == self.wear_object_addr:
+                    o_w = self.resolve_object_name(arg1, heading)
+                    a_w = self.resolve_object_name(arg2, heading) or "the player"
+                    if o_w:
+                        stmt = f"now {o_w} is worn by {a_w}"
                         if stmt not in statements:
                             statements.append(stmt)
 
@@ -1612,6 +1688,12 @@ class GlulxLifter:
                         action_str = self._format_attribute_action(obj_name, arg2.val, is_neg)
                         if action_str and action_str not in statements:
                             statements.append(action_str)
+
+                elif self.set_timed_event_addr and fn_addr == self.set_timed_event_addr and arg1.kind == "const" and arg2.kind == "const":
+                    n_turns = max(0, arg2.val - 1)
+                    stmt = f"event_{arg1.val:x} triggers in {n_turns} turns from now"
+                    if stmt not in statements:
+                        statements.append(stmt)
 
             # 8. Add and Sub: score variable or RAM variables
             elif inst.name in ("add", "sub"):
@@ -1699,6 +1781,8 @@ class GlulxLifter:
             # 9. Return instruction
             elif inst.name == "return":
                 last_return_val = inst.operands[0].val if inst.operands else 0
+                if (statements or body_texts or end_story) and i + 1 < len(body_insts):
+                    break
 
             i += 1
 
@@ -1788,6 +1872,8 @@ class GlulxLifter:
         if (statements or body_texts) and last_return_val in (1, 2):
             if heading.startswith("Before") and "stop the action" not in statements:
                 statements.append("stop the action")
+        elif (statements or body_texts) and last_return_val == 0 and heading.startswith("Instead") and "continue the action" not in statements:
+            statements.append("continue the action")
         elif not statements and not body_texts:
             if heading.startswith("Does the player mean"):
                 if last_return_val in (1, 2):
@@ -2504,13 +2590,19 @@ class ZCodeLifter:
         rb_delta = max(1, 16 // self.scale)  # 2 for v8 (scale=8), 4 for v5 (scale=4)
         for fn_rb, cnt_rb in sorted(c1n_rtrue.items(), key=lambda x: -x[1])[:12]:
             if cnt_rb >= 1 and c1n_rtrue.get(fn_rb + rb_delta, 0) >= 1:
-                self.rulebook_fails_fn = fn_rb
-                self.rulebook_succeeds_fn = fn_rb + rb_delta
-                break
-            if cnt_rb >= 1 and c1n_rtrue.get(fn_rb - rb_delta, 0) >= 1:
-                self.rulebook_fails_fn = fn_rb - rb_delta
-                self.rulebook_succeeds_fn = fn_rb
-                break
+                a_lo, a_hi = fn_rb, fn_rb + rb_delta
+            elif cnt_rb >= 1 and c1n_rtrue.get(fn_rb - rb_delta, 0) >= 1:
+                a_lo, a_hi = fn_rb - rb_delta, fn_rb
+            else:
+                continue
+            b_lo = self.data[a_lo * self.scale : a_lo * self.scale + 16]
+            b_hi = self.data[a_hi * self.scale : a_hi * self.scale + 16]
+            # RulebookSucceeds passes RS_SUCCEEDS (1); RulebookFails passes RS_FAILS (2)
+            if (len(b_lo) > 6 and b_lo[5] == 1) or (len(b_hi) > 6 and b_hi[5] == 2):
+                self.rulebook_succeeds_fn, self.rulebook_fails_fn = a_lo, a_hi
+            else:
+                self.rulebook_fails_fn, self.rulebook_succeeds_fn = a_lo, a_hi
+            break
         if self.rulebook_succeeds_fn:
             self.rulebook_succeeds_fns.add(self.rulebook_succeeds_fn)
 
@@ -2638,10 +2730,12 @@ class ZCodeLifter:
             if cnt_st >= 2:
                 self.set_timed_event_fn = top_st
 
-        # Discover Z-code MoveObject helper(s) (call_vn [fn, obj, dest] whose target executes insert_obj)
+        # Discover Z-code MoveObject / WearObject helper(s)
         self.move_obj_fn: Optional[int] = None
         self.move_obj_fns: Set[int] = set()
+        self.wear_obj_fns: Set[int] = set()
         mov_c: Dict[int, int] = {}
+        wear_c: Dict[int, int] = {}
         world_oids = {o.obj_index for o in getattr(self.story, "objects", []) if o.obj_index > 15}
         from uninform.zcode_cfg import decode_z_inst
 
@@ -2702,13 +2796,35 @@ class ZCodeLifter:
                 if "insert_obj" in m_ops:
                     mov_c[fn_m] = mov_c.get(fn_m, 0) + 1
             elif _is_move_or_part_fn(fn_m):
-                mov_c[fn_m] = mov_c.get(fn_m, 0) + 1
+                pc_w = fn_m * self.scale + 1
+                is_wear = False
+                writes_comp = False
+                for _ in range(35):
+                    zi_w = decode_z_inst(self, pc_w)
+                    if not zi_w:
+                        break
+                    if zi_w.op == "set_attr" and len(zi_w.ops) >= 2 and zi_w.ops[1] == 22:
+                        is_wear = True
+                    elif zi_w.op in ("call_vn", "call_2n") and len(zi_w.ops) >= 3 and isinstance(zi_w.ops[0], int):
+                        if zi_w.ops[2] == 22:
+                            c_ops_w, _ = _decode_ops_and_callees(zi_w.ops[0] * self.scale, max_insts=20)
+                            if "set_attr" in c_ops_w and "clear_attr" not in c_ops_w:
+                                is_wear = True
+                        elif len(zi_w.ops) >= 4 and zi_w.ops[2] == 8:
+                            writes_comp = True
+                    pc_w = zi_w.next_pc
+                if is_wear and not writes_comp:
+                    wear_c[fn_m] = wear_c.get(fn_m, 0) + 1
+                else:
+                    mov_c[fn_m] = mov_c.get(fn_m, 0) + 1
+        if wear_c:
+            self.wear_obj_fns = set(wear_c.keys())
         if mov_c:
-            self.move_obj_fns = set(mov_c.keys())
-            self.move_obj_fn = max(mov_c.items(), key=lambda x: x[1])[0]
+            self.move_obj_fns = set(mov_c.keys()) - self.wear_obj_fns
+            self.move_obj_fn = max(self.move_obj_fns, key=lambda k: mov_c[k])
             # Second pass: catch thin 2-arg wrapper helpers (e.g. GiveObject / CarryObject) that call move_obj_fns
             for fn_m, from_vn2 in all_move_cands:
-                if from_vn2 or fn_m in self.move_obj_fns or fn_m in skip_fns:
+                if from_vn2 or fn_m in self.move_obj_fns or fn_m in self.wear_obj_fns or fn_m in skip_fns:
                     continue
                 m_addr = fn_m * self.scale
                 if high_mem <= m_addr < len(self.data) - 10 and self.data[m_addr] <= 6:
@@ -5312,7 +5428,10 @@ class ZCodeLifter:
 
                 # Timed event scheduling (call_vn set_timed_event_fn, ev_packed, turns[, 0])
                 if b0 == 0xf9 and self.set_timed_event_fn and len(ops) >= 3 and ops[0] == self.set_timed_event_fn and isinstance(ops[1], int):
-                    t_str = str(ops[2]) if isinstance(ops[2], int) else (self.resolve_var_name(ops[2][1]) or "1")
+                    if isinstance(ops[2], int):
+                        t_str = str(max(0, ops[2] - 1))
+                    else:
+                        t_str = self.resolve_var_name(ops[2][1]) or "1"
                     emit_stmt(f"event_{ops[1]:x} triggers in {t_str} turns from now")
                     curr = next_pc
                     continue
@@ -5408,7 +5527,14 @@ class ZCodeLifter:
                         ops.append(('var', data[p_ops]))
                         p_ops += 1
 
-                # 1. MoveObject call (5-arg call_vn2 or 3-arg call_vn)
+                # 1. MoveObject / WearObject call (5-arg call_vn2 or 3-arg call_vn)
+                if len(ops) == 3 and ops[0] in getattr(self, "wear_obj_fns", set()):
+                    o_w = self.resolve_object_name(ops[1])
+                    a_w = self.resolve_object_name(ops[2]) or "the player"
+                    if o_w:
+                        emit_stmt(f"now {o_w} is worn by {a_w}")
+                        curr = next_pc
+                        continue
                 is_mv5 = len(ops) == 5 and ops[3] == 0 and ops[4] == 0 and ops[0] != self.try_action_addr
                 is_mv3 = len(ops) == 3 and ops[0] in getattr(self, "move_obj_fns", set())
                 if is_mv5 or is_mv3:
@@ -5435,7 +5561,10 @@ class ZCodeLifter:
 
                 # 1a. SetTimedEvent call (call_vn fn, ev_packed, turns[, 0])
                 if self.set_timed_event_fn and len(ops) >= 3 and ops[0] == self.set_timed_event_fn and isinstance(ops[1], int):
-                    t_str = str(ops[2]) if isinstance(ops[2], int) else (self.resolve_var_name(ops[2][1]) or "1")
+                    if isinstance(ops[2], int):
+                        t_str = str(max(0, ops[2] - 1))
+                    else:
+                        t_str = self.resolve_var_name(ops[2][1]) or "1"
                     emit_stmt(f"event_{ops[1]:x} triggers in {t_str} turns from now")
                     curr = next_pc
                     continue
@@ -6082,7 +6211,7 @@ class ZCodeLifter:
         is_text_prop = heading.endswith(("_p10", "_p14", "_p21"))
         has_timed_ev = bool(self.set_timed_event_fn and self.set_timed_event_fn.to_bytes(2, "big") in data[rw:r_end])
         has_gv_op = bool(getattr(self, "gv_base", None) and self.gv_base.to_bytes(2, "big") in data[rw:r_end])
-        has_move_fn = any(fn_m.to_bytes(2, "big") in data[rw:r_end] for fn_m in (getattr(self, "move_obj_fns", set()) | ({self.move_obj_fn} if self.move_obj_fn else set())))
+        has_move_fn = any(fn_m.to_bytes(2, "big") in data[rw:r_end] for fn_m in (getattr(self, "move_obj_fns", set()) | getattr(self, "wear_obj_fns", set()) | ({self.move_obj_fn} if self.move_obj_fn else set())))
         has_cfg_helper = any(
             fn_h.to_bytes(2, "big") in data[rw:r_end]
             for fn_h in (
@@ -6095,7 +6224,12 @@ class ZCodeLifter:
             )
         )
         has_sw_255 = (b"\x2d\xff" in data[rw:r_end] or b"\x0d\xff" in data[rw:r_end] or b"\xcd\x9f\xff" in data[rw:r_end])
-        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or (not statements and not cond_rule):
+        has_instead_cont = (
+            heading.strip().lower().startswith("instead ")
+            and (cond_rule is not None or any(l.lstrip().startswith("if ") for l in statements))
+            and b"\xb1" in data[rw:r_end]
+        )
+        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or (not statements and not cond_rule):
             try:
                 from uninform.zcode_cfg import lift_routine_via_cfg
                 cfg_start = (rw + 1) if body_start_pc <= rw else body_start_pc
@@ -6110,7 +6244,7 @@ class ZCodeLifter:
                     has_richer_cfg = any(
                         tok in lc
                         for lc in cfg_lines
-                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]")
+                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action")
                     )
                     if (
                         (self.scale == 4)

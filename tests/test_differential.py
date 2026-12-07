@@ -320,3 +320,196 @@ After jumping:
         assert o_lines == r_lines, f"Transcript mismatch on {fmt} for {seq}:\norig={o_lines}\nrecomp={r_lines}"
 
 
+@pytest.mark.skipif(not NI_BIN or not I6_BIN or not DFROTZ_BIN or not GLULXE_BIN, reason="Inform 7 / dfrotz / glulxe toolchain missing")
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch2_parts_timers_truncation_inventory_and_self_actions(tmp_path, fmt):
+    """Verify source fidelity and differential parity for part actions, timers, 9-char truncation, inventory limits/wear, and self actions."""
+    import re
+
+    src = '''
+"Clockwork Dome" by "SynthTester"
+
+Chapter 1 - Settings and Geography
+
+The carrying capacity of the player is 2.
+The time of day is 8:55 AM.
+
+The Observatory is a room. "Brass instruments gleam under a glass dome."
+The Mezzanine is up from the Observatory. "A narrow iron walkway."
+
+The brass telescope stand is a supporter in the Observatory. It is fixed in place.
+The brass focusing knob is part of the brass telescope stand.
+The red release button is part of the brass telescope stand.
+
+The spectrometer is in the Observatory. Understand "astrograph" or "refractometer" as the spectrometer.
+The spectrometry manual is in the Observatory.
+The chronometer box is a closed openable container in the Observatory.
+The chronometer dial is part of the chronometer box.
+The microscope is in the Observatory.
+The microscopic slide is on the brass telescope stand.
+
+The velvet cloak is wearable in the Observatory.
+The silver medallion is wearable in the Observatory.
+
+Photographing is an action applying to one thing.
+Understand "photograph [something]" or "recalibrate [something]" as photographing.
+Carry out photographing:
+\tsay "You photograph [the noun].".
+
+Chapter 2 - Parts, Timers, Inventory, and Self Actions
+
+Instead of turning the brass focusing knob:
+\tsay "You turn the focusing knob and hear gears click.";
+\tthe shutter opens in 2 turns from now.
+
+At the time when the shutter opens:
+\tsay "Heavy skylight slats slide open above the Observatory!";
+\tnow the velvet cloak is carried by the player.
+
+At 8:59 AM:
+\tsay "The observatory clock chimes one minute before nine.".
+
+Instead of pushing the red release button:
+\tif the brass focusing knob is part of the brass telescope stand:
+\t\tnow the microscopic slide is in the Mezzanine;
+\t\tsay "A spring launches the microscopic slide upward!".
+
+Before climbing the brass telescope stand:
+\tsay "Wait - focus it first." instead.
+
+Instead of touching the chronometer dial:
+\tsay "The chronometer dial ticks smoothly.".
+
+Instead of examining the spectrometer:
+\tsay "Lenses glint inside the spectrometer."
+
+Instead of examining the spectrometry manual:
+\tsay "Pages list wavelength offsets."
+
+Instead of taking inventory when the player carries the velvet cloak:
+\tsay "You adjust the velvet cloak on your shoulders.";
+\tcontinue the action.
+
+After wearing the silver medallion:
+\tnow the velvet cloak is worn by the player;
+\tsay "Both clasp together cleanly.".
+
+Instead of examining the player:
+\tsay "Dusty coat, keen eyes, hands full of brass."
+
+Instead of pushing the player:
+\tsay "You brace your boots on the tiled floor."
+
+Instead of touching:
+\tif the noun is the player:
+\t\tsay "You check your pulse: steady as clockwork.";
+\totherwise:
+\t\tcontinue the action.
+
+Instead of jumping:
+\ttry examining the player.
+'''
+
+    orig_bin = compile_source(src, target_format=fmt, build_dir=tmp_path / f"orig_{fmt}")
+    data = orig_bin.read_bytes()
+    model = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp_src = decompile_to_source(model)
+
+    # 1. Verify structural source fidelity across all 5 elements
+    assert "The time of day is 8:55 AM." in decomp_src
+    assert "The carrying capacity of the player is 2." in decomp_src
+
+    assert "The Brass focusing knob is part of the brass telescope stand." in decomp_src
+    assert "The Red release button is part of the brass telescope stand." in decomp_src
+    assert "The Chronometer dial is part of the chronometer box." in decomp_src
+    assert "Instead of turning the brass focusing knob:" in decomp_src
+    assert "Instead of pushing the red release button:" in decomp_src
+    assert "Before climbing the brass telescope stand:" in decomp_src
+    assert "Instead of touching the chronometer dial" in decomp_src
+
+    assert "triggers in 2 turns from now." in decomp_src
+    assert "At the time when event_" in decomp_src
+    assert "At 8:59 AM:" in decomp_src
+
+    assert "The Spectrometer is in the Observatory." in decomp_src
+    assert "The Spectrometry manual is in the Observatory." in decomp_src
+    assert "Instead of examining the spectrometer" in decomp_src
+    assert "Instead of examining the spectrometry manual" in decomp_src
+    assert 'Understand "photograph [something]"' in decomp_src or 'Understand "photograp [something]"' in decomp_src
+    assert '"astrograp"' in decomp_src and '"refractom"' in decomp_src
+    assert 'say "You photograph [the noun]."' in decomp_src
+
+    assert "Instead of taking inventory when the player carries the velvet cloak:" in decomp_src
+    assert "continue the action" in decomp_src
+    assert "now the velvet cloak is worn by the player" in decomp_src
+
+    assert "Instead of examining the player" in decomp_src
+    assert "Instead of pushing the player" in decomp_src
+    assert "if the noun is the player:" in decomp_src
+    assert "try examining the player" in decomp_src
+
+    # 2. Verify clean recompilation
+    recomp_bin = compile_source(decomp_src, target_format=fmt, build_dir=tmp_path / f"recomp_{fmt}")
+
+    # 3. Verify differential runtime output across all 5 elements
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+
+    def _run_norm(path: Path, cmds: list[str]) -> list[str]:
+        res = runner.run(path, cmds)
+        out = []
+        for ln in res.raw_output.splitlines():
+            s = ln.strip()
+            if not s or "Inform 7 build" in s or "Interpreter" in s or "Serial number" in s or "Release " in s or "Cheap Glk" in s:
+                continue
+            if fmt == "z8":
+                s = re.sub(r"\s+0/\d+$", "", ln).strip()
+            if s.lstrip(">") in ("Clockwork Dome", "An Interactive Fiction by SynthTester", "Untitled", "An Interactive Fiction by Anonymous"):
+                continue
+            out.append(s.lower())
+        return out
+
+    cmds = [
+        "look",
+        "examine spectrometer",
+        "examine astrograph",
+        "examine spectrometry manual",
+        "touch chronometer dial",
+        "photograph microscope",
+        "recalibrate microscopic slide",
+        "climb brass telescope stand",
+        "turn brass focusing knob",
+        "wait",
+        "wait",
+        "inventory",
+        "wear medallion",
+        "take microscope",
+        "take spectrometry manual",
+        "take chronometer box",
+        "take off velvet cloak",
+        "inventory",
+        "touch microscope",
+        "push red release button",
+        "up",
+        "look",
+        "examine myself",
+        "push myself",
+        "touch myself",
+        "jump",
+        "quit",
+    ]
+    o_lines = _run_norm(orig_bin, cmds)
+    r_lines = _run_norm(recomp_bin, cmds)
+    assert o_lines == r_lines, f"Transcript mismatch on {fmt}:\norig={o_lines}\nrecomp={r_lines}"
+    joined = "\n".join(r_lines)
+    assert "lenses glint inside the spectrometer." in joined
+    assert "pages list wavelength offsets." in joined
+    assert "the chronometer dial ticks smoothly." in joined
+    assert "heavy skylight slats slide open above the observatory!" in joined
+    assert "the observatory clock chimes one minute before nine." in joined
+    assert "you're carrying too many things already." in joined
+    assert "you adjust the velvet cloak on your shoulders." in joined
+    assert "you brace your boots on the tiled floor." in joined
+    assert "you check your pulse: steady as clockwork." in joined
+
+
+
