@@ -382,9 +382,17 @@ class Inform7CodeGenerator:
             has_decls = True
 
         # Custom regions
+        reg_decl_map = {}
+        room_names_low = {r.lower() for r in self.model.rooms}
         for reg in self.model.regions:
-            reg_decl = f"{reg}-region" if reg.lower() in ("great", "haunted", "stinky", "old", "enclosed", "main", "dark", "empty", "open", "closed") or reg.lower() in {r.lower() for r in self.model.rooms} else reg
+            reg_decl = f"{reg}-region" if reg.lower() in ("great", "haunted", "stinky", "old", "enclosed", "main", "dark", "empty", "open", "closed") or reg.lower() in room_names_low else reg
+            reg_decl_map[reg] = reg_decl
             self.lines.append(f"{reg_decl} is a region.")
+            has_decls = True
+        for child_reg, parent_reg in getattr(self.model, "region_parents", {}).items():
+            c_decl = reg_decl_map.get(child_reg, child_reg)
+            p_decl = reg_decl_map.get(parent_reg, parent_reg)
+            self.lines.append(f"{c_decl} is in {p_decl}.")
             has_decls = True
 
         # Custom text properties and initial time of day
@@ -624,6 +632,9 @@ class Inform7CodeGenerator:
                 self.lines.append(room_line)
             if room.printed_name:
                 self.lines.append(f'The printed name of {cap_name} is "{room.printed_name}".')
+            if getattr(room, "region", ""):
+                reg_decl = f"{room.region}-region" if room.region.lower() in ("great", "haunted", "stinky", "old", "enclosed", "main", "dark", "empty", "open", "closed") or room.region.lower() in {rn.lower() for rn in self.model.rooms} else room.region
+                self.lines.append(f"{cap_name} is in {reg_decl}.")
 
             # Emit direct room-to-room exits (ignoring doors which are handled separately)
             for exit_dir, target in room.exits.items():
@@ -1266,7 +1277,10 @@ class Inform7CodeGenerator:
             self.lines.append(tab.name)
             col_headers = []
             for col in tab.columns:
-                col_headers.append(f"{col.name} ({col.col_type})")
+                if col.col_type == "topic" and "topic" not in col_headers:
+                    col_headers.append("topic")
+                else:
+                    col_headers.append(f"{col.name} ({col.col_type})")
             self.lines.append("\t".join(col_headers))
             num_rows = max((len(col.values) for col in tab.columns), default=0)
             for r in range(num_rows):

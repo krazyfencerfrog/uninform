@@ -6,7 +6,7 @@ Rooms, Topology, Doors, Things, Supporters, Containers, People, Player, and Rule
 """
 
 from collections import defaultdict
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import re
 import struct
 
@@ -180,11 +180,18 @@ class StoryAnalyzer:
 
         raw_rooms.sort(key=get_ik1)
 
-        # 4. Create Room domain models
+        # 4. Create Room & Region domain models
+        reg_by_addr: Dict[int, str] = {}
         for reg_obj in raw_regions:
             reg_name = _clean_entity_name(reg_obj.short_name, reg_obj.obj_index)
-            if reg_name and reg_name not in model.regions:
-                model.regions.append(reg_name)
+            if reg_name:
+                reg_by_addr[reg_obj.addr] = reg_name
+                if reg_name not in model.regions:
+                    model.regions.append(reg_name)
+        for reg_obj in raw_regions:
+            reg_name = reg_by_addr.get(reg_obj.addr)
+            if reg_name and reg_obj.parent in reg_by_addr and reg_obj.parent != reg_obj.addr:
+                model.region_parents[reg_name] = reg_by_addr[reg_obj.parent]
 
         room_rename_map: Dict[str, str] = {}
         for r_obj in raw_rooms:
@@ -199,7 +206,12 @@ class StoryAnalyzer:
                 room_rename_map[orig_r_name] = clean_r_name
             desc = self._get_text_prop(r_obj, "description")
             is_proper = "proper" in r_obj.attribute_names
-            model.rooms[clean_r_name] = Room(name=clean_r_name, description=desc, is_proper_named=is_proper, printed_name=printed_name)
+            room_region = ""
+            for p_reg in (r_obj.props_by_name.get("map_region"), r_obj.props_by_name.get("prop_16")):
+                if p_reg and p_reg.words and p_reg.words[0] in reg_by_addr:
+                    room_region = reg_by_addr[p_reg.words[0]]
+                    break
+            model.rooms[clean_r_name] = Room(name=clean_r_name, description=desc, is_proper_named=is_proper, printed_name=printed_name, region=room_region)
 
         # Check for room-room, room-region, and room-adjective collisions
         room_keys = list(model.rooms.keys())
@@ -1407,7 +1419,8 @@ class StoryAnalyzer:
         all_kinds_lower = {k[0].lower() for k in model.custom_kinds} | {"room", "labyrinth room", "marsh room", "shoreline room"}
 
         def _add_or_upgrade_room(clean_r: str) -> None:
-            if not clean_r or clean_r in ["the", "a", "an", "here", "room", "location", "it", "them"] or clean_r in {t.lower() for t in model.things} or clean_r in regions_lower or clean_r in STANDARD_ADJS or clean_r in all_kinds_lower:
+            cr_low = clean_r.lower()
+            if not cr_low or cr_low in ["the", "a", "an", "here", "room", "location", "it", "them"] or cr_low in {t.lower() for t in model.things} or cr_low in regions_lower or cr_low in STANDARD_ADJS or cr_low in all_kinds_lower:
                 return
             words = clean_r.split()
             if len(words) > 5 or any(w in ["is", "was", "are", "were", "closed", "open", "locked", "presence"] for w in words):
@@ -1880,6 +1893,34 @@ class StoryAnalyzer:
                     model.things[subj] = Thing(name=subj, kind="thing", location="")
                     known_subjs.add(subj.lower())
 
+        def _register_lifted_text_prop(label: str, pid: int, r_addr: int, l_res: Any, sub_cache: Dict[int, str], used_subs: Set[str]) -> Optional[str]:
+            if not l_res:
+                return None
+            if l_res.body_text and (len(re.findall(r"\[if\s+", l_res.body_text)) <= 1 or not l_res.multiline_body):
+                return l_res.body_text
+            if l_res.multiline_body:
+                if r_addr in sub_cache:
+                    return sub_cache[r_addr]
+                prop_suffix = {10: "description", 14: "initial appearance", 21: "printed name"}.get(pid, f"prop {pid}")
+                base_lbl = re.sub(r"_p\d+$", "", label)
+                clean_lbl = re.sub(r"[^a-z0-9]+", " ", f"{base_lbl} {prop_suffix} text".lower()).strip()
+                sub_name = clean_lbl or f"prop text {pid}"
+                idx_sub = 2
+                while f"to say {sub_name}" in used_subs:
+                    sub_name = f"{clean_lbl} {idx_sub}"
+                    idx_sub += 1
+                used_subs.add(f"to say {sub_name}")
+                from uninform.model import Rule
+                cleaned_body = [
+                    ln for ln in l_res.multiline_body
+                    if ln.strip(" .;").lower() not in ("stop the action", "continue the action", "rule succeeds", "rule fails")
+                ]
+                if cleaned_body:
+                    model.rules.append(Rule(heading=f"To say {sub_name}", rule_type="To say", multiline_body=cleaned_body))
+                    sub_cache[r_addr] = f"[{sub_name}]"
+                    return f"[{sub_name}]"
+            return None
+
         # Extract SceneQuestions triggers and helper decision phrases in Z-code stories
         if is_zcode and self.story.raw_data:
             try:
@@ -1920,32 +1961,7 @@ class StoryAnalyzer:
                     if r_addr is None:
                         return None
                     l_res = z_lifter.lift_rule(label, r_addr)
-                    if not l_res:
-                        return None
-                    if l_res.body_text and len(re.findall(r"\[if\s+", l_res.body_text)) <= 1:
-                        return l_res.body_text
-                    if l_res.multiline_body:
-                        if r_addr in ztext_sub_cache:
-                            return ztext_sub_cache[r_addr]
-                        prop_suffix = {10: "description", 14: "initial appearance", 21: "printed name"}.get(pid, f"prop {pid}")
-                        base_lbl = re.sub(r"_p\d+$", "", label)
-                        clean_lbl = re.sub(r"[^a-z0-9]+", " ", f"{base_lbl} {prop_suffix} text".lower()).strip()
-                        sub_name = clean_lbl or f"prop text {pid}"
-                        idx_sub = 2
-                        while f"to say {sub_name}" in used_sub_names:
-                            sub_name = f"{clean_lbl} {idx_sub}"
-                            idx_sub += 1
-                        used_sub_names.add(f"to say {sub_name}")
-                        from uninform.model import Rule
-                        cleaned_body = [
-                            ln for ln in l_res.multiline_body
-                            if ln.strip(" .;").lower() not in ("stop the action", "continue the action", "rule succeeds", "rule fails")
-                        ]
-                        if cleaned_body:
-                            model.rules.append(Rule(heading=f"To say {sub_name}", rule_type="To say", multiline_body=cleaned_body))
-                            ztext_sub_cache[r_addr] = f"[{sub_name}]"
-                            return f"[{sub_name}]"
-                    return None
+                    return _register_lifted_text_prop(label, pid, r_addr, l_res, ztext_sub_cache, used_sub_names)
 
                 for r_obj in raw_rooms:
                     r_key = room_rename_map.get(_clean_entity_name(r_obj.short_name, r_obj.obj_index), _clean_entity_name(r_obj.short_name, r_obj.obj_index))
@@ -2056,6 +2072,54 @@ class StoryAnalyzer:
                         ampm = "AM" if hr24 < 12 else "PM"
                         hr12 = hr24 % 12 or 12
                         model.initial_time_of_day = f"{hr12}:{mn:02d} {ampm}"
+            except Exception:
+                pass
+        elif not is_zcode and self.story.raw_data:
+            try:
+                g_lifter = GlulxLifter(self.story, model)
+                raw_b = self.story.raw_data
+                gtext_sub_cache: Dict[int, str] = {}
+                used_gsub_names: Set[str] = {r.heading.lower() for r in model.rules if r.heading}
+
+                def _lift_gtext_prop(obj_ref: GlulxObject, pid: int, label: str) -> Optional[str]:
+                    if pid not in obj_ref.properties or not obj_ref.properties[pid].words:
+                        return None
+                    w_p = obj_ref.properties[pid].words[0]
+                    if w_p in self.story.all_strings:
+                        return None
+                    r_addr = None
+                    if self.story.ramstart <= w_p < len(raw_b) - 8:
+                        tag_w, ptr_w = struct.unpack(">II", raw_b[w_p:w_p+8])
+                        if tag_w == 0x23:
+                            return None
+                        if tag_w == 0x61 and 0 < ptr_w < self.story.ramstart:
+                            r_addr = ptr_w
+                    elif 0 < w_p < self.story.ramstart and raw_b[w_p] in (0xc0, 0xc1):
+                        r_addr = w_p
+                    if r_addr is None:
+                        return None
+                    l_res = g_lifter.lift_rule(label, r_addr)
+                    return _register_lifted_text_prop(label, pid, r_addr, l_res, gtext_sub_cache, used_gsub_names)
+
+                for r_obj in raw_rooms:
+                    r_key = room_rename_map.get(_clean_entity_name(r_obj.short_name, r_obj.obj_index), _clean_entity_name(r_obj.short_name, r_obj.obj_index))
+                    if r_key in model.rooms:
+                        for pid, attr_f in ((10, "description"), (21, "printed_name")):
+                            if attr_f == "printed_name" and getattr(model.rooms[r_key], attr_f, ""):
+                                continue
+                            l_txt = _lift_gtext_prop(r_obj, pid, f"{r_key}_p{pid}")
+                            if l_txt:
+                                setattr(model.rooms[r_key], attr_f, l_txt)
+                for t_obj in raw_things:
+                    if t_obj.addr not in things_dict:
+                        continue
+                    th_m = things_dict[t_obj.addr]
+                    for pid, attr_f in ((10, "description"), (14, "initial_appearance"), (21, "printed_name")):
+                        if attr_f == "printed_name" and getattr(th_m, attr_f, ""):
+                            continue
+                        l_txt = _lift_gtext_prop(t_obj, pid, f"{th_m.name}_p{pid}")
+                        if l_txt:
+                            setattr(th_m, attr_f, l_txt)
             except Exception:
                 pass
 
