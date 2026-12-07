@@ -1,5 +1,7 @@
 # uninform
 
+[![CI](https://github.com/krazyfencerfrog/uninform/actions/workflows/ci.yml/badge.svg)](https://github.com/krazyfencerfrog/uninform/actions/workflows/ci.yml)
+
 An independent, pure-Python decompiler that turns compiled **Inform 7** interactive fiction story files (`.zblorb`, `.gblorb`, `.z8`, `.z5`, `.ulx`) back into readable Inform 7 source code (`story.ni`) and project bundles (`.inform` + `.materials`).
 
 > **Note:** This is an independent open-source project and is not affiliated with or endorsed by Graham Nelson or the Inform 7 development team.
@@ -41,15 +43,15 @@ uninform story.zblorb --info
 | Export extracted world model as JSON | `uninform story.zblorb --json -o world.json` |
 | Check output for Inform 7 syntax/declaration issues | `uninform story.zblorb --lint` |
 | Audit rule lifting coverage (non-stub %) | `uninform story.zblorb --audit-stubs` |
-| Generate automated exploration walkthroughs | `uninform story.zblorb --solve` |
-| Recompile & run differential playthrough test* | `uninform story.zblorb --verify` |
+| Generate automated exploration walkthroughs | `uninform story.zblorb --solve [--mode all\|minimal\|expansive\|adversarial\|dialogue\|fuzz]` |
+| Recompile & run differential playthrough test* | `uninform story.zblorb --verify [--mode all]` |
 
-*\*`--verify` requires the Inform 7 (`ni`) and Inform 6 (`inform6`) compilers plus an interpreter (`dfrotz` or `glulxe`) installed locally.*
+*\*`--verify` requires the Inform 7 (`ni`, build `6M62`) and Inform 6 (`inform6`) compilers plus an interpreter (`dfrotz` or `glulxe`). Binaries are resolved from `UNINFORM_NI_BIN`, `UNINFORM_INTERNAL_DIR`, `UNINFORM_INFORM6_BIN`, `UNINFORM_GLULXE`, and `UNINFORM_DFROTZ`, a local gitignored `toolchain/` directory, or `PATH`.*
 
 ## What It Recovers
 
-- **World & Geography**: Rooms, descriptions, 12-way compass and custom directions, two-sided doors, locks, matching keys, containers, supporters, people, scenery, and initial placement.
-- **Rules & Control Flow**: Basic-block CFG + post-dominator + natural-loop lifters (`zcode_cfg.py` and `glulx_cfg.py`) reconstruct `if` / `otherwise:` branches, `repeat` / `while` loops, `say` prose (including inline `[if ...]` substitutions), `now` state changes, `try` actions, `follow` rule calls, arithmetic, and `end the story` outcomes.
+- **World & Geography**: Rooms, descriptions, 12-way compass and custom directions, two-sided doors, locks, matching keys, containers, supporters, people, scenery, player carrying capacity, and initial placement.
+- **Rules & Control Flow**: Basic-block CFG + post-dominator + natural-loop lifters (`zcode_cfg.py` and `glulx_cfg.py`) reconstruct `if` / `otherwise:` branches, `repeat` / `while` loops, `say` prose (including inline `[if ...]` substitutions), `now` state changes (`is part of`, attributes), timed events (`At the time when ... triggers:`), `Global_Vars` slots, `try` actions, `follow` rule calls, arithmetic, and `end the story` outcomes.
 - **Tables & Grammar**: Data tables (`Table of ...`), `Understand ... as ...` directives, custom kinds, actions, properties, and helper `To ...` phrases.
 - **Blorb Media & Screen Commands**: Extracts cover art (`Fspc`), figures (`PNG`/`JPEG`), audio (`OGG`/`AIFF` with valid `FORM` headers), alt-text (`RDes`), and scaling metadata (`Reso`), emits `Figure`/`Sound` declarations, and lifts Z-code and Glulx Glk screen/audio commands.
 - **Release-Mode Rule Discovery**: Falls back to walking compiled RAM rulebook pointer arrays when rule-name strings are stripped in release builds.
@@ -72,11 +74,11 @@ Inform 7 discards some source-only information during compilation, so no decompi
 ## Development & Testing
 
 ```bash
-pip install pytest
+pip install -e ".[dev]"
 pytest -v
 ```
 
-Three small original Inform 7 examples live in `examples/` (`LockedDoor.ni`, `LanternToggle.ni`, `ScoringQuest.ni`). Optional showcase/round-trip tests automatically skip if external binaries or the `ni` toolchain are not present locally.
+Three small original Inform 7 examples live in `examples/` (`LockedDoor.ni`, `LanternToggle.ni`, `ScoringQuest.ni`). Optional compiler/interpreter integration tests automatically skip if external binaries (`ni`, `inform6`, `glulxe`, `dfrotz`) are not present locally, while GitHub Actions (`.github/workflows/ci.yml`) runs pure-Python tests across Linux, macOS, and Windows plus a full zero-skip integration suite on Ubuntu. For batch evaluation against a local gitignored story directory, see `scripts/run_corpus_regression.py`.
 
 ## License & Responsible Use
 
