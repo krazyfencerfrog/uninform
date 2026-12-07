@@ -1269,6 +1269,8 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                         start_syn_idx = (kind_split_idx + 1) if kind_split_idx >= 0 else 0
                         for w in p1_words_all[start_syn_idx:]:
                             if w and w.lower() not in name_words and w.lower() not in PLURAL_KIND_MARKERS:
+                                if any(nw.startswith(w.lower()) and len(w) == 9 for nw in name_words):
+                                    continue
                                 if len(w) > 1:
                                     clean_w = w.lower()
                                     if len(clean_w) == 9:

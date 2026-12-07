@@ -1597,7 +1597,7 @@ class StoryAnalyzer:
             for t_key in list(model.things.keys()):
                 tk_l = t_key.lower()
                 if (
-                    (tk_l.endswith("-") or len(tk_l) >= 8)
+                    (tk_l.endswith("-") or len(tk_l) == 9)
                     and len(cand_l) > len(tk_l)
                     and cand_l.startswith(tk_l)
                     and " " not in cand_l
@@ -2120,6 +2120,18 @@ class StoryAnalyzer:
                         l_txt = _lift_gtext_prop(t_obj, pid, f"{th_m.name}_p{pid}")
                         if l_txt:
                             setattr(th_m, attr_f, l_txt)
+                # Extract Glulx Global_Vars[3] (initial time of day)
+                if raw_rooms:
+                    p_addr = player_obj.addr if player_obj else 0
+                    gv_hdr = struct.pack(">III", p_addr, 0, raw_rooms[0].addr)
+                    gv_pos = raw_b.find(gv_hdr, self.story.ramstart)
+                    if gv_pos != -1 and gv_pos + 16 <= len(raw_b):
+                        t_mins = struct.unpack(">I", raw_b[gv_pos + 12 : gv_pos + 16])[0]
+                        if 0 < t_mins < 1440 and t_mins != 540:
+                            hr24, mn = divmod(t_mins, 60)
+                            ampm = "AM" if hr24 < 12 else "PM"
+                            hr12 = hr24 % 12 or 12
+                            model.initial_time_of_day = f"{hr12}:{mn:02d} {ampm}"
             except Exception:
                 pass
 
@@ -2698,6 +2710,38 @@ class StoryAnalyzer:
                     say_instead=getattr(lifted, "say_instead", False),
                     multiline_body=lifted.multiline_body,
                 ))
+
+        if is_glulx and lifter:
+            existing_glulx_heads = {r.heading for r in rules}
+            ref_glulx_ev: Set[int] = set()
+            for r in rules:
+                for ln in list(r.code_actions or []) + (r.multiline_body or []):
+                    for m_ev in re.finditer(r"\bevent_([0-9a-f]+)\s+triggers\s+in\b", ln, re.IGNORECASE):
+                        ref_glulx_ev.add(int(m_ev.group(1), 16))
+            seen_glulx_ev: Set[int] = set()
+            while ref_glulx_ev - seen_glulx_ev:
+                for ev_addr in sorted(ref_glulx_ev - seen_glulx_ev):
+                    seen_glulx_ev.add(ev_addr)
+                    ev_head = f"At the time when event_{ev_addr:x} triggers"
+                    if ev_head in existing_glulx_heads:
+                        continue
+                    lifted_ev = lifter.lift_rule(ev_head, ev_addr)
+                    for ln in list(lifted_ev.code_actions or []) + (lifted_ev.multiline_body or []):
+                        for m_ev in re.finditer(r"\bevent_([0-9a-f]+)\s+triggers\s+in\b", ln, re.IGNORECASE):
+                            ref_glulx_ev.add(int(m_ev.group(1), 16))
+                    rules.append(Rule(
+                        heading=ev_head,
+                        rule_type="General",
+                        body_text=lifted_ev.body_text,
+                        code_actions=lifted_ev.code_actions,
+                        end_story=lifted_ev.end_story,
+                        end_story_saying=getattr(lifted_ev, "end_story_saying", None),
+                        end_story_finally=getattr(lifted_ev, "end_story_finally", False),
+                        is_unlikely=lifted_ev.is_unlikely,
+                        say_instead=getattr(lifted_ev, "say_instead", False),
+                        multiline_body=lifted_ev.multiline_body or (None if (lifted_ev.body_text or lifted_ev.code_actions or lifted_ev.end_story) else ["do nothing."]),
+                    ))
+                    existing_glulx_heads.add(ev_head)
 
         seen_rule_sigs: Set[Tuple[str, Optional[str], Tuple[str, ...], Tuple[str, ...], bool]] = set()
         dedup_rules: List[Rule] = []

@@ -573,7 +573,7 @@ class GlulxParser:
         rule_strings: List[Tuple[int, str]] = []
         rule_prefixes = (
             "Instead of ", "After ", "Before ", "Check ", "Carry out ",
-            "Report ", "Every turn", "When ", "Rule for ", "Does the player mean"
+            "Report ", "Every turn", "When ", "At ", "Rule for ", "Does the player mean"
         )
 
         # Glulx strings area typically ends at ramstart
@@ -692,7 +692,7 @@ class GlulxParser:
                         continue
                     if any(heading.startswith(x) for x in (
                         "Instead", "After", "Before", "Check", "Carry out",
-                        "Report", "Every turn", "Does the player mean", "When"
+                        "Report", "Every turn", "Does the player mean", "When", "At "
                     )):
                         for b in range(1, 15):
                             if p - b >= 0:
@@ -950,7 +950,12 @@ class GlulxParser:
                                 "places", "objects", "no.verb"
                             }
                             if primary_verb and primary_verb.lower() not in SYSTEM_VERBS and "no.verb" not in [primary_verb.lower()] + [t.lower() for t in tokens]:
-                                phrase = " ".join([primary_verb] + tokens)
+                                clean_pv = primary_verb
+                                if len(clean_pv) == 9 and target_action.startswith(clean_pv[:8]) and target_action.endswith("ing"):
+                                    stem = target_action[:-3]
+                                    if len(stem) >= 10 and stem.startswith(clean_pv):
+                                        clean_pv = stem
+                                phrase = " ".join([clean_pv] + tokens)
                                 raw_act_name = self.action_names[act].lstrip("#") if act < len(self.action_names) else ""
                                 is_standard = (raw_act_name in STANDARD_ACT_NAMES)
                                 is_custom_v = (vnum >= 78) and (raw_act_name not in ("NotifyOn", "NotifyOff", "Pronouns", "ScriptOn", "ScriptOff"))
@@ -958,6 +963,37 @@ class GlulxParser:
                                 is_custom_act = not is_standard and ((act >= 78) or ("_" in raw_act_name))
                                 if is_custom_phrase or is_custom_act or (is_custom_v and not is_standard):
                                     grammar_directives.append((phrase, target_action, cond_room))
+
+            # 4b. Extract Understand object synonyms from post-kind dict_words in Glulx objects
+            KIND_MARKERS_G = {
+                "thing", "things", "object", "objects", "room", "rooms", "door", "doors",
+                "supporter", "supporters", "container", "containers", "person", "people",
+                "man", "men", "woman", "women", "animal", "animals", "device", "devices",
+                "vehicle", "vehicles", "backdrop", "backdrops", "region", "regions", "direction", "directions",
+            }
+            for g_obj in objects:
+                sn_g = g_obj.short_name or g_obj.hardware_name or ""
+                if not sn_g or sn_g.startswith(("(", "K")) or g_obj.hardware_name in ("compass", "yourself", "player"):
+                    continue
+                if "person" in g_obj.attribute_names or "animate" in g_obj.attribute_names:
+                    pass
+                dwords_g = getattr(g_obj, "dict_words", [])
+                ks_idx = next((idx_w for idx_w, dw in enumerate(dwords_g) if dw.lower() in KIND_MARKERS_G), -1)
+                if ks_idx < 0:
+                    continue
+                name_ws = set(re.findall(r"\w+", sn_g.lower()))
+                for dw in dwords_g[ks_idx + 1:]:
+                    dw_l = dw.lower().strip()
+                    if (
+                        len(dw_l) > 1
+                        and not dw_l.startswith("//")
+                        and dw_l not in name_ws
+                        and dw_l not in KIND_MARKERS_G
+                        and not any(nw.startswith(dw_l) and len(dw_l) == 9 for nw in name_ws)
+                    ):
+                        tup_d = (dw_l, sn_g, None)
+                        if tup_d not in grammar_directives:
+                            grammar_directives.append(tup_d)
 
         # 5. Extract custom kinds from 0x70000000 class nodes in RAM
         custom_kinds: List[Tuple[str, str]] = []
