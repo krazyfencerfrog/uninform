@@ -630,3 +630,93 @@ When play begins:
     assert report.is_clean, f"Unexpected lint issues: {report.issues}"
 
 
+def test_zcode_part_and_wear_classification_without_move_fns():
+    """Verify ZCodeLifter classifies part_obj_fns vs wear_obj_fns cleanly and guards empty move_obj_fns."""
+    import struct
+    from uninform.zcode import parse_zcode_to_story
+    from uninform.bytecode import ZCodeLifter
+    from uninform.zcode_cfg import lift_routine_via_cfg
+    from uninform.model import WorldModel, Thing
+
+    raw = bytearray(0x4000)
+    raw[0] = 8
+    struct.pack_into(">H", raw, 0x04, 0x1000)
+    struct.pack_into(">H", raw, 0x06, 0x1100)
+    struct.pack_into(">H", raw, 0x08, 0x0800)
+    struct.pack_into(">H", raw, 0x0A, 0x0200)
+    struct.pack_into(">H", raw, 0x0C, 0x0300)
+    struct.pack_into(">H", raw, 0x0E, 0x0900)
+    struct.pack_into(">H", raw, 0x18, 0x0700)
+
+    # Helper @ 0x1200 (packed 0x240): set_attr local_1, local_2 -> rtrue
+    set_attr_fn = 0x1200
+    raw[set_attr_fn:set_attr_fn+5] = b"\x02\x6b\x01\x02\xb0"
+
+    # Helper @ 0x1280 (packed 0x250): clear_attr local_1, local_2 -> rtrue
+    clr_attr_fn = 0x1280
+    raw[clr_attr_fn:clr_attr_fn+5] = b"\x02\x6c\x01\x02\xb0"
+
+    # Helper @ 0x1300 (packed 0x260): WriteGProperty placeholder -> rtrue
+    wgp_fn = 0x1300
+    raw[wgp_fn:wgp_fn+2] = b"\x03\xb0"
+
+    # WearObject @ 0x1400 (packed 0x280): call_vn [set_attr_fn, local_1, 22]; insert_obj local_1, local_2; rtrue
+    wear_fn = 0x1400
+    p = wear_fn
+    raw[p] = 0x02
+    raw[p+1:p+3] = b"\xf9\x27"  # call_vn [large_const, var 1, small 22]
+    struct.pack_into(">H", raw, p+3, set_attr_fn // 8)
+    raw[p+5] = 0x01
+    raw[p+6] = 22
+    raw[p+7:p+11] = b"\x6e\x01\x02\xb0"  # insert_obj local_1, local_2; rtrue
+
+    # MakePart @ 0x1500 (packed 0x2a0): call_vn [clr_attr_fn, local_1, 22]; call_vn [wgp_fn, local_1, 8, local_2]; insert_obj local_1, local_2; rtrue
+    part_fn = 0x1500
+    p = part_fn
+    raw[p] = 0x02
+    raw[p+1:p+3] = b"\xf9\x27"
+    struct.pack_into(">H", raw, p+3, clr_attr_fn // 8)
+    raw[p+5] = 0x01
+    raw[p+6] = 22
+    raw[p+7:p+9] = b"\xf9\x26"  # call_vn [large_const, var 1, small 8, var 2]
+    struct.pack_into(">H", raw, p+9, wgp_fn // 8)
+    raw[p+11] = 0x01
+    raw[p+12] = 8
+    raw[p+13] = 0x02
+    raw[p+14:p+18] = b"\x6e\x01\x02\xb0"
+
+    # Rule @ 0x1600: calls wear_fn(1, 2) and part_fn(1, 2) -> rtrue
+    rule_addr = 0x1600
+    p = rule_addr
+    raw[p] = 0x00
+    raw[p+1:p+3] = b"\xf9\x17"  # call_vn [fn, small 1, small 2]
+    struct.pack_into(">H", raw, p+3, wear_fn // 8)
+    raw[p+5] = 1
+    raw[p+6] = 2
+    raw[p+7:p+9] = b"\xf9\x17"
+    struct.pack_into(">H", raw, p+9, part_fn // 8)
+    raw[p+11] = 1
+    raw[p+12] = 2
+    raw[p+13] = 0xB0
+
+    story = parse_zcode_to_story(bytes(raw))
+    story.rule_routines = {"Test wear and part": rule_addr}
+    model = WorldModel(
+        things={
+            "brass dial": Thing(name="brass dial", kind="thing"),
+            "wooden crate": Thing(name="wooden crate", kind="container"),
+        }
+    )
+    lifter = ZCodeLifter(story, model)
+    assert (wear_fn // 8) in lifter.wear_obj_fns
+    assert (part_fn // 8) in lifter.part_obj_fns
+    assert lifter.move_obj_fns == set()
+    assert lifter.move_obj_fn is None
+
+    lifter.resolve_object_name = lambda op: {1: "the brass dial", 2: "the wooden crate"}.get(op)
+    lines = lift_routine_via_cfg(lifter, "Test wear and part", rule_addr + 1, rule_addr + 14)
+    assert "now the brass dial is worn by the wooden crate" in lines
+    assert "now the brass dial is part of the wooden crate" in lines
+
+
+
