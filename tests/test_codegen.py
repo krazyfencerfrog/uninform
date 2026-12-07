@@ -168,3 +168,115 @@ def test_custom_action_preposition_handling():
     assert "crawling under" in action_dict
     assert "talking to" in action_dict
 
+
+def test_builtin_properties_and_redundant_can_be_suppressed():
+    from uninform.analyzer import StoryAnalyzer
+    from uninform.codegen import decompile_to_source
+    from uninform.glulx import GlulxStory
+    from uninform.model import WorldModel, Room, Thing, Player
+
+    # 1. Thing-level suppression of already-declared either-or properties & default false state
+    model = WorldModel(
+        rooms={"Lab": Room(name="Lab")},
+        things={
+            "lantern": Thing(
+                name="lantern",
+                location="Lab",
+                can_be_conditions=["charged", "sealed"],
+                conditions_state={"charged": True, "sealed": False},
+            ),
+            "compass": Thing(
+                name="compass",
+                location="Lab",
+                can_be_conditions=["charged"],
+                conditions_state={"charged": False},
+            ),
+        },
+        either_or_properties=["charged"],
+        player=Player(start_location="Lab"),
+    )
+    src = decompile_to_source(model)
+    assert "A thing can be charged." in src
+    assert "The Lantern is charged." in src
+    assert "The Lantern can be charged." not in src
+    assert "The Compass can be charged." not in src
+    assert "The Compass is not charged." not in src
+    # Local non-global condition keeps explicit declaration
+    assert "The Lantern can be sealed." in src
+    assert "The Lantern is not sealed." in src
+
+    # 2. Analyzer filters built-in Standard Rules properties & player scope/capacity
+    story = GlulxStory(
+        version=0x00030102,
+        ramstart=0,
+        extstart=0,
+        endmem=0,
+        stringtable=0,
+        inform_version="6M62",
+        release=1,
+        serial="261206",
+        objects=[],
+        objects_by_addr={},
+        common_props={},
+        indiv_props={},
+        attribute_names=[],
+        action_names=[],
+        rule_strings=[
+            (0, "Before wearing something that is not wearable"),
+            (10, "Instead of eating something that is not edible"),
+            (20, "Instead of taking scenery"),
+            (30, "Instead of pushing or pulling something held by the player"),
+            (40, "After deciding the scope of the player while the location is Lab"),
+            (50, "Instead of jumping when the lantern is charged"),
+        ],
+        all_strings={},
+    )
+    analyzed = StoryAnalyzer(story).analyze()
+    assert "edible" not in analyzed.either_or_properties
+    assert "wearable" not in analyzed.either_or_properties
+    assert "scenery" not in analyzed.either_or_properties
+    assert "held" not in analyzed.either_or_properties
+    assert "charged" in analyzed.either_or_properties
+    assert "scope" not in analyzed.player_properties
+    assert "capacity" not in analyzed.player_properties
+
+
+def test_duplicate_dpm_rule_deduplicated():
+    import struct
+    from uninform.analyzer import StoryAnalyzer
+    from uninform.glulx import GlulxStory
+
+    raw = bytearray(0x400)
+    raw[0] = 8
+    struct.pack_into(">H", raw, 0x04, 0x100)  # high_mem
+    struct.pack_into(">H", raw, 0x06, 0x100)  # initial PC
+    struct.pack_into(">H", raw, 0x0E, 0x080)  # static/ramstart
+    raw[0x200] = 0x00  # locals=0
+    raw[0x201] = 0xB1  # rfalse
+
+    story = GlulxStory(
+        version=0x08000000,
+        ramstart=0x080,
+        extstart=0x100,
+        endmem=0x400,
+        stringtable=0,
+        inform_version="Z-code v8 (I7)",
+        release=1,
+        serial="261206",
+        objects=[],
+        objects_by_addr={},
+        common_props={},
+        indiv_props={},
+        attribute_names=[],
+        action_names=[],
+        rule_strings=[(0x200, "Does the player mean examining the player")],
+        all_strings={},
+        rule_routines={"Does the player mean examining the player": 0x200},
+        raw_data=bytes(raw),
+    )
+    analyzed = StoryAnalyzer(story).analyze()
+    dpm = [r for r in analyzed.rules if r.heading == "Does the player mean examining the player"]
+    assert len(dpm) == 1
+    assert dpm[0].is_unlikely is True
+
+

@@ -50,6 +50,19 @@ STANDARD_ADJS = {
 }
 
 
+BUILTIN_THING_ADJS = {
+    "edible", "wearable", "scenery", "held", "carried", "worn",
+    "fixed in place", "portable", "open", "closed", "openable",
+    "unopenable", "locked", "unlocked", "lockable", "lit", "unlit",
+    "switched on", "switched off", "enterable", "transparent", "opaque",
+    "handled", "unhandled", "mentioned", "unmentioned",
+    "plural-named", "singular-named", "proper-named", "improper-named",
+    "privately-named", "publicly-named", "touchable", "untouchable",
+    "visible", "invisible", "pushable between rooms", "visited", "unvisited",
+    "dark", "lighted", "female", "male", "neuter",
+}
+
+
 def _clean_entity_name(name: str, fallback_idx: int = 0) -> str:
     name = name.rstrip(".").replace("(", "").replace(")", "").strip()
     if not name:
@@ -913,7 +926,7 @@ class StoryAnalyzer:
                 has_rating = True
             for m in re.finditer(r"\b([a-zA-Z_]+)\s+of\s+(?:the\s+player|yourself)\b", s):
                 prop = m.group(1).lower()
-                if prop not in ["location", "rating", "holder", "parent", "child", "sibling", "name", "possessions", "number", "list"]:
+                if prop not in ["location", "rating", "holder", "parent", "child", "sibling", "name", "possessions", "number", "list", "scope", "capacity", "description", "printed name", "initial appearance"]:
                     player_props.add(prop)
             clauses = re.split(r"\b(?:when|while|and|or)\b", s)
             for cl in clauses:
@@ -922,7 +935,7 @@ class StoryAnalyzer:
                     prop = m.group(1).lower()
                     subj = m.group(2).strip().lower()
                     if subj in ["the player", "yourself"]:
-                        if prop not in ["location", "rating", "holder", "parent", "child", "sibling", "name", "possessions", "number", "list"]:
+                        if prop not in ["location", "rating", "holder", "parent", "child", "sibling", "name", "possessions", "number", "list", "scope", "capacity", "description", "printed name", "initial appearance"]:
                             player_props.add(prop)
                     elif prop not in ["location", "rating", "holder", "parent", "child", "sibling", "name", "possessions", "number", "list"]:
                         thing_props.add(prop)
@@ -984,7 +997,13 @@ class StoryAnalyzer:
         )
         model.either_or_properties = [
             p for p in model.either_or_properties
-            if p.lower() not in val_props_lower and p.lower() not in entity_names_lower
+            if (
+                not p.lower().startswith("not ")
+                and p.lower() not in val_props_lower
+                and p.lower() not in entity_names_lower
+                and p.lower() not in all_kov_values
+                and p.lower() not in BUILTIN_THING_ADJS
+            )
         ]
 
         # 17. Extract variables
@@ -1880,6 +1899,9 @@ class StoryAnalyzer:
                 raw_b = self.story.raw_data
                 z_high_mem = struct.unpack(">H", raw_b[4:6])[0] if len(raw_b) >= 6 else self.story.ramstart
 
+                ztext_sub_cache: Dict[int, str] = {}
+                used_sub_names: Set[str] = {r.heading.lower() for r in model.rules if r.heading}
+
                 def _lift_ztext_prop(obj_ref: GlulxObject, pid: int, label: str) -> Optional[str]:
                     if pid not in obj_ref.properties or not obj_ref.properties[pid].words:
                         return None
@@ -1898,7 +1920,32 @@ class StoryAnalyzer:
                     if r_addr is None:
                         return None
                     l_res = z_lifter.lift_rule(label, r_addr)
-                    return l_res.body_text if (l_res and l_res.body_text) else None
+                    if not l_res:
+                        return None
+                    if l_res.body_text and len(re.findall(r"\[if\s+", l_res.body_text)) <= 1:
+                        return l_res.body_text
+                    if l_res.multiline_body:
+                        if r_addr in ztext_sub_cache:
+                            return ztext_sub_cache[r_addr]
+                        prop_suffix = {10: "description", 14: "initial appearance", 21: "printed name"}.get(pid, f"prop {pid}")
+                        base_lbl = re.sub(r"_p\d+$", "", label)
+                        clean_lbl = re.sub(r"[^a-z0-9]+", " ", f"{base_lbl} {prop_suffix} text".lower()).strip()
+                        sub_name = clean_lbl or f"prop text {pid}"
+                        idx_sub = 2
+                        while f"to say {sub_name}" in used_sub_names:
+                            sub_name = f"{clean_lbl} {idx_sub}"
+                            idx_sub += 1
+                        used_sub_names.add(f"to say {sub_name}")
+                        from uninform.model import Rule
+                        cleaned_body = [
+                            ln for ln in l_res.multiline_body
+                            if ln.strip(" .;").lower() not in ("stop the action", "continue the action", "rule succeeds", "rule fails")
+                        ]
+                        if cleaned_body:
+                            model.rules.append(Rule(heading=f"To say {sub_name}", rule_type="To say", multiline_body=cleaned_body))
+                            ztext_sub_cache[r_addr] = f"[{sub_name}]"
+                            return f"[{sub_name}]"
+                    return None
 
                 for r_obj in raw_rooms:
                     r_key = room_rename_map.get(_clean_entity_name(r_obj.short_name, r_obj.obj_index), _clean_entity_name(r_obj.short_name, r_obj.obj_index))
@@ -2121,7 +2168,7 @@ class StoryAnalyzer:
                             m_cmp1 = re.search(rf"\bresult of fn_{hx}\s+for\s+.+?\s+is\s+(?:the\s+)?([A-Za-z0-9_\- ]+)", no_q_ln)
                             m_cmp2 = re.search(rf"\b(?:if\s+)?(?:the\s+)?([A-Za-z0-9_\- ]+?)\s+is\s+result of fn_{hx}\b", no_q_ln)
                             cand_rhs = (m_cmp1.group(1) if m_cmp1 else (m_cmp2.group(1) if m_cmp2 else "")).strip().lower()
-                            if cand_rhs in rooms_l:
+                            if cand_rhs in rooms_l or re.search(rf"\bmove\s+[^.;\n]+?\s+to\s+\(?result\s+of\s+fn_{hx}\b", no_q_ln):
                                 ref_fn_types[fid] = "room"
                             elif cand_rhs in things_l or cand_rhs == "player":
                                 ref_fn_types[fid] = "thing"
@@ -2187,8 +2234,20 @@ class StoryAnalyzer:
             def _fn_decl(fp: int) -> Tuple[str, str]:
                 fk = ref_fn_types.get(fp, "number")
                 if fk == "room":
+                    for r in model.rules:
+                        if r.multiline_body:
+                            r.multiline_body = [
+                                re.sub(rf"\b(result of fn_{fp:x} for [^\n:;]+?)\s+is\s+(not\s+)?0\b", r"\1 is \2nowhere", ln)
+                                for ln in r.multiline_body
+                            ]
                     return f"To decide which room is result of fn_{fp:x} for (x - a value)", f"decide on {first_room_val}."
                 if fk == "thing":
+                    for r in model.rules:
+                        if r.multiline_body:
+                            r.multiline_body = [
+                                re.sub(rf"\b(result of fn_{fp:x} for [^\n:;]+?)\s+is\s+(not\s+)?0\b", r"\1 is \2nothing", ln)
+                                for ln in r.multiline_body
+                            ]
                     return f"To decide which thing is result of fn_{fp:x} for (x - a value)", "decide on the player."
                 return f"To decide which number is result of fn_{fp:x} for (x - a value)", "decide on 0."
 
@@ -2337,23 +2396,29 @@ class StoryAnalyzer:
                     model.variables.append((gv_name, "number", "0"))
                     existing_vars.add(gv_name)
 
-            # 5c. Ensure To run phrase_... parameters compared against 0 use 'nothing' if called with objects
+            # 5c. Ensure To run phrase_... parameters compared against 0 use 'nothing' if called with or acting on objects
+            obj_phrases: Set[str] = set()
             for m_call in re.finditer(r"run\s+(phrase_[0-9a-f]+)\s+with\s+([^;\n.]+)", all_rule_blob):
                 p_name, arg_s = m_call.group(1), m_call.group(2)
                 if re.search(r"\b(?:the\s+(?:noun|second\s+noun|player)|yourself)\b", arg_s):
-                    for r in model.rules:
-                        if r.heading.startswith(f"To run {p_name} ") and r.multiline_body:
-                            r.multiline_body = [
-                                re.sub(r"\bif\s+(a\d+)\s+is\s+0\b", r"if \1 is nothing", ln)
-                                for ln in r.multiline_body
-                            ]
+                    obj_phrases.add(p_name)
+            for r in model.rules:
+                if r.heading.startswith("To run phrase_") and r.multiline_body:
+                    body_s = "\n".join(r.multiline_body)
+                    is_obj_body = bool(re.search(r"\b(?:remove\s+a\d+\s+from\s+play|move\s+a\d+\s+to|a\d+\s+is\s+(?:not\s+)?(?:the\s+player|a\s+door|a\s+thing))\b", body_s))
+                    pname_m = re.match(r"To run (phrase_[0-9a-f]+)", r.heading)
+                    if is_obj_body or (pname_m and pname_m.group(1) in obj_phrases):
+                        r.multiline_body = [
+                            re.sub(r"\bif\s+(a\d+)\s+is\s+(not\s+)?0\b", r"if \1 is \2nothing", ln)
+                            for ln in r.multiline_body
+                        ]
 
             # 6. Auto-declare inferred test_attr_setters predicates (like 'concealing') if used in rules
             eop_cur = {p.lower() for p in model.either_or_properties}
             cond_blob = "\n".join(model.condition_phrases).lower()
             for pred_adj in set(getattr(lifter, "test_attr_setters", {}).values()):
                 pl = pred_adj.lower()
-                if pl not in eop_cur and pl not in cond_blob and re.search(rf"\bis\s+(?:not\s+)?{re.escape(pl)}\b", all_rule_blob):
+                if pl not in eop_cur and pl not in cond_blob and pl not in BUILTIN_THING_ADJS and re.search(rf"\bis\s+(?:not\s+)?{re.escape(pl)}\b", all_rule_blob):
                     model.either_or_properties.append(pred_adj)
                     eop_cur.add(pl)
 
@@ -2493,6 +2558,8 @@ class StoryAnalyzer:
 
             if "does the player mean" in norm_heading:
                 is_unlikely = True
+                if rw:
+                    used_rw_addrs.add(rw)
             elif rw and lifter:
                 used_rw_addrs.add(rw)
                 lifted = lifter.lift_rule(heading, rw)
