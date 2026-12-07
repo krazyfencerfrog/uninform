@@ -2384,40 +2384,78 @@ class ZCodeLifter:
         self.move_obj_fns: Set[int] = set()
         mov_c: Dict[int, int] = {}
         world_oids = {o.obj_index for o in getattr(self.story, "objects", []) if o.obj_index > 15}
-        for _, addr_r in getattr(self.story, "rule_routines", {}).items():
-            if not (high_mem <= addr_r < len(self.data) - 12):
-                continue
-            sl_r = self.data[addr_r:min(addr_r + 250, len(self.data))]
-            for i_r in range(len(sl_r) - 6):
-                if sl_r[i_r] == 0xf9 and sl_r[i_r+1] in (0x17, 0x15, 0x11, 0x1b):
-                    fn_m = (sl_r[i_r+2] << 8) | sl_r[i_r+3]
-                    if fn_m in (self.print_str_fn, self.db_rule_fn, getattr(self, "place_in_scope_fn", None), getattr(self, "set_timed_event_fn", None)):
-                        continue
-                    m_addr = fn_m * self.scale
-                    if high_mem <= m_addr < len(self.data) - 10 and self.data[m_addr] <= 8:
-                        m_body = self.data[m_addr + 1 : min(m_addr + 90, len(self.data))]
-                        has_ins = any(b in m_body for b in (0x0e, 0x2e, 0x4e, 0x6e))
-                        has_rem_clr = any(b in m_body for b in (0x89, 0x99, 0xa9)) and any(b in m_body for b in (0x0c, 0x2c, 0x4c, 0x6c))
-                        if has_ins or has_rem_clr:
-                            mov_c[fn_m] = mov_c.get(fn_m, 0) + 1
-        if mov_c:
-            self.move_obj_fns = set(mov_c.keys())
-            self.move_obj_fn = max(mov_c.items(), key=lambda x: x[1])[0]
-            # Second pass: catch thin wrapper helpers (e.g. GiveObject / CarryObject) that call move_obj_fns
+        from uninform.zcode_cfg import decode_z_inst
+
+        def _decode_ops_and_callees(addr_fn: int, max_insts: int = 45) -> Tuple[List[str], List[int]]:
+            ops_out: List[str] = []
+            subs_out: List[int] = []
+            if not (high_mem <= addr_fn < len(self.data) - 10) or self.data[addr_fn] > 8:
+                return ops_out, subs_out
+            pc_cur = addr_fn + 1
+            for _ in range(max_insts):
+                zi_cur = decode_z_inst(self, pc_cur)
+                if not zi_cur:
+                    break
+                ops_out.append(zi_cur.op)
+                if zi_cur.op in ("call_vn", "call_2n", "call_vs") and zi_cur.ops and isinstance(zi_cur.ops[0], int):
+                    subs_out.append(zi_cur.ops[0])
+                pc_cur = zi_cur.next_pc
+            return ops_out, subs_out
+
+        def _is_move_or_part_fn(fn_cand: int) -> bool:
+            m_addr = fn_cand * self.scale
+            m_ops, m_subs = _decode_ops_and_callees(m_addr)
+            if not m_ops:
+                return False
+            if "insert_obj" in m_ops:
+                return True
+            if "remove_obj" in m_ops and "clear_attr" in m_ops:
+                return True
+            for sub_p in m_subs:
+                s_ops, _ = _decode_ops_and_callees(sub_p * self.scale, max_insts=35)
+                if "insert_obj" in s_ops:
+                    return True
+                if "get_parent" in m_ops and "remove_obj" in s_ops:
+                    return True
+            return False
+
+        def _iter_move_callees() -> List[Tuple[int, bool]]:
+            callees: List[Tuple[int, bool]] = []
             for _, addr_r in getattr(self.story, "rule_routines", {}).items():
                 if not (high_mem <= addr_r < len(self.data) - 12):
                     continue
                 sl_r = self.data[addr_r:min(addr_r + 250, len(self.data))]
                 for i_r in range(len(sl_r) - 6):
                     if sl_r[i_r] == 0xf9 and sl_r[i_r+1] in (0x17, 0x15, 0x11, 0x1b):
-                        fn_m = (sl_r[i_r+2] << 8) | sl_r[i_r+3]
-                        if fn_m in self.move_obj_fns or fn_m in (self.print_str_fn, self.db_rule_fn, getattr(self, "place_in_scope_fn", None), getattr(self, "set_timed_event_fn", None)):
-                            continue
-                        m_addr = fn_m * self.scale
-                        if high_mem <= m_addr < len(self.data) - 10 and self.data[m_addr] <= 8:
-                            m_body = self.data[m_addr + 1 : min(m_addr + 220, len(self.data))]
-                            if any(mv.to_bytes(2, "big") in m_body for mv in self.move_obj_fns):
-                                self.move_obj_fns.add(fn_m)
+                        callees.append(((sl_r[i_r+2] << 8) | sl_r[i_r+3], False))
+                    elif sl_r[i_r] == 0xfa and (sl_r[i_r+1] >> 6) == 0 and ((sl_r[i_r+1] >> 4) & 3) in (1, 2):
+                        callees.append(((sl_r[i_r+3] << 8) | sl_r[i_r+4], True))
+            return callees
+
+        skip_fns = {self.print_str_fn, self.db_rule_fn, getattr(self, "try_action_addr", None), getattr(self, "place_in_scope_fn", None), getattr(self, "set_timed_event_fn", None)}
+        all_move_cands = _iter_move_callees()
+        for fn_m, from_vn2 in all_move_cands:
+            if fn_m in skip_fns:
+                continue
+            if from_vn2:
+                # call_vn2 only counts when routine directly executes insert_obj (e.g. MoveObject(obj, dest, 0, 0))
+                m_ops, _ = _decode_ops_and_callees(fn_m * self.scale, max_insts=35)
+                if "insert_obj" in m_ops:
+                    mov_c[fn_m] = mov_c.get(fn_m, 0) + 1
+            elif _is_move_or_part_fn(fn_m):
+                mov_c[fn_m] = mov_c.get(fn_m, 0) + 1
+        if mov_c:
+            self.move_obj_fns = set(mov_c.keys())
+            self.move_obj_fn = max(mov_c.items(), key=lambda x: x[1])[0]
+            # Second pass: catch thin 2-arg wrapper helpers (e.g. GiveObject / CarryObject) that call move_obj_fns
+            for fn_m, from_vn2 in all_move_cands:
+                if from_vn2 or fn_m in self.move_obj_fns or fn_m in skip_fns:
+                    continue
+                m_addr = fn_m * self.scale
+                if high_mem <= m_addr < len(self.data) - 10 and self.data[m_addr] <= 6:
+                    m_body = self.data[m_addr + 1 : min(m_addr + 220, len(self.data))]
+                    if any(mv.to_bytes(2, "big") in m_body for mv in self.move_obj_fns):
+                        self.move_obj_fns.add(fn_m)
 
         # Discover Global_Vars base and slot -> model variable names from rule headings or storew ops
         self.gv_base: Optional[int] = None
@@ -2507,6 +2545,62 @@ class ZCodeLifter:
             self.of_class_fn = max(oc_counts.items(), key=lambda x: x[1])[0]
         if ts_counts:
             self.test_scope_fn = max(ts_counts.items(), key=lambda x: x[1])[0]
+
+        # Discover veneer helpers: mstack_fns, holder_of_fn, holder_of_fns, location_of_fns, write_marked_list_fn
+        self.mstack_fn: Optional[int] = None
+        self.mstack_fns: Set[int] = set()
+        self.holder_of_fn: Optional[int] = None
+        self.holder_of_fns: Set[int] = set()
+        self.location_of_fns: Set[int] = set()
+        self.write_marked_list_fn: Optional[int] = None
+        oc_bytes = self.of_class_fn.to_bytes(2, "big") if self.of_class_fn else None
+        cand_2s_fns: Set[int] = set()
+        scan_addrs: List[int] = list(getattr(self.story, "rule_routines", {}).values())
+        for _, addr_r in getattr(self.story, "routines", {}).items():
+            if addr_r not in scan_addrs:
+                scan_addrs.append(addr_r)
+        for addr_r in scan_addrs:
+            if not (high_mem <= addr_r < len(self.data) - 10):
+                continue
+            sl_r = self.data[addr_r:min(addr_r + 450, len(self.data))]
+            for i_r in range(len(sl_r) - 4):
+                op_b = sl_r[i_r]
+                if op_b in (0xd9, 0xda, 0xe0, 0xf9) and (sl_r[i_r+1] >> 6) == 0 and i_r + 3 < len(sl_r):
+                    cand_2s_fns.add((sl_r[i_r+2] << 8) | sl_r[i_r+3])
+                elif op_b in (0x88, 0x8f) and i_r + 2 < len(sl_r):
+                    cand_2s_fns.add((sl_r[i_r+1] << 8) | sl_r[i_r+2])
+        # Also include direct callees inside conditional routines
+        for r_pack in list(cand_2s_fns):
+            ra = r_pack * self.scale
+            if not (high_mem <= ra < len(self.data) - 16) or self.data[ra] > 8:
+                continue
+            if oc_bytes and self.write_marked_list_fn is None and self.data[ra] >= 4 and self.data[ra + 1 : ra + 8] == b"\x0d\x02\x01\xe0\x27" + oc_bytes:
+                self.write_marked_list_fn = r_pack
+            if self.data[ra] > 6:
+                continue
+            body_b = self.data[ra + 1 : min(ra + 95, len(self.data))]
+            if b"\xb2" in body_b:
+                for idx_p, bt_v in enumerate(body_b):
+                    if bt_v == 0xb2 and ra + 2 + idx_p < len(self.data):
+                        s_ms, _ = self.parser.decode_zstring(ra + 2 + idx_p)
+                        if "Variable stack offset" in s_ms:
+                            if self.mstack_fn is None:
+                                self.mstack_fn = r_pack
+                            self.mstack_fns.add(r_pack)
+                            break
+            if oc_bytes and oc_bytes in body_b and self.data[ra] <= 3 and b"\xb2" not in body_b:
+                if body_b[:2] == b"\xa3\x01":
+                    if self.holder_of_fn is None:
+                        self.holder_of_fn = r_pack
+                    self.holder_of_fns.add(r_pack)
+                elif body_b.count(oc_bytes) >= 2 and (
+                    b"\xa3\x01" in body_b
+                    or b"\x11\x01\x10" in body_b
+                    or b"\x51\x01\x10" in body_b
+                    or (body_b[:3] == b"\xe0\x27" + oc_bytes[:1] and body_b.count(oc_bytes) >= 4)
+                ):
+                    if r_pack not in self.holder_of_fns:
+                        self.location_of_fns.add(r_pack)
         # Scan 1-argument predicate routines in high memory for visible / linked / unlinked / damning / other / concealing
         for p in range(aligned_start, min(len(self.data) - 24, high_mem + 0x25000), 8):
             if self.data[p] == 1 and self.data[p+1] == 0xe0 and self.data[p+2] == 0x27 and self.data[p+7] == 0x00 and self.data[p+8:p+10] == b"\xa0\x00":
@@ -2768,7 +2862,6 @@ class ZCodeLifter:
                                 self.custom_text_prop_names[pid_c] = re.sub(r"^p\d+_", "", sv).replace("_", " ").strip()
 
             # Dynamically discover standard library helpers: HolderOf and PrintInCaps
-            self.holder_of_fn: Optional[int] = None
             self.print_in_caps_fn: Optional[int] = None
             for p_lib in range(aligned_start, len(self.data) - 36, self.scale):
                 if self.holder_of_fn is None and self.data[p_lib:p_lib+3] == b"\x01\xcf\x1f" and self.data[p_lib+5:p_lib+15] == b"\x04\x00\xa0\x00\x44\x9b\x06\xa0\x01\xd4" and self.data[p_lib+15:p_lib+19] == b"\x51\x01\x08\xff":
@@ -5025,7 +5118,7 @@ class ZCodeLifter:
                 is_mv5 = len(ops) == 5 and ops[3] == 0 and ops[4] == 0 and ops[0] != self.try_action_addr
                 is_mv3 = len(ops) == 3 and ops[0] in getattr(self, "move_obj_fns", set())
                 if is_mv5 or is_mv3:
-                    if ops[1] in (('var', 60), ('var', 44), ('var', self.player_var), 60, 44):
+                    if ops[1] in (('var', 60), ('var', 44), ('var', self.player_var)):
                         dest_name = self.resolve_object_name(ops[2])
                         if dest_name and dest_name != "the player":
                             emit_stmt(f"move the player to {dest_name}")
@@ -5267,9 +5360,12 @@ class ZCodeLifter:
                                 continue
 
                 if isinstance(op1, int) and self.print_str_fn and op1 == self.print_str_fn and isinstance(op2, int):
-                    s_da = self.story.all_strings.get(op2 * scale)
-                    if not s_da and self.parser.high_mem <= op2 * scale < len(data):
-                        s_da, _ = self.parser.decode_zstring(op2 * scale)
+                    sa_da = op2 * scale
+                    s_da = None
+                    if self.parser.high_mem <= sa_da < len(data):
+                        s_da, _ = self.parser.decode_zstring(sa_da)
+                    if not s_da:
+                        s_da = self.story.all_strings.get(sa_da)
                     if s_da:
                         s_clean_da = _safe_i7_string(s_da)
                         if s_clean_da:
@@ -5295,14 +5391,22 @@ class ZCodeLifter:
                             curr = next_pc
                             continue
 
+                if isinstance(op1, int) and getattr(self, "write_marked_list_fn", None) and op1 == self.write_marked_list_fn:
+                    if "carrying capacity of the player" in heading.lower():
+                        emit_stmt('say "[list of things carried by the player]"')
+                    curr = next_pc
+                    continue
+
                 # String printer call: call_2n string_fn, s_packed
                 if isinstance(op1, int) and op1 >= self.parser.high_mem // scale and isinstance(op2, int) and op2 > 0:
                     s_addr = op2 * scale
-                    if self.parser.high_mem <= s_addr < len(data):
+                    if self.parser.high_mem <= s_addr < len(data) and (
+                        (self.print_str_fn and op1 == self.print_str_fn) or s_addr in getattr(self.story, "all_strings", {})
+                    ):
                         try:
                             s, _ = self.parser.decode_zstring(s_addr)
-                            s_clean = _safe_i7_string(s.strip())
-                            if s_clean and not s_clean.startswith("B"):
+                            s_clean = _safe_i7_string(s)
+                            if s_clean and (s_clean == " " or not s_clean.startswith("B")):
                                 emit_stmt(f'say "{s_clean}"')
                                 curr = next_pc
                                 continue
@@ -5617,7 +5721,7 @@ class ZCodeLifter:
                 v_name = self.resolve_var_name(v_num)
                 if v_name and isinstance(val_op, int):
                     emit_stmt(f"now {v_name} is {val_op}")
-                elif not v_name and orig >= body_start_pc and v_num >= 0x60 and v_num not in (0xc5, 0xfb):
+                elif not v_name and orig >= body_start_pc and v_num >= 0x60 and v_num not in (0xc5, 0xfb, 0xff):
                     val_s = self.resolve_object_name(val_op) if isinstance(val_op, tuple) else str(val_op)
                     if val_s:
                         emit_stmt(f"now global_{v_num} is {val_s}")
@@ -5666,8 +5770,9 @@ class ZCodeLifter:
         is_text_prop = heading.endswith(("_p10", "_p14", "_p21"))
         has_timed_ev = bool(self.set_timed_event_fn and self.set_timed_event_fn.to_bytes(2, "big") in data[rw:r_end])
         has_gv_op = bool(getattr(self, "gv_base", None) and self.gv_base.to_bytes(2, "big") in data[rw:r_end])
-        has_move_fn = any(fn_m.to_bytes(2, "big") in data[rw:r_end] for fn_m in getattr(self, "move_obj_fns", ()))
-        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or is_text_prop or (not statements and not cond_rule):
+        has_move_fn = any(fn_m.to_bytes(2, "big") in data[rw:r_end] for fn_m in (getattr(self, "move_obj_fns", set()) | ({self.move_obj_fn} if self.move_obj_fn else set())))
+        has_sw_255 = (b"\x2d\xff" in data[rw:r_end] or b"\x0d\xff" in data[rw:r_end] or b"\xcd\x9f\xff" in data[rw:r_end])
+        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_sw_255 or is_text_prop or (not statements and not cond_rule):
             try:
                 from uninform.zcode_cfg import lift_routine_via_cfg
                 cfg_start = (rw + 1) if body_start_pc <= rw else body_start_pc

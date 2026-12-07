@@ -924,11 +924,16 @@ class Inform7CodeGenerator:
 
             # Custom conditions
             if thing.can_be_conditions:
+                global_eops = {p.lower() for p in self.model.either_or_properties}
+                subj_ref = _format_name(thing.name, is_proper=thing.is_proper_named, leading_the=True)
                 for cond in thing.can_be_conditions:
-                    line += f" {_format_name(thing.name, is_proper=thing.is_proper_named, leading_the=True)} can be {cond}."
                     is_set = thing.conditions_state.get(cond, False)
-                    state_str = f"is {cond}" if is_set else f"is not {cond}"
-                    line += f" {_format_name(thing.name, is_proper=thing.is_proper_named, leading_the=True)} {state_str}."
+                    if cond.lower() not in global_eops:
+                        line += f" {subj_ref} can be {cond}."
+                        state_str = f"is {cond}" if is_set else f"is not {cond}"
+                        line += f" {subj_ref} {state_str}."
+                    elif is_set:
+                        line += f" {subj_ref} is {cond}."
 
             self.lines.append(line)
 

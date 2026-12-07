@@ -356,3 +356,91 @@ Instead of pulling the bronze lever when the brass filter is dry:
         assert orig_tr.turns[12].story_ended is True
         assert recomp_tr.turns[12].story_ended is True
 
+
+@pytest.mark.skipif(not NI_BIN or not INFORM6_BIN, reason="Inform 7 toolchain not found")
+def test_z8_nested_say_spacing_holder_and_location_roundtrip(tmp_path):
+    """Verify Z8 roundtrip for nested dynamic descriptions (To say), inline say spacing, holder/location checks, and switch-on-location."""
+    from uninform.lint import validate_i7_source
+    from uninform.runner import GameRunner
+
+    src = """"Relay Station" by SynthTester
+
+A thing can be powered.
+
+The Control Deck is a room. "Switches bank the north wall."
+The Crawlway is south of the Control Deck. "Narrow steel ribs arch overhead."
+The Fuse Crate is a container in the Control Deck. It is openable and open.
+The Relay Console is a supporter in the Control Deck. The description of the Relay Console is "A steel console. [console panel status]".
+The power core is in the Control Deck.
+The copper key is a powered thing in the Fuse Crate.
+The wrench is a thing in the Crawlway.
+
+To say console panel status:
+\tif the power core is powered:
+\t\tif the fuse crate is open:
+\t\t\tsay "Both indicator lamps shine emerald.";
+\t\totherwise:
+\t\t\tsay "Only the left lamp flickers amber.".
+
+Instead of switching on something:
+\tsay "You toggle [the noun] with a crisp click.";
+\tnow the noun is powered.
+
+Instead of jumping:
+\tif the location is the Control Deck:
+\t\tsay "You hop beside the console.";
+\totherwise:
+\t\tsay "Your head grazes the crawlway ceiling."
+
+Every turn when the copper key is powered:
+\tif the relay console is the holder of the copper key:
+\t\tif the location of the player is the Control Deck:
+\t\t\tsay "The relay hums steadily."
+
+Instead of sleeping when the copper key is powered and the relay console is the holder of the copper key:
+\tend the story finally saying "Station online!"
+"""
+    orig_z8 = compile_z8_story(src, tmp_path / "orig_nested")
+    model = parse_zcode(orig_z8.read_bytes())
+    decomp_src = decompile_to_source(model)
+
+    lint_rep = validate_i7_source(decomp_src)
+    assert lint_rep.is_clean, f"Lint errors: {lint_rep.issues}"
+
+    # Must not emit invalid nested [if ...] inside a single quoted property string
+    assert "A thing can be edible" not in decomp_src
+    assert "You toggle [the noun] with a crisp click." in decomp_src
+
+    recomp_z8 = compile_z8_story(decomp_src, tmp_path / "recomp_nested")
+    assert recomp_z8.is_file()
+
+    dfrotz = DEFAULT_DFROTZ if DEFAULT_DFROTZ.is_file() else (
+        Path(shutil.which("dfrotz")) if shutil.which("dfrotz") else None
+    )
+    if dfrotz and dfrotz.is_file():
+        runner = GameRunner(dfrotz_path=dfrotz)
+        cmds = [
+            "examine relay console",
+            "switch on power core",
+            "examine relay console",
+            "close fuse crate",
+            "examine relay console",
+            "open fuse crate",
+            "take copper key",
+            "put copper key on relay console",
+            "jump",
+            "south",
+            "jump",
+            "north",
+            "sleep",
+        ]
+        orig_tr = runner.run(orig_z8, cmds)
+        recomp_tr = runner.run(recomp_z8, cmds)
+        assert "indicator lamps shine emerald" in recomp_tr.turns[2].response
+        assert "left lamp flickers amber" in recomp_tr.turns[4].response
+        assert "you toggle the power core with a crisp click." in recomp_tr.turns[1].response.lower()
+        assert "you hop beside the console." in recomp_tr.turns[8].response.lower()
+        assert "crawlway ceiling" in recomp_tr.turns[10].response.lower()
+        assert recomp_tr.turns[12].story_ended == orig_tr.turns[12].story_ended is True
+
+

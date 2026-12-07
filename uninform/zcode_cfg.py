@@ -16,7 +16,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 def _append_say_chunk(buf: str, chunk: str) -> str:
     if not chunk:
         return buf
-    if not buf or chunk[0] in ".,;:!?)[]" or buf.endswith((" ", "[", "\n")):
+    if not buf:
+        return chunk
+    if (
+        chunk[0] in " \n.,;:!?)]"
+        or chunk.startswith(("[otherwise]", "[end if]", "[paragraph break]", "[line break]", "[roman type]", "[bold type]", "[italic type]"))
+        or buf.endswith((" ", "[", "\n", "("))
+    ):
         return buf + chunk
     return buf + " " + chunk
 
@@ -53,13 +59,13 @@ def fold_inline_say(s_lines: List[str]) -> Optional[str]:
                     elif sub_ln not in ("stop the action", "continue the action", "rule succeeds", "rule fails"):
                         return None
                     idx_s += 1
-            if not then_s:
+            if not then_s or "[if " in then_s or "[if " in else_s:
                 return None
             sub_blk = f"[if {cond_str}]{then_s}[otherwise]{else_s}[end if]" if else_s else f"[if {cond_str}]{then_s}[end if]"
             out_s = _append_say_chunk(out_s, sub_blk)
         else:
             return None
-    return out_s or None
+    return out_s.strip() or None
 
 
 @dataclass
@@ -420,7 +426,7 @@ def find_natural_loops(blocks: Dict[int, BasicBlock], entry: int) -> Dict[int, S
 
 
 def _safe_i7_str(s: str) -> str:
-    return s.replace('"', "'").strip()
+    return s.replace('"', "'")
 
 
 def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int, _text_depth: int = 0) -> List[str]:
@@ -447,11 +453,14 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
     ipdom = compute_postdominators(blocks)
     natural_loops = find_natural_loops(blocks, start_pc)
     scale = lifter.scale
+    sw_aliases: Dict[int, str] = {}
 
     def _res_val(op: Any, stack: List[str]) -> Optional[str]:
         if isinstance(op, tuple) and op[0] == "var":
             if op[1] == 0:
                 return stack.pop() if stack else None
+            if op[1] in sw_aliases:
+                return sw_aliases[op[1]]
             o = lifter.resolve_object_name(op)
             if o:
                 return o
@@ -466,7 +475,13 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             if o:
                 return o
             if op > 32767:
-                s_val = lifter.resolve_string_block(op) or getattr(lifter.story, "all_strings", {}).get(op * scale)
+                s_val = getattr(lifter.story, "all_strings", {}).get(op * scale)
+                if not s_val and lifter.parser.high_mem <= op * scale < len(lifter.data):
+                    dec_s, _ = lifter.parser.decode_zstring(op * scale)
+                    if dec_s and "\x00" not in dec_s and len(dec_s) < 120 and sum(c.isprintable() for c in dec_s) >= len(dec_s) * 0.9:
+                        s_val = dec_s
+                if not s_val:
+                    s_val = lifter.resolve_string_block(op)
                 if s_val and len(s_val) < 120:
                     return f'"{_safe_i7_str(s_val)}"'
                 return str(op - 65536)
@@ -490,11 +505,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     stmts.append(f'say "{sc}"')
                 continue
 
-            if op == "print_paddr" and zi.ops and isinstance(zi.ops[0], int):
-                sa = zi.ops[0] * scale
-                s_v = lifter.story.all_strings.get(sa)
-                if not s_v and lifter.parser.high_mem <= sa < len(lifter.data):
+            def _decode_sa(sa: int) -> Optional[str]:
+                if lifter.parser.high_mem <= sa < len(lifter.data):
                     s_v, _ = lifter.parser.decode_zstring(sa)
+                    if s_v:
+                        return s_v
+                return lifter.story.all_strings.get(sa)
+
+            if op == "print_paddr" and zi.ops and isinstance(zi.ops[0], int):
+                s_v = _decode_sa(zi.ops[0] * scale)
                 if s_v:
                     sc = _safe_i7_str(s_v)
                     if sc and not (sc.startswith("[") and ": " in sc[:8]):
@@ -666,9 +685,9 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     continue
                 if lifter.print_str_fn and fn == lifter.print_str_fn and isinstance(zi.ops[1], int):
                     sa = zi.ops[1] * scale
-                    s_v = lifter.story.all_strings.get(sa)
-                    if not s_v and lifter.parser.high_mem <= sa < len(lifter.data):
-                        s_v, _ = lifter.parser.decode_zstring(sa)
+                    s_v = lifter.parser.decode_zstring(sa)[0] if lifter.parser.high_mem <= sa < len(lifter.data) else None
+                    if not s_v:
+                        s_v = lifter.story.all_strings.get(sa)
                     if s_v and _safe_i7_str(s_v):
                         stmts.append(f'say "{_safe_i7_str(s_v)}"')
                 elif fn in lifter.adj_setters:
@@ -680,46 +699,24 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
                     stmts.append(f"place {sc_o} in scope")
                 elif lifter.parser.high_mem <= fn * scale < len(lifter.data):
-                    a1 = _res_val(zi.ops[1], stack) or str(zi.ops[1])
-                    stmts.append(f"run phrase_{fn:x} with {a1}")
+                    fn_addr_2n = fn * scale
+                    is_def_p = fn_addr_2n + 4 <= len(lifter.data) and lifter.data[fn_addr_2n:fn_addr_2n + 4] == b"\x02\x2d\x02\xb7"
+                    is_short_p = fn_addr_2n + 6 <= len(lifter.data) and lifter.data[fn_addr_2n:fn_addr_2n + 6] == b"\x02\xa0\x01\x48\xda\x1f"
+                    if is_def_p or is_short_p:
+                        o_p = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack)
+                        if o_p:
+                            tok_p = f"[{o_p.removeprefix('the ')}]" if is_short_p else f"[{o_p}]"
+                            stmts.append(f'say "{tok_p}"')
+                    else:
+                        a1 = _res_val(zi.ops[1], stack) or str(zi.ops[1])
+                        stmts.append(f"run phrase_{fn:x} with {a1}")
                 continue
 
-            if op == "call_vn" and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
+            if op in ("call_vn", "call_vn2") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
                 fn = zi.ops[0]
                 if fn == getattr(lifter, "db_rule_fn", None):
                     continue
-                if getattr(lifter, "set_timed_event_fn", None) and fn == lifter.set_timed_event_fn and len(zi.ops) >= 3 and isinstance(zi.ops[1], int):
-                    t_s = str(zi.ops[2]) if isinstance(zi.ops[2], int) else (_res_val(zi.ops[2], stack) or str(zi.ops[2]))
-                    stmts.append(f"event_{zi.ops[1]:x} triggers in {t_s} turns from now")
-                elif (fn == getattr(lifter, "move_obj_fn", None) or fn in getattr(lifter, "move_obj_fns", ())) and len(zi.ops) >= 3:
-                    o1 = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack)
-                    o2 = lifter.resolve_object_name(zi.ops[2]) or _res_val(zi.ops[2], stack)
-                    if o1 and o2:
-                        o2_raw = o2.removeprefix("the ").strip()
-                        t_dest = lifter.model.things.get(o2_raw) if lifter.model else None
-                        if o2 in ("the player", "yourself"):
-                            stmts.append(f"now {o1} is carried by the player")
-                        elif t_dest and t_dest.kind.lower() == "thing":
-                            stmts.append(f"now {o1} is part of {o2}")
-                        else:
-                            stmts.append(f"move {o1} to {o2}")
-                elif lifter.write_gprop_fn and fn == lifter.write_gprop_fn and len(zi.ops) == 4 and isinstance(zi.ops[2], int):
-                    o_n = lifter.resolve_object_name(zi.ops[1])
-                    p_n = lifter.custom_text_prop_names.get(zi.ops[2]) or lifter.resolve_prop_name(zi.ops[2]) or f"property {zi.ops[2]}"
-                    v_n = _res_val(zi.ops[3], stack) or str(zi.ops[3])
-                    if o_n:
-                        stmts.append(f"now the {p_n} of {o_n} is {v_n}")
-                elif getattr(lifter, "place_in_scope_fn", None) and fn == lifter.place_in_scope_fn:
-                    sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
-                    stmts.append(f"place {sc_o} in scope")
-                elif lifter.parser.high_mem <= fn * scale < len(lifter.data):
-                    arg_strs = [_res_val(a, stack) or str(a) for a in zi.ops[1:]]
-                    stmts.append(f"run phrase_{fn:x} with {' and '.join(arg_strs)}")
-                continue
-
-            if op == "call_vn2" and len(zi.ops) >= 4 and isinstance(zi.ops[0], int):
-                fn = zi.ops[0]
-                if lifter.try_action_addr and fn == lifter.try_action_addr:
+                if lifter.try_action_addr and fn == lifter.try_action_addr and len(zi.ops) >= 4:
                     act_id = zi.ops[3] if isinstance(zi.ops[3], int) else None
                     act_n = lifter.action_names.get(act_id) if act_id is not None else None
                     if not act_n:
@@ -733,56 +730,86 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         stmts.append(f"try {act_n} {n_op}")
                     else:
                         stmts.append(f"try {act_n}")
+                elif getattr(lifter, "set_timed_event_fn", None) and fn == lifter.set_timed_event_fn and len(zi.ops) >= 3 and isinstance(zi.ops[1], int):
+                    t_s = str(zi.ops[2]) if isinstance(zi.ops[2], int) else (_res_val(zi.ops[2], stack) or str(zi.ops[2]))
+                    stmts.append(f"event_{zi.ops[1]:x} triggers in {t_s} turns from now")
+                elif (fn == getattr(lifter, "move_obj_fn", None) or fn in getattr(lifter, "move_obj_fns", ())) and len(zi.ops) >= 3:
+                    o1 = lifter.resolve_object_name(zi.ops[1]) or (None if isinstance(zi.ops[1], int) else _res_val(zi.ops[1], stack))
+                    o2 = lifter.resolve_object_name(zi.ops[2]) or (None if isinstance(zi.ops[2], int) else _res_val(zi.ops[2], stack))
+                    if o1 and o2:
+                        o2_raw = o2.removeprefix("the ").strip()
+                        t_dest = lifter.model.things.get(o2_raw) if lifter.model else None
+                        if o2 in ("the player", "yourself"):
+                            stmts.append(f"now {o1} is carried by the player")
+                        elif t_dest and t_dest.kind.lower() == "thing":
+                            stmts.append(f"now {o1} is part of {o2}")
+                        else:
+                            stmts.append(f"move {o1} to {o2}")
+                elif lifter.write_gprop_fn and fn == lifter.write_gprop_fn and len(zi.ops) == 4 and isinstance(zi.ops[2], int):
+                    o_n = lifter.resolve_object_name(zi.ops[1])
+                    p_n = lifter.custom_text_prop_names.get(zi.ops[2]) or lifter.resolve_prop_name(zi.ops[2]) or f"property {zi.ops[2]}"
+                    v_n = _res_val(zi.ops[3], stack) or ("0" if isinstance(zi.ops[3], tuple) else str(zi.ops[3]))
+                    if o_n:
+                        stmts.append(f"now the {p_n} of {o_n} is {v_n}")
                 elif getattr(lifter, "place_in_scope_fn", None) and fn == lifter.place_in_scope_fn:
-                    sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
+                    sc_o = lifter.resolve_object_name(zi.ops[1]) or ("0" if isinstance(zi.ops[1], tuple) else str(zi.ops[1]))
                     stmts.append(f"place {sc_o} in scope")
-                elif fn != getattr(lifter, "db_rule_fn", None) and lifter.parser.high_mem <= fn * scale < len(lifter.data):
-                    arg_strs = [_res_val(a, stack) or str(a) for a in zi.ops[1:]]
+                elif lifter.parser.high_mem <= fn * scale < len(lifter.data):
+                    arg_strs = [_res_val(a, stack) or ("0" if isinstance(a, tuple) else str(a)) for a in zi.ops[1:]]
                     stmts.append(f"run phrase_{fn:x} with {' and '.join(arg_strs)}")
                 continue
 
-            if op == "call_2s" and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
-                fn = zi.ops[0]
-                if lifter.follow_rule_fn and fn == lifter.follow_rule_fn and isinstance(zi.ops[1], int):
-                    rh = lifter.addr_to_rule_heading.get(zi.ops[1] * scale)
-                    stmts.append(f"follow the {rh}" if rh else f"follow the rule_{zi.ops[1]:x} rule")
-                    if zi.store == 0:
+            def _handle_value_call(fn: int, c_args: List[Any], store_t: Optional[int]) -> None:
+                if not c_args:
+                    return
+                if lifter.follow_rule_fn and fn == lifter.follow_rule_fn and isinstance(c_args[0], int):
+                    rh = lifter.addr_to_rule_heading.get(c_args[0] * scale)
+                    stmts.append(f"follow the {rh}" if rh else f"follow the rule_{c_args[0]:x} rule")
+                    if store_t == 0:
                         stack.append("rule_result")
                 elif fn in getattr(lifter, "test_attr_setters", {}):
-                    o_n = _res_val(zi.ops[1], stack)
-                    if o_n and zi.store == 0:
+                    o_n = _res_val(c_args[0], stack)
+                    if o_n and store_t == 0:
                         stack.append(f"{o_n} is {lifter.test_attr_setters[fn]}")
-                elif zi.store == 0:
-                    o_n = _res_val(zi.ops[1], stack) or "it"
-                    stack.append(f"result of fn_{fn:x} for {o_n}")
-                continue
-
-            if op == "call_vs" and len(zi.ops) >= 3 and isinstance(zi.ops[0], int):
-                fn = zi.ops[0]
-                if getattr(lifter, "table_lookup_fn", None) and fn == lifter.table_lookup_fn and len(zi.ops) >= 4 and isinstance(zi.ops[1], int):
-                    col_s = str(zi.ops[2]) if isinstance(zi.ops[2], int) else (_res_val(zi.ops[2], stack) or str(zi.ops[2]))
-                    row_s = str(zi.ops[3]) if isinstance(zi.ops[3], int) else (_res_val(zi.ops[3], stack) or str(zi.ops[3]))
-                    if zi.store == 0:
-                        stack.append(f"entry {col_s} of row {row_s} of Table_{zi.ops[1]:x}")
-                elif fn == getattr(lifter, "of_class_fn", None) and isinstance(zi.ops[2], int) and zi.ops[2] in getattr(lifter, "kind_id_to_name", {}):
-                    o1 = _res_val(zi.ops[1], stack)
-                    kn = lifter.kind_id_to_name[zi.ops[2]]
-                    if o1 and zi.store == 0:
+                elif getattr(lifter, "table_lookup_fn", None) and fn == lifter.table_lookup_fn and len(c_args) >= 3 and isinstance(c_args[0], int):
+                    col_s = str(c_args[1]) if isinstance(c_args[1], int) else (_res_val(c_args[1], stack) or str(c_args[1]))
+                    row_s = str(c_args[2]) if isinstance(c_args[2], int) else (_res_val(c_args[2], stack) or str(c_args[2]))
+                    if store_t == 0:
+                        stack.append(f"entry {col_s} of row {row_s} of Table_{c_args[0]:x}")
+                elif fn == getattr(lifter, "of_class_fn", None) and len(c_args) >= 2 and isinstance(c_args[1], int) and c_args[1] in getattr(lifter, "kind_id_to_name", {}):
+                    o1 = _res_val(c_args[0], stack)
+                    kn = lifter.kind_id_to_name[c_args[1]]
+                    if o1 and store_t == 0:
                         art = "an" if kn[0] in "aeiou" else "a"
                         stack.append(f"{o1} is {art} {kn}")
-                elif fn in getattr(lifter, "rel_test_fns", {}):
-                    o1 = _res_val(zi.ops[1], stack)
-                    o2 = _res_val(zi.ops[2], stack)
-                    if o1 and o2 and zi.store == 0:
+                elif fn in getattr(lifter, "rel_test_fns", {}) and len(c_args) >= 2:
+                    o1 = _res_val(c_args[0], stack)
+                    o2 = _res_val(c_args[1], stack)
+                    if o1 and o2 and store_t == 0:
                         stack.append(f"{o1} {lifter.rel_test_fns[fn]} {o2}")
-                elif fn == getattr(lifter, "test_scope_fn", None):
-                    o1 = _res_val(zi.ops[1], stack)
-                    o2 = _res_val(zi.ops[2], stack)
-                    if o1 and o2 and zi.store == 0:
+                elif fn == getattr(lifter, "test_scope_fn", None) and len(c_args) >= 2:
+                    o1 = _res_val(c_args[0], stack)
+                    o2 = _res_val(c_args[1], stack)
+                    if o1 and o2 and store_t == 0:
                         stack.append(f"{o1} can see {o2}")
-                elif zi.store == 0:
-                    o1 = _res_val(zi.ops[1], stack) or "it"
-                    stack.append(f"result of fn_{fn:x} for {o1}")
+                elif fn in getattr(lifter, "location_of_fns", ()):
+                    o1 = _res_val(c_args[0], stack)
+                    if o1 and store_t == 0:
+                        stack.append(f"the location of {o1}")
+                elif fn == getattr(lifter, "holder_of_fn", None) or fn in getattr(lifter, "holder_of_fns", ()):
+                    o1 = _res_val(c_args[0], stack)
+                    if o1 and store_t == 0:
+                        stack.append(f"the holder of {o1}")
+                elif fn == getattr(lifter, "mstack_fn", None) or fn in getattr(lifter, "mstack_fns", ()):
+                    _res_val(c_args[0], stack)
+                    if store_t == 0:
+                        stack.append("__MSTACK_PARAM__")
+                elif store_t == 0:
+                    o1 = _res_val(c_args[0], stack) or "0"
+                    stack.append(f"(result of fn_{fn:x} for {o1})")
+
+            if op in ("call_2s", "call_vs") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
+                _handle_value_call(zi.ops[0], zi.ops[1:], zi.store)
                 continue
 
             if op == "get_parent" and zi.ops:
@@ -795,14 +822,22 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 o1 = lifter.resolve_object_name(zi.ops[0])
                 a_n = lifter.resolve_attr_name(zi.ops[1])
                 if o1 and a_n:
-                    stmts.append(f"now {o1} is {a_n}")
+                    if a_n == "worn":
+                        stmts.append(f"now {o1} is worn by the player")
+                    else:
+                        stmts.append(f"now {o1} is {a_n}")
                 continue
 
             if op == "clear_attr" and len(zi.ops) == 2 and isinstance(zi.ops[1], int):
                 o1 = lifter.resolve_object_name(zi.ops[0])
                 a_n = lifter.resolve_attr_name(zi.ops[1])
                 if o1 and a_n:
-                    stmts.append(f"now {o1} is not {a_n}")
+                    if a_n == "worn":
+                        has_later_move = any(zi2.op in ("remove_obj", "insert_obj") for zi2 in blk.insts[idx+1:])
+                        if not has_later_move:
+                            stmts.append(f"move {o1} to the location")
+                    else:
+                        stmts.append(f"now {o1} is not {a_n}")
                 continue
 
             if op == "insert_obj" and len(zi.ops) == 2:
@@ -821,7 +856,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             if op == "loadw" and len(zi.ops) >= 2 and zi.store == 0:
                 gv_b = getattr(lifter, "gv_base", None)
                 gv_slots = getattr(lifter, "gv_slot_names", {})
-                if gv_b is not None and zi.ops[0] == gv_b and isinstance(zi.ops[1], int) and zi.ops[1] in gv_slots:
+                if zi.ops[1] == ("var", 0) and stack and stack[-1] == "__MSTACK_PARAM__":
+                    stack.pop()
+                    stack.append("__MSTACK_VAL__")
+                elif gv_b is not None and zi.ops[0] == gv_b and isinstance(zi.ops[1], int) and zi.ops[1] in gv_slots:
                     stack.append(gv_slots[zi.ops[1]])
                 continue
 
@@ -855,7 +893,11 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         stmts.append(f'end the story {"finally " if is_fin else ""}saying "{_safe_i7_str(es)}"')
                         continue
                 vn = lifter.resolve_var_name(v_num)
-                if vn and isinstance(val_op, int):
+                if v_num == 255:
+                    vs_sw = _res_val(val_op, stack)
+                    if vs_sw:
+                        sw_aliases[255] = vs_sw
+                elif vn and isinstance(val_op, int):
                     stmts.append(f"now {vn} is {val_op}")
                 elif not vn and isinstance(v_num, int) and v_num >= 0x60 and v_num not in (0xc5, 0xfb, getattr(lifter, "debug_rules_var", -1)):
                     vs = _res_val(val_op, stack)
@@ -863,11 +905,24 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         stmts.append(f"now global_{v_num} is {vs}")
                 continue
 
+            if op == "pull" and zi.ops:
+                v_num = zi.ops[0][1] if isinstance(zi.ops[0], tuple) else zi.ops[0]
+                popped_sw = stack.pop() if stack else None
+                if v_num == 255:
+                    if popped_sw and not popped_sw.startswith("__"):
+                        sw_aliases[255] = popped_sw
+                    else:
+                        sw_aliases.pop(255, None)
+                continue
+
             if op in ("add", "sub", "mul", "div", "mod") and len(zi.ops) == 2 and zi.store == 0:
                 a_s = str(zi.ops[0]) if isinstance(zi.ops[0], int) else (_res_val(zi.ops[0], stack) or str(zi.ops[0]))
                 b_s = str(zi.ops[1]) if isinstance(zi.ops[1], int) else (_res_val(zi.ops[1], stack) or str(zi.ops[1]))
-                sym = {"add": "+", "sub": "-", "mul": "*", "div": "/", "mod": "mod"}[op]
-                stack.append(f"({a_s} {sym} {b_s})")
+                if op == "mod":
+                    stack.append(f"(remainder after dividing {a_s} by {b_s})")
+                else:
+                    sym = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[op]
+                    stack.append(f"({a_s} {sym} {b_s})")
                 continue
 
             if op in ("add", "sub") and len(zi.ops) == 2 and zi.store is not None and zi.store >= 0x10:
@@ -912,23 +967,41 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     if o1 and o2:
                         cond_expr = f"{o1} is in {o2}"
                 elif op == "je" and len(zi.ops) >= 2:
-                    if zi.ops[0] == ("var", getattr(lifter, "action_var", -1)) and isinstance(zi.ops[1], int):
-                        act_name = getattr(lifter, "action_names", {}).get(zi.ops[1])
-                        if act_name:
+                    if zi.ops[0] == ("var", getattr(lifter, "action_var", -1)) and any(isinstance(x, int) for x in zi.ops[1:]):
+                        act_map = getattr(lifter, "action_names", {})
+                        act_names = [act_map.get(x) for x in zi.ops[1:] if isinstance(x, int) and act_map.get(x)]
+                        if act_names:
                             h_low = heading.lower()
-                            if act_name in h_low or any(w in h_low for w in act_name.split()):
-                                cond_expr = "__DEBUG_RULES_ZERO__"
-                            else:
-                                cond_expr = f"we are {act_name}"
+                            if any(an in h_low or any(w in h_low for w in an.split()) for an in act_names):
+                                if "except " in h_low and blk.true_target is not None and blk.false_target is not None and blk.true_target > blk.false_target:
+                                    cond_expr = "__DEBUG_RULES_FALSE__"
+                                else:
+                                    cond_expr = "__DEBUG_RULES_ZERO__"
+                            elif len(act_names) == 1:
+                                cond_expr = f"we are {act_names[0]}"
+                    elif zi.ops[0] == ("var", 0) and stack and stack[-1] == "__MSTACK_VAL__":
+                        stack.pop()
+                        cond_expr = "__DEBUG_RULES_ZERO__"
                     elif (
                         isinstance(zi.ops[0], tuple)
                         and zi.ops[0][0] == "var"
-                        and zi.ops[0][1] in (
-                            getattr(lifter, "noun_var", -1),
-                            getattr(lifter, "second_var", -1),
-                            getattr(lifter, "location_var", -1),
-                            getattr(lifter, "actor_var", -1),
-                            getattr(lifter, "player_var", -1),
+                        and zi.ops[0][1] == getattr(lifter, "actor_var", -1)
+                        and zi.ops[1] == ("var", getattr(lifter, "player_var", -1))
+                        and not any(k in heading.lower() for k in ("asking", "persuasion", "anyone"))
+                    ):
+                        cond_expr = "__DEBUG_RULES_ZERO__"
+                    elif (
+                        isinstance(zi.ops[0], tuple)
+                        and zi.ops[0][0] == "var"
+                        and (
+                            zi.ops[0][1] in (
+                                getattr(lifter, "noun_var", -1),
+                                getattr(lifter, "second_var", -1),
+                                getattr(lifter, "location_var", -1),
+                                getattr(lifter, "actor_var", -1),
+                                getattr(lifter, "player_var", -1),
+                            )
+                            or sw_aliases.get(zi.ops[0][1]) in ("the noun", "the second noun", "the location", "the person asked", "the player")
                         )
                         and isinstance(zi.ops[1], int)
                     ):
@@ -973,7 +1046,9 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         cond_expr = "__DEBUG_RULES_ZERO__" if zi.ops[0] == 0 else "__DEBUG_RULES_FALSE__"
                     else:
                         v1 = _res_val(zi.ops[0], stack)
-                        if v1:
+                        if v1 == "__MSTACK_VAL__":
+                            cond_expr = "__DEBUG_RULES_FALSE__" if (blk.true_target is not None and blk.false_target is not None and blk.true_target > blk.false_target) else "__DEBUG_RULES_ZERO__"
+                        elif v1:
                             # jz branches when value == 0 (false), so true_target means value == 0
                             if " is " in v1 or " can " in v1:
                                 cond_expr = f"not ({v1})"
@@ -1120,7 +1195,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
         return lines
 
     raw_lines = _lift_region(start_pc, None)
-    # Clean consecutive say statements / trailing paragraph breaks
+    # Clean & merge consecutive same-indent say statements / trailing paragraph breaks
     cleaned: List[str] = []
     for ln in raw_lines:
         if ln == "say paragraph break":
@@ -1131,7 +1206,24 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             kw = "if " if ln.lstrip().startswith("if ") else "while "
             inner = ln.lstrip()[len(kw) + 5 : -2]
             ln = f"{lead}{kw}{_negate_simple(inner)}:"
-        cleaned.append(ln)
+        m_cur = re.match(r'^(\t*)say "(.*)"$', ln)
+        m_prv = re.match(r'^(\t*)say "(.*)"$', cleaned[-1]) if cleaned else None
+        if m_cur and m_prv and m_cur.group(1) == m_prv.group(1):
+            merged_txt = _append_say_chunk(m_prv.group(2), m_cur.group(2))
+            cleaned[-1] = f'{m_prv.group(1)}say "{merged_txt}"'
+        else:
+            cleaned.append(ln)
+    final_cleaned: List[str] = []
+    for idx_fc, ln in enumerate(cleaned):
+        if not heading.endswith(("_p10", "_p14", "_p21")):
+            m_f = re.match(r'^(\t*)say "(.*)"$', ln)
+            if m_f:
+                nxt_fc = cleaned[idx_fc + 1].lstrip() if idx_fc + 1 < len(cleaned) else ""
+                keep_trail = nxt_fc.startswith(("if ", "otherwise:")) or nxt_fc.startswith('say "')
+                txt_fc = m_f.group(2).lstrip() if keep_trail else m_f.group(2).strip()
+                ln = f'{m_f.group(1)}say "{txt_fc}"'
+        final_cleaned.append(ln)
+    cleaned = final_cleaned
     if not cleaned and start_pc in blocks:
         entry_blk = blocks[start_pc]
         if entry_blk.insts:

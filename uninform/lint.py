@@ -47,7 +47,7 @@ def validate_i7_source(source_text: str, story_name: str = "story.ni") -> LintRe
     undef_phrases = len(phrase_uses - phrase_defs)
 
     # 5. Undeclared fn_<hex>
-    fn_defs = set(re.findall(r"(?m)^To decide which number is result of (fn_[0-9a-f]+)", no_q))
+    fn_defs = set(re.findall(r"(?m)^To decide which [a-zA-Z0-9_ ]+ is result of (fn_[0-9a-f]+)", no_q))
     fn_uses = set(re.findall(r"\b(fn_[0-9a-f]+)\b", no_q))
     undef_fns = len(fn_uses - fn_defs)
 

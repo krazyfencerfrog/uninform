@@ -569,3 +569,63 @@ def test_toolchain_and_interpreter_env_overrides(tmp_path, monkeypatch):
     assert glulxe == fake_glulxe
     assert dfrotz == fake_dfrotz
 
+
+def test_zcode_fold_inline_say_rejects_nested_if_and_preserves_spacing():
+    from uninform.zcode_cfg import fold_inline_say, _append_say_chunk
+
+    # Boundary spacing around inline substitutions and punctuation
+    assert _append_say_chunk("You inspect", "[the noun]") == "You inspect [the noun]"
+    assert _append_say_chunk("You inspect ", "[the noun]") == "You inspect [the noun]"
+    assert _append_say_chunk("[the noun]", ".") == "[the noun]."
+    assert _append_say_chunk("[end if]", "ahead.") == "[end if] ahead."
+
+    # Single-level inline conditional folds cleanly
+    single = [
+        'say "A brass dial sits on the panel."',
+        "if the panel is open:",
+        '\tsay "Its gears spin fast."',
+        "otherwise:",
+        '\tsay "Its shutter is closed."',
+    ]
+    assert fold_inline_say(single) == (
+        "A brass dial sits on the panel. "
+        "[if the panel is open]Its gears spin fast.[otherwise]Its shutter is closed.[end if]"
+    )
+
+    # Nested [if ...] inside an inline conditional must return None so caller emits a `To say` phrase
+    nested_chunk = [
+        "if flag is 1:",
+        '\tsay "[if panel is open]Spinning[otherwise]Stopped[end if]"',
+    ]
+    assert fold_inline_say(nested_chunk) is None
+
+    nested_block = [
+        "if flag is 1:",
+        "\tif panel is open:",
+        '\t\tsay "Spinning"',
+    ]
+    assert fold_inline_say(nested_block) is None
+
+
+def test_lint_accepts_non_number_fn_return_types():
+    from uninform.lint import validate_i7_source
+
+    src = """"Return Types" by Tester
+
+Lab is a room.
+The orb is a thing in Lab.
+
+To decide which room is result of fn_44eb for (x - a value):
+\tdecide on Lab.
+
+To decide which thing is result of fn_54b4 for (x - a value):
+\tdecide on the orb.
+
+When play begins:
+\tif result of fn_44eb for 1 is Lab and result of fn_54b4 for the player is the orb:
+\t\tsay "Ready."
+"""
+    report = validate_i7_source(src)
+    assert report.is_clean, f"Unexpected lint issues: {report.issues}"
+
+
