@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  cross-platform:
+    name: Pure-Python Tests (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies and package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+          python -m pip install -e .
+
+      - name: Run unit test suite
+        run: pytest -v -rs tests/
+
+  integration-ubuntu:
+    name: Full Toolchain Integration Tests (ubuntu-latest / Python 3.11)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache Inform 7 & interpreter toolchain
+        id: toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: toolchain
+          key: inform7-6m62-interpreters-v1-${{ runner.os }}
+
+      - name: Install Inform 7 (6M62), Inform 6, CheapGlk, Glulxe, and Dumb Frotz
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/if_dl /tmp/if_build toolchain/bin toolchain/lib/x86_64-linux-gnu/inform7-ide toolchain/share/inform7-ide
+
+          curl -fL -o /tmp/if_dl/inform7-ide.deb https://github.com/ptomato/inform7-ide/releases/download/2.0.0-rc2/inform7-ide_2.0.0-1_amd64.deb
+          dpkg-deb -x /tmp/if_dl/inform7-ide.deb /tmp/if_build/deb
+          cp -a /tmp/if_build/deb/usr/lib/x86_64-linux-gnu/inform7-ide/* toolchain/lib/x86_64-linux-gnu/inform7-ide/
+          cp -a /tmp/if_build/deb/usr/share/inform7-ide/* toolchain/share/inform7-ide/
+
+          curl -fL -o /tmp/if_dl/cheapglk.tar.gz https://github.com/erkyrath/cheapglk/archive/refs/heads/master.tar.gz
+          curl -fL -o /tmp/if_dl/glulxe.tar.gz https://github.com/erkyrath/glulxe/archive/refs/heads/master.tar.gz
+          curl -fL -o /tmp/if_dl/frotz.tar.gz https://gitlab.com/DavidGriffith/frotz/-/archive/master/frotz-master.tar.gz
+
+          tar -xzf /tmp/if_dl/cheapglk.tar.gz -C /tmp/if_build
+          tar -xzf /tmp/if_dl/glulxe.tar.gz -C /tmp/if_build
+          tar -xzf /tmp/if_dl/frotz.tar.gz -C /tmp/if_build
+
+          mv /tmp/if_build/cheapglk-master /tmp/if_build/cheapglk
+          mv /tmp/if_build/glulxe-master /tmp/if_build/glulxe
+          mv /tmp/if_build/frotz-master /tmp/if_build/frotz
+
+          make -C /tmp/if_build/cheapglk -j4
+          make -C /tmp/if_build/glulxe -j4
+          make -C /tmp/if_build/frotz dumb -j4
+
+          cp /tmp/if_build/glulxe/glulxe /tmp/if_build/frotz/dfrotz toolchain/bin/
+
+      - name: Verify toolchain binaries
+        run: |
+          test -x toolchain/lib/x86_64-linux-gnu/inform7-ide/retrospective/6M62/ni
+          test -x toolchain/lib/x86_64-linux-gnu/inform7-ide/inform6
+          test -d toolchain/share/inform7-ide/retrospective/6M62/Internal
+          test -x toolchain/bin/glulxe
+          test -x toolchain/bin/dfrotz
+
+      - name: Install dependencies and package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+          python -m pip install -e .
+
+      - name: Run full test suite (require zero skips)
+        run: |
+          pytest -v -rs --junitxml=/tmp/junit.xml tests/
+          python -c "
+          import xml.etree.ElementTree as ET, sys
+          root = ET.parse('/tmp/junit.xml').getroot()
+          skipped = sum(int(ts.attrib.get('skipped', 0)) for ts in root.iter('testsuite'))
+          if skipped > 0:
+              sys.exit(f'Expected 0 skipped tests in full toolchain integration job, got {skipped}')
+          "

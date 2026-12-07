@@ -39,10 +39,12 @@ def test_table_codegen():
     assert '"Salad"\t7' in src
 
 
-import shutil
-from uninform.compiler import DEFAULT_NI_BIN
+from uninform.compiler import resolve_toolchain_paths
 
-@pytest.mark.skipif(not DEFAULT_NI_BIN.is_file() and not shutil.which("ni"), reason="Inform 7 toolchain not found")
+_NI_BIN, _, _I6_BIN = resolve_toolchain_paths()
+
+
+@pytest.mark.skipif(_NI_BIN is None or _I6_BIN is None, reason="Inform 7 toolchain not found")
 def test_table_glulx_extraction_sentinels(tmp_path):
     """Verify that Glulx table extraction normalizes TABLE_NOVALUE (0xdeadce11) into '--' and respects COL_HSIZE."""
     from uninform.compiler import compile_source

@@ -3,17 +3,18 @@ Tests for Z-Machine parser, topology extraction, and roundtrip recompilation.
 """
 
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import pytest
 
+from uninform.compiler import resolve_toolchain_paths
+from uninform.runner import DEFAULT_DFROTZ
 from uninform.zcode import parse_zcode
 from uninform.codegen import decompile_to_source
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-NI_BIN = REPO_ROOT / "toolchain/lib/x86_64-linux-gnu/inform7-ide/retrospective/6M62/ni"
-INTERNAL_DIR = REPO_ROOT / "toolchain/share/inform7-ide/retrospective/6M62/Internal"
-INFORM6_BIN = REPO_ROOT / "toolchain/lib/x86_64-linux-gnu/inform7-ide/inform6"
+NI_BIN, INTERNAL_DIR, INFORM6_BIN = resolve_toolchain_paths()
 
 
 def compile_z8_story(source_text: str, tmp_path: Path) -> Path:
@@ -42,6 +43,7 @@ def compile_z8_story(source_text: str, tmp_path: Path) -> Path:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         errors="replace"
     )
     assert ni_res.returncode == 0, f"ni failed: {ni_res.stderr or ni_res.stdout}"
@@ -53,6 +55,7 @@ def compile_z8_story(source_text: str, tmp_path: Path) -> Path:
         [str(INFORM6_BIN), "-v8", "-w", str(auto_inf), str(output_z8)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         errors="replace"
     )
     assert i6_res.returncode == 0, f"inform6 failed: {i6_res.stderr or i6_res.stdout}"
@@ -62,7 +65,7 @@ def compile_z8_story(source_text: str, tmp_path: Path) -> Path:
 
 
 
-@pytest.mark.skipif(not NI_BIN.is_file(), reason="Inform 7 toolchain not found")
+@pytest.mark.skipif(not NI_BIN or not INFORM6_BIN, reason="Inform 7 toolchain not found")
 def test_z8_grammar_and_rule_extraction(tmp_path):
     src = """
 "Z-Code Grammar Story" by Author
@@ -101,15 +104,16 @@ Instead of pondering the ancient tome:
     assert recompiled_z8.is_file()
 
     # If dfrotz is available, test interpreter execution
-    dfrotz = REPO_ROOT / "toolchain/bin/dfrotz"
-    if not dfrotz.is_file():
-        dfrotz = REPO_ROOT / "toolchain/frotz/dfrotz"
+    dfrotz = DEFAULT_DFROTZ if DEFAULT_DFROTZ.is_file() else (
+        Path(shutil.which("dfrotz")) if shutil.which("dfrotz") else (REPO_ROOT / "toolchain/frotz/dfrotz")
+    )
     if dfrotz.is_file():
         p = subprocess.run(
             [str(dfrotz), "-m", str(recompiled_z8)],
             input="ponder ancient tome\nquit\ny\n",
             capture_output=True,
             text=True,
+            encoding="utf-8",
             errors="replace"
         )
         assert "Ancient secrets unfold before your eyes." in p.stdout

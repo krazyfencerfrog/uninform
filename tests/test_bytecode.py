@@ -3,11 +3,15 @@ Unit tests for the Glulx bytecode disassembler and semantic rule lifter.
 """
 
 from pathlib import Path
+import shutil
 import pytest
 
 from uninform.glulx import parse_glulx
 from uninform.bytecode import GlulxLifter, GLULX_OPCODES
-from uninform.compiler import compile_source, DEFAULT_NI_BIN as NI_BIN
+from uninform.compiler import compile_source, resolve_toolchain_paths
+
+NI_BIN, _, I6_BIN = resolve_toolchain_paths()
+HAS_INFORM_TOOLCHAIN = NI_BIN is not None and I6_BIN is not None
 
 
 def compile_i7_story(src: str, tmp_path: Path) -> Path:
@@ -32,7 +36,7 @@ def test_glulx_opcode_coverage():
 
 
 
-@pytest.mark.skipif(not NI_BIN.is_file(), reason="Inform 7 toolchain not found")
+@pytest.mark.skipif(not HAS_INFORM_TOOLCHAIN, reason="Inform 7 toolchain not found")
 def test_lifter_containment_and_attribute_branch(tmp_path):
     """Verify lifting of general 'if the player carries X: ... otherwise: ...' branching rules."""
     from uninform.compiler import compile_source
@@ -67,7 +71,7 @@ Instead of opening the heavy chest:
     assert "The heavy chest is firmly locked shut." in decomp_src
 
 
-@pytest.mark.skipif(not NI_BIN.is_file(), reason="Inform 7 toolchain not found")
+@pytest.mark.skipif(not HAS_INFORM_TOOLCHAIN, reason="Inform 7 toolchain not found")
 def test_lifter_multi_condition_branch(tmp_path):
     """Verify lifting of compound 'if A and B: ... otherwise: ...' branching rules."""
     from uninform.compiler import compile_source

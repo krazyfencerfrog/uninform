@@ -538,3 +538,34 @@ def test_zcode_timed_event_and_global_var_storew_lifting():
     lines = lift_routine_via_cfg(lifter, "Instead of pulling lever", r_addr + 1, p)
     assert f"event_{ev_addr // 8:x} triggers in 3 turns from now" in lines
     assert "now stage count is 7" in lines
+
+
+def test_toolchain_and_interpreter_env_overrides(tmp_path, monkeypatch):
+    """Verify UNINFORM_* env overrides resolve compiler and interpreter paths."""
+    from uninform.compiler import resolve_toolchain_paths
+    from uninform.runner import resolve_interpreter_paths
+
+    fake_ni = tmp_path / "ni"
+    fake_i6 = tmp_path / "inform6"
+    fake_internal = tmp_path / "Internal"
+    fake_glulxe = tmp_path / "glulxe"
+    fake_dfrotz = tmp_path / "dfrotz"
+    for f in (fake_ni, fake_i6, fake_glulxe, fake_dfrotz):
+        f.write_text("stub", encoding="utf-8")
+    fake_internal.mkdir()
+
+    monkeypatch.setenv("UNINFORM_NI_BIN", str(fake_ni))
+    monkeypatch.setenv("UNINFORM_INFORM6_BIN", str(fake_i6))
+    monkeypatch.setenv("UNINFORM_INTERNAL_DIR", str(fake_internal))
+    monkeypatch.setenv("UNINFORM_GLULXE", str(fake_glulxe))
+    monkeypatch.setenv("UNINFORM_DFROTZ", str(fake_dfrotz))
+
+    ni, internal, i6 = resolve_toolchain_paths()
+    assert ni == fake_ni
+    assert internal == fake_internal
+    assert i6 == fake_i6
+
+    glulxe, dfrotz = resolve_interpreter_paths()
+    assert glulxe == fake_glulxe
+    assert dfrotz == fake_dfrotz
+

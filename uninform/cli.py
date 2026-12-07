@@ -21,8 +21,8 @@ from uninform.zcode import parse_zcode
 from uninform.analyzer import StoryAnalyzer
 from uninform.codegen import decompile_to_source
 from uninform.solver import Inform7Solver
-from uninform.runner import DEFAULT_DFROTZ, DEFAULT_GLULXE, DifferentialTester
-from uninform.compiler import DEFAULT_INFORM6_BIN, DEFAULT_NI_BIN, compile_source
+from uninform.runner import DEFAULT_DFROTZ, DEFAULT_GLULXE, DifferentialTester, resolve_interpreter_paths
+from uninform.compiler import DEFAULT_INFORM6_BIN, DEFAULT_NI_BIN, compile_source, resolve_toolchain_paths
 from uninform.model import WorldModel
 from uninform.regression import CorpusRegressionRunner
 from uninform.package import export_project_bundle, count_bundle_assets
@@ -304,16 +304,19 @@ def main() -> None:
     if args.verify:
         is_z_in = args.input.suffix.lower() in (".z5", ".z8", ".zblorb")
         if not args.recompiled:
-            if not DEFAULT_NI_BIN.is_file() and not shutil.which("ni"):
+            ni_bin, _, i6_bin = resolve_toolchain_paths()
+            if ni_bin is None:
                 sys.stderr.write(f"Error: Inform 7 compiler 'ni' not found at {DEFAULT_NI_BIN} or on PATH.\n")
                 sys.exit(2)
-            if not DEFAULT_INFORM6_BIN.is_file() and not shutil.which("inform6"):
+            if i6_bin is None:
                 sys.stderr.write(f"Error: Inform 6 compiler not found at {DEFAULT_INFORM6_BIN} or on PATH.\n")
                 sys.exit(2)
-        interp_bin = DEFAULT_DFROTZ if is_z_in else DEFAULT_GLULXE
+        glulxe_bin, dfrotz_bin = resolve_interpreter_paths()
+        interp_bin = dfrotz_bin if is_z_in else glulxe_bin
         interp_name = "dfrotz" if is_z_in else "glulxe"
-        if not interp_bin.is_file() and not shutil.which(interp_name):
-            sys.stderr.write(f"Error: Interpreter '{interp_name}' not found at {interp_bin} or on PATH.\n")
+        if interp_bin is None:
+            default_interp = DEFAULT_DFROTZ if is_z_in else DEFAULT_GLULXE
+            sys.stderr.write(f"Error: Interpreter '{interp_name}' not found at {default_interp} or on PATH.\n")
             sys.exit(2)
 
     try:

@@ -3,37 +3,23 @@ Turn-by-turn differential playthrough tests.
 """
 
 from pathlib import Path
+import shutil
 import pytest
 
-from uninform.compiler import compile_source
+from uninform.compiler import compile_source, resolve_toolchain_paths
 from uninform.analyzer import StoryAnalyzer
 from uninform.codegen import decompile_to_source
 from uninform.glulx import parse_glulx
 from uninform.zcode import parse_zcode
 from uninform.solver import Inform7Solver
-from uninform.runner import GameRunner, DifferentialTester
+from uninform.runner import GameRunner, DifferentialTester, DEFAULT_GLULXE, DEFAULT_DFROTZ
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-NI_BIN = REPO_ROOT / "toolchain/lib/x86_64-linux-gnu/inform7-ide/retrospective/6M62/ni"
-GLULXE_BIN = REPO_ROOT / "toolchain/bin/glulxe"
-DFROTZ_BIN = REPO_ROOT / "toolchain/bin/dfrotz"
-
+NI_BIN, _, I6_BIN = resolve_toolchain_paths()
+GLULXE_BIN = DEFAULT_GLULXE if DEFAULT_GLULXE.is_file() else (Path(shutil.which("glulxe")) if shutil.which("glulxe") else None)
+DFROTZ_BIN = DEFAULT_DFROTZ if DEFAULT_DFROTZ.is_file() else (Path(shutil.which("dfrotz")) if shutil.which("dfrotz") else None)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-@pytest.mark.skipif(not GLULXE_BIN.is_file() or not NI_BIN.is_file(), reason="glulxe or ni toolchain missing")
+@pytest.mark.skipif(not GLULXE_BIN or not NI_BIN or not I6_BIN, reason="glulxe or ni toolchain missing")
 def test_differential_lethal_item_and_modes(tmp_path):
     """Test differential parity with lethal items and multi-mode coverage."""
     src = """
