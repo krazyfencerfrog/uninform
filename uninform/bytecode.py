@@ -2734,8 +2734,10 @@ class ZCodeLifter:
         self.move_obj_fn: Optional[int] = None
         self.move_obj_fns: Set[int] = set()
         self.wear_obj_fns: Set[int] = set()
+        self.part_obj_fns: Set[int] = set()
         mov_c: Dict[int, int] = {}
         wear_c: Dict[int, int] = {}
+        part_c: Dict[int, int] = {}
         world_oids = {o.obj_index for o in getattr(self.story, "objects", []) if o.obj_index > 15}
         from uninform.zcode_cfg import decode_z_inst
 
@@ -2815,16 +2817,21 @@ class ZCodeLifter:
                     pc_w = zi_w.next_pc
                 if is_wear and not writes_comp:
                     wear_c[fn_m] = wear_c.get(fn_m, 0) + 1
+                elif writes_comp:
+                    part_c[fn_m] = part_c.get(fn_m, 0) + 1
                 else:
                     mov_c[fn_m] = mov_c.get(fn_m, 0) + 1
         if wear_c:
             self.wear_obj_fns = set(wear_c.keys())
+        if part_c:
+            self.part_obj_fns = set(part_c.keys()) - self.wear_obj_fns
         if mov_c:
-            self.move_obj_fns = set(mov_c.keys()) - self.wear_obj_fns
-            self.move_obj_fn = max(self.move_obj_fns, key=lambda k: mov_c[k])
+            self.move_obj_fns = set(mov_c.keys()) - self.wear_obj_fns - self.part_obj_fns
+            if self.move_obj_fns:
+                self.move_obj_fn = max(self.move_obj_fns, key=lambda k: mov_c[k])
             # Second pass: catch thin 2-arg wrapper helpers (e.g. GiveObject / CarryObject) that call move_obj_fns
             for fn_m, from_vn2 in all_move_cands:
-                if from_vn2 or fn_m in self.move_obj_fns or fn_m in self.wear_obj_fns or fn_m in skip_fns:
+                if from_vn2 or fn_m in self.move_obj_fns or fn_m in self.wear_obj_fns or fn_m in self.part_obj_fns or fn_m in skip_fns:
                     continue
                 m_addr = fn_m * self.scale
                 if high_mem <= m_addr < len(self.data) - 10 and self.data[m_addr] <= 6:
@@ -5527,12 +5534,19 @@ class ZCodeLifter:
                         ops.append(('var', data[p_ops]))
                         p_ops += 1
 
-                # 1. MoveObject / WearObject call (5-arg call_vn2 or 3-arg call_vn)
+                # 1. MoveObject / WearObject / MakePart call (5-arg call_vn2 or 3-arg call_vn)
                 if len(ops) == 3 and ops[0] in getattr(self, "wear_obj_fns", set()):
                     o_w = self.resolve_object_name(ops[1])
                     a_w = self.resolve_object_name(ops[2]) or "the player"
                     if o_w:
                         emit_stmt(f"now {o_w} is worn by {a_w}")
+                        curr = next_pc
+                        continue
+                if len(ops) == 3 and ops[0] in getattr(self, "part_obj_fns", set()):
+                    p_w = self.resolve_object_name(ops[1])
+                    w_w = self.resolve_object_name(ops[2])
+                    if p_w and w_w:
+                        emit_stmt(f"now {p_w} is part of {w_w}")
                         curr = next_pc
                         continue
                 is_mv5 = len(ops) == 5 and ops[3] == 0 and ops[4] == 0 and ops[0] != self.try_action_addr
@@ -5552,7 +5566,7 @@ class ZCodeLifter:
                             t_dest = self.model.things.get(d_raw) if self.model else None
                             if heading.startswith("To "):
                                 emit_stmt(f"move {moved_name.removeprefix('the ')} to {d_raw}")
-                            elif t_dest and t_dest.kind.lower() == "thing":
+                            elif not getattr(self, "part_obj_fns", set()) and t_dest and t_dest.kind.lower() == "thing":
                                 emit_stmt(f"now {moved_name} is part of {dest_name}")
                             else:
                                 emit_stmt(f"move {moved_name} to {dest_name}")
@@ -6211,7 +6225,7 @@ class ZCodeLifter:
         is_text_prop = heading.endswith(("_p10", "_p14", "_p21"))
         has_timed_ev = bool(self.set_timed_event_fn and self.set_timed_event_fn.to_bytes(2, "big") in data[rw:r_end])
         has_gv_op = bool(getattr(self, "gv_base", None) and self.gv_base.to_bytes(2, "big") in data[rw:r_end])
-        has_move_fn = any(fn_m.to_bytes(2, "big") in data[rw:r_end] for fn_m in (getattr(self, "move_obj_fns", set()) | getattr(self, "wear_obj_fns", set()) | ({self.move_obj_fn} if self.move_obj_fn else set())))
+        has_move_fn = any(fn_m.to_bytes(2, "big") in data[rw:r_end] for fn_m in (getattr(self, "move_obj_fns", set()) | getattr(self, "wear_obj_fns", set()) | getattr(self, "part_obj_fns", set()) | ({self.move_obj_fn} if self.move_obj_fn else set())))
         has_cfg_helper = any(
             fn_h.to_bytes(2, "big") in data[rw:r_end]
             for fn_h in (

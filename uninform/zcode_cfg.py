@@ -786,6 +786,11 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     if o1:
                         actor_s = "the player" if not o2 or o2 in ("the player", "yourself") else o2
                         stmts.append(f"now {o1} is worn by {actor_s}")
+                elif fn in getattr(lifter, "part_obj_fns", ()) and len(zi.ops) >= 3:
+                    p1 = lifter.resolve_object_name(zi.ops[1]) or (None if isinstance(zi.ops[1], int) else _res_val(zi.ops[1], stack))
+                    w2 = lifter.resolve_object_name(zi.ops[2]) or (None if isinstance(zi.ops[2], int) else _res_val(zi.ops[2], stack))
+                    if p1 and w2:
+                        stmts.append(f"now {p1} is part of {w2}")
                 elif (fn == getattr(lifter, "move_obj_fn", None) or fn in getattr(lifter, "move_obj_fns", ())) and len(zi.ops) >= 3:
                     o1 = lifter.resolve_object_name(zi.ops[1]) or (None if isinstance(zi.ops[1], int) else _res_val(zi.ops[1], stack))
                     o2 = lifter.resolve_object_name(zi.ops[2]) or (None if isinstance(zi.ops[2], int) else _res_val(zi.ops[2], stack))
@@ -794,7 +799,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         t_dest = lifter.model.things.get(o2_raw) if lifter.model else None
                         if o2 in ("the player", "yourself"):
                             stmts.append(f"now {o1} is carried by the player")
-                        elif t_dest and t_dest.kind.lower() == "thing":
+                        elif not getattr(lifter, "part_obj_fns", set()) and t_dest and t_dest.kind.lower() == "thing":
                             stmts.append(f"now {o1} is part of {o2}")
                         else:
                             stmts.append(f"move {o1} to {o2}")

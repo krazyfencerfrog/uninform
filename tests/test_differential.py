@@ -377,6 +377,13 @@ Instead of pushing the red release button:
 Before climbing the brass telescope stand:
 \tsay "Wait - focus it first." instead.
 
+Instead of squeezing the red release button:
+\tnow the chronometer dial is part of the brass telescope stand;
+\tnow the brass focusing knob is part of the chronometer box;
+\tsay "Both mounts swap places.";
+\tif the chronometer dial is part of the brass telescope stand and the brass focusing knob is part of the chronometer box:
+\t\tsay "Mounts locked cleanly.".
+
 Instead of touching the chronometer dial:
 \tsay "The chronometer dial ticks smoothly.".
 
@@ -425,6 +432,9 @@ Instead of jumping:
     assert "Instead of turning the brass focusing knob:" in decomp_src
     assert "Instead of pushing the red release button:" in decomp_src
     assert "Before climbing the brass telescope stand:" in decomp_src
+    assert "Instead of squeezing the red release button:" in decomp_src
+    assert "now the chronometer dial is part of the brass telescope stand" in decomp_src
+    assert "now the brass focusing knob is part of the chronometer box" in decomp_src
     assert "Instead of touching the chronometer dial" in decomp_src
 
     assert "triggers in 2 turns from now." in decomp_src
@@ -489,6 +499,7 @@ Instead of jumping:
         "inventory",
         "touch microscope",
         "push red release button",
+        "squeeze red release button",
         "up",
         "look",
         "examine myself",
@@ -508,6 +519,7 @@ Instead of jumping:
     assert "the observatory clock chimes one minute before nine." in joined
     assert "you're carrying too many things already." in joined
     assert "you adjust the velvet cloak on your shoulders." in joined
+    assert "mounts locked cleanly." in joined
     assert "you brace your boots on the tiled floor." in joined
     assert "you check your pulse: steady as clockwork." in joined
 
