@@ -89,6 +89,9 @@ class Thing:
     contents: List["Thing"] = field(default_factory=list)
     printed_name: str = ""
     dict_words: List[str] = field(default_factory=list)
+    backdrop_rooms: List[str] = field(default_factory=list)
+    backdrop_region: str = ""
+    is_everywhere: bool = False
 
 
 @dataclass
@@ -119,7 +122,11 @@ class Room:
     conditions_state: Dict[str, bool] = field(default_factory=dict)
     printed_name: str = ""
     dict_words: List[str] = field(default_factory=list)
+    backdrop_rooms: List[str] = field(default_factory=list)
+    backdrop_region: str = ""
+    is_everywhere: bool = False
     region: str = ""
+    is_dark: bool = False
 
 
 @dataclass

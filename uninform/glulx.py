@@ -650,8 +650,8 @@ class GlulxParser:
                 for nw in d_obj.props_by_name["name"].words:
                     if self.ramstart <= nw < len(self.data) and self.data[nw] == 0x60:
                         entry = self.data[nw:nw+16]
-                        word = entry[1:9].decode("latin1", errors="replace").rstrip("\x00")
-                        if word and not word.startswith("directio") and not word.startswith(d_name[:8].lower()) and word not in aliases:
+                        word = entry[1:10].decode("latin1", errors="replace").rstrip("\x00")
+                        if word and not word.startswith("directio") and word != d_name[:9].lower() and word not in aliases:
                             aliases.append(word)
             custom_dirs.append((d_name, opp_name, aliases))
 

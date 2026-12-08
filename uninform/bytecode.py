@@ -269,6 +269,12 @@ class GlulxLifter:
         self.table_lookup_addr: Optional[int] = None
         self.text_ty_say_addr: Optional[int] = None
         self.set_timed_event_addr: Optional[int] = None
+        self.map_route_to_addr: Optional[int] = None
+        self.print_short_name_addr: Optional[int] = None
+        self.thedark_addr: Optional[int] = next(
+            (o.addr for o in getattr(story, "objects", []) if (o.short_name or o.hardware_name) == "(darkness object)"),
+            None,
+        )
         self.ram_to_table: Dict[int, Any] = {
             t.ram_address: t for t in getattr(model, "tables", []) if getattr(t, "ram_address", None)
         }
@@ -658,6 +664,48 @@ class GlulxLifter:
                         ste_g[fn_c] = ste_g.get(fn_c, 0) + 1
         if ste_g:
             self.set_timed_event_addr = max(ste_g.items(), key=lambda x: x[1])[0]
+
+        # 8d2. Discover MapRouteTo (4-arg call storing into local/stack, callee starts with jnz local_0 -> return 0)
+        # and PrintShortName (callfi saving/restoring a RAM global with -1 before calling inner printer)
+        for rw in list(getattr(self.story, "rule_routines", {}).values()):
+            insts_mr = self.disassemble_routine(rw, max_instructions=90)
+            for idx_mr, ins_mr in enumerate(insts_mr):
+                if (
+                    ins_mr.name == "call"
+                    and len(ins_mr.operands) >= 3
+                    and ins_mr.operands[0].kind == "const"
+                    and ins_mr.operands[1].kind == "const"
+                    and ins_mr.operands[1].val == 4
+                    and ins_mr.operands[2].kind in ("local", "stack")
+                ):
+                    fn_mr = ins_mr.operands[0].val
+                    if 0x100 <= fn_mr < self.ramstart and fn_mr not in (self.try_action_addr, self.move_object_addr, self.write_gproperty_addr):
+                        sub_mr = self.disassemble_routine(fn_mr, max_instructions=10, strict_return=False)
+                        if (
+                            len(sub_mr) >= 6
+                            and sub_mr[0].name == "jnz" and sub_mr[1].name == "return" and sub_mr[1].operands and sub_mr[1].operands[0].val == 0
+                            and sub_mr[2].name == "jnz" and sub_mr[3].name == "return" and sub_mr[3].operands and sub_mr[3].operands[0].val == 0
+                            and sub_mr[4].name in ("jeq", "jne") and sub_mr[5].name == "return" and sub_mr[5].operands and sub_mr[5].operands[0].val == 0
+                        ):
+                            self.map_route_to_addr = fn_mr
+                elif (
+                    ins_mr.name == "callfi"
+                    and len(ins_mr.operands) >= 3
+                    and ins_mr.operands[0].kind == "const"
+                    and ins_mr.operands[2].mode == 0
+                ):
+                    fn_ps = ins_mr.operands[0].val
+                    if 0x100 <= fn_ps < self.ramstart and fn_ps not in self.def_art_addrs and fn_ps not in self.adj_helpers:
+                        sub_ps = self.disassemble_routine(fn_ps, max_instructions=8)
+                        if (
+                            len(sub_ps) >= 5
+                            and sub_ps[0].name == "copy" and sub_ps[0].operands[0].kind == "ram"
+                            and sub_ps[1].name == "copy" and sub_ps[1].operands[0].kind == "const" and sub_ps[1].operands[0].val in (-1, 0xFFFFFFFF)
+                            and sub_ps[2].name in ("callfi", "call")
+                            and sub_ps[3].name == "copy" and sub_ps[3].operands[1].kind == "ram"
+                            and sub_ps[3].operands[1].val == sub_ps[0].operands[0].val
+                        ):
+                            self.print_short_name_addr = fn_ps
 
         # 8e. Discover WearObject (callfii passing actor, inner MoveObject + worn=0x16) and DefArt (aloadbit 0x24)
         for rw in list(getattr(self.story, "rule_routines", {}).values()):
@@ -1197,7 +1245,7 @@ class GlulxLifter:
                 pos += 1
         return None
 
-    def disassemble_routine(self, start_pc: int, max_instructions: int = 150) -> List[GlulxInstruction]:
+    def disassemble_routine(self, start_pc: int, max_instructions: int = 150, strict_return: bool = True) -> List[GlulxInstruction]:
         """Disassemble a Glulx routine into a sequence of GlulxInstruction objects."""
         if start_pc < 0 or start_pc >= len(self.data):
             return []
@@ -1308,9 +1356,9 @@ class GlulxLifter:
             if name in BRANCH_OPS and operands:
                 offset = operands[-1].val
                 if offset > 1:
-                    max_target = max(max_target, inst_addr + offset)
+                    max_target = max(max_target, pc + offset - 2)
 
-            if name == "return" and pc >= max_target:
+            if name == "return" and (pc >= max_target if strict_return else pc > max_target):
                 break
 
         return instructions
@@ -1935,8 +1983,12 @@ class GlulxLifter:
                 getattr(self, "gv_base", None)
                 and any(op.kind == "const" and op.val == self.gv_base for ins in body_insts for op in ins.operands)
             )
+            has_route_op = bool(
+                getattr(self, "map_route_to_addr", None)
+                and any(ins.name == "call" and ins.operands and ins.operands[0].val == self.map_route_to_addr for ins in body_insts)
+            )
             has_unresolved = g_cfg and any("ram_" in l or "it is" in l or "__" in l or "local_" in l for l in g_cfg)
-            if (has_ctrl or has_gv_op) and not has_unresolved:
+            if (has_ctrl or has_gv_op or has_route_op) and not has_unresolved:
                 is_pure_say = all(l.lstrip().startswith(('say "', "if ", "otherwise:")) for l in g_cfg)
                 if is_text_prop or (is_pure_say and not any(" and " in l for l in g_cfg)):
                     folded = fold_inline_say(g_cfg)
@@ -2359,6 +2411,14 @@ class GlulxLifter:
             32: ("pushable between rooms", "not pushable between rooms"),
         }
 
+        if attr_id == 8:
+            is_rm = obj_name == "the location" or (
+                self.model and any(r.lower() == obj_name.lower().removeprefix("the ") for r in getattr(self.model, "rooms", {}))
+            )
+            if is_rm:
+                return f"now {obj_name} is dark" if is_negated else f"now {obj_name} is lighted"
+            return f"now {obj_name} is unlit" if is_negated else f"now {obj_name} is lit"
+
         if attr_id in attr_map:
             pos_term, neg_term = attr_map[attr_id]
             chosen = neg_term if is_negated else pos_term
@@ -2387,6 +2447,11 @@ class GlulxLifter:
             if attr_name == "on":
                 return f"now {obj_name} is switched off" if is_negated else f"now {obj_name} is switched on"
             if attr_name == "light":
+                is_rm = obj_name == "the location" or (
+                    self.model and any(r.lower() == obj_name.lower().removeprefix("the ") for r in getattr(self.model, "rooms", {}))
+                )
+                if is_rm:
+                    return f"now {obj_name} is dark" if is_negated else f"now {obj_name} is lighted"
                 return f"now {obj_name} is unlit" if is_negated else f"now {obj_name} is lit"
             if is_negated:
                 return f"now {obj_name} is not {attr_name}"
@@ -2448,6 +2513,12 @@ class ZCodeLifter:
         self.print_in_caps_fn: Optional[int] = None
         self.clear_connections_fn: Optional[int] = None
         self.custom_rulebooks: Dict[int, str] = {}
+        self.map_route_to_fn: Optional[int] = None
+        self.print_short_name_fn: Optional[int] = None
+        self.thedark_addr: Optional[int] = next(
+            (o.addr for o in getattr(story, "objects", []) if (o.short_name or o.hardware_name) == "(darkness object)"),
+            None,
+        )
         self.custom_text_prop_names: Dict[int, str] = {}
         self.addr_to_rule_heading: Dict[int, str] = {}
         self.action_names: Dict[int, str] = {}
@@ -2933,9 +3004,11 @@ class ZCodeLifter:
             if fn_m in skip_fns:
                 continue
             if from_vn2:
-                # call_vn2 only counts when routine directly executes insert_obj (e.g. MoveObject(obj, dest, 0, 0))
-                m_ops, _ = _decode_ops_and_callees(fn_m * self.scale, max_insts=35)
-                if "insert_obj" in m_ops:
+                # call_vn2 only counts when routine directly (or via 1-level helper) executes insert_obj
+                m_ops, m_subs = _decode_ops_and_callees(fn_m * self.scale, max_insts=45)
+                if "insert_obj" in m_ops or (
+                    "call_vn" in m_ops and any("insert_obj" in _decode_ops_and_callees(s * self.scale, max_insts=35)[0] for s in m_subs)
+                ):
                     mov_c[fn_m] = mov_c.get(fn_m, 0) + 1
             elif _is_move_or_part_fn(fn_m):
                 pc_w = fn_m * self.scale + 1
@@ -3114,6 +3187,56 @@ class ZCodeLifter:
                             try_counts[fn] = try_counts.get(fn, 0) + 1
         if try_counts:
             self.try_action_addr = max(try_counts.items(), key=lambda x: x[1])[0]
+
+        # 2a. Discover MapRouteTo (call_vs2 [fn, r1, r2, 0, 0] -> store) and PrintShortName (call_2n saving var, setting -1)
+        for _, addr_r in getattr(self.story, "rule_routines", {}).items():
+            if not (high_mem <= addr_r < len(self.data) - 12):
+                continue
+            pc_mr = addr_r + 1
+            for _ in range(70):
+                zi_mr = decode_z_inst(self, pc_mr)
+                if not zi_mr:
+                    break
+                if zi_mr.op in ("call_vs2", "call_vs") and zi_mr.ops and isinstance(zi_mr.ops[0], int) and zi_mr.store is not None:
+                    fn_mr = zi_mr.ops[0]
+                    fn_addr_mr = fn_mr * self.scale
+                    if high_mem <= fn_addr_mr < len(self.data) - 20 and self.data[fn_addr_mr] <= 15:
+                        m_pc = fn_addr_mr + 1
+                        sub_z = []
+                        for _k in range(6):
+                            ci_m = decode_z_inst(self, m_pc)
+                            if not ci_m:
+                                break
+                            sub_z.append(ci_m)
+                            m_pc = ci_m.next_pc
+                        if (
+                            len(sub_z) >= 6
+                            and sub_z[0].op == "jz" and sub_z[1].op == "rfalse"
+                            and sub_z[2].op == "jz" and sub_z[3].op == "rfalse"
+                            and sub_z[4].op == "je" and sub_z[5].op == "rfalse"
+                        ):
+                            self.map_route_to_fn = fn_mr
+                elif zi_mr.op == "call_2n" and len(zi_mr.ops) >= 2 and isinstance(zi_mr.ops[0], int) and isinstance(zi_mr.ops[1], tuple):
+                    fn_ps = zi_mr.ops[0]
+                    fn_addr_ps = fn_ps * self.scale
+                    if high_mem <= fn_addr_ps < len(self.data) - 16 and fn_ps not in self.adj_setters and fn_ps != self.db_rule_fn:
+                        p_pc = fn_addr_ps + 1
+                        sub_p = []
+                        for _k in range(5):
+                            ci_p = decode_z_inst(self, p_pc)
+                            if not ci_p:
+                                break
+                            sub_p.append(ci_p)
+                            p_pc = ci_p.next_pc
+                        if (
+                            len(sub_p) >= 4
+                            and sub_p[0].op == "store"
+                            and sub_p[1].op == "store" and len(sub_p[1].ops) >= 2 and sub_p[1].ops[1] == 65535
+                            and sub_p[2].op == "call_2n"
+                            and sub_p[3].op == "store"
+                        ):
+                            self.print_short_name_fn = fn_ps
+                pc_mr = zi_mr.next_pc
 
         # 2b. Discover compiler-generated relation wrapper routines (Rel_Assert, Rel_Deassert, Rel_Test)
         self.rel_assert_fns: Dict[int, str] = {}
@@ -5789,7 +5912,7 @@ class ZCodeLifter:
                         emit_stmt(f"now {p_w} is part of {w_w}")
                         curr = next_pc
                         continue
-                is_mv5 = len(ops) == 5 and ops[3] == 0 and ops[4] == 0 and ops[0] != self.try_action_addr
+                is_mv5 = b0 == 0xfa and len(ops) == 5 and ops[3] == 0 and ops[4] == 0 and ops[0] != self.try_action_addr and ops[0] != getattr(self, "map_route_to_fn", None)
                 is_mv3 = len(ops) == 3 and ops[0] in getattr(self, "move_obj_fns", set())
                 if is_mv5 or is_mv3:
                     if ops[1] in (('var', 60), ('var', 44), ('var', self.player_var)):
@@ -6086,7 +6209,10 @@ class ZCodeLifter:
                         obj_name = self.resolve_object_name(op2)
                         if obj_name:
                             is_neg = self.adj_setter_negated.get(op1, False)
-                            if is_neg and cond in ("undescribed", "concealed"):
+                            if cond in ("lit", "light"):
+                                from uninform.zcode_cfg import _format_light_adj
+                                state_str = _format_light_adj(self.model, obj_name, is_neg)
+                            elif is_neg and cond in ("undescribed", "concealed"):
                                 state_str = "described"
                             elif is_neg and cond == "fixed in place":
                                 state_str = "portable"
@@ -6270,6 +6396,14 @@ class ZCodeLifter:
                             succ = "rule succeeds" if target == 1 else "rule fails"
                             cond = f"if we are {act_name}:" if b_on_true else f"if we are not {act_name}:"
                             emit_stmt(f"{cond} {succ}")
+                elif getattr(self, "thedark_addr", None) and (
+                    (op2 == self.thedark_addr and isinstance(op1, tuple))
+                    or (op1 == self.thedark_addr and isinstance(op2, tuple))
+                ):
+                    if not b_on_true and next_pc < target <= r_end and orig >= body_start_pc:
+                        _push_if("in darkness", target)
+                    elif b_on_true and next_pc < target <= r_end and orig >= body_start_pc:
+                        _push_if("not in darkness", target)
                 elif (
                     isinstance(op1, tuple)
                     and op1[0] == "var"
@@ -6510,10 +6644,18 @@ class ZCodeLifter:
         has_sw_255 = (b"\x2d\xff" in data[rw:r_end] or b"\x0d\xff" in data[rw:r_end] or b"\xcd\x9f\xff" in data[rw:r_end])
         has_instead_cont = (
             heading.strip().lower().startswith("instead ")
-            and (cond_rule is not None or any(l.lstrip().startswith("if ") for l in statements))
-            and b"\xb1" in data[rw:r_end]
+            and (
+                (b"\xb1" in data[body_start_pc : max(body_start_pc, r_end - 2)])
+                or (
+                    body_start_pc <= r_end
+                    and b"\xb1" in data[rw:r_end]
+                    and (cond_rule is not None or any(l.lstrip().startswith("if ") for l in statements))
+                )
+            )
         )
-        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or (not statements and not cond_rule):
+        has_route_fn = bool(getattr(self, "map_route_to_fn", None) and self.map_route_to_fn.to_bytes(2, "big") in data[rw:r_end])
+        has_dark_check = bool(cond_rule is not None and "darkness" in cond_rule) or any("darkness" in s for s in statements)
+        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or has_route_fn or has_dark_check or (not statements and not cond_rule):
             try:
                 from uninform.zcode_cfg import lift_routine_via_cfg
                 cfg_start = (rw + 1) if body_start_pc <= rw else body_start_pc

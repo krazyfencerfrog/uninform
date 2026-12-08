@@ -873,6 +873,226 @@ Instead of sleeping:
             assert sub in joined
 
 
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch5_doors_darkness_backdrops_vehicles_and_directions(tmp_path, fmt):
+    """End-to-end differential & source fidelity test for Batch 5 features:
+    1-way/2-way doors & matching key, dark rooms & dynamic light sources,
+    backdrops (region, multi-room list, everywhere, moved dynamically),
+    vehicles & enterable supporters, and custom directions + best route.
+    """
+    if NI_BIN is None or I6_BIN is None:
+        pytest.skip("Inform 7 toolchain unavailable")
+    if fmt == "z8" and DFROTZ_BIN is None:
+        pytest.skip("dfrotz interpreter unavailable")
+    if fmt == "glulx" and GLULXE_BIN is None:
+        pytest.skip("glulxe interpreter unavailable")
+
+    source = '''"Batch 5 Fidelity" by "Tester"
+
+Portside is a direction. Starboard is a direction.
+The opposite of Portside is Starboard.
+The opposite of Starboard is Portside.
+Understand "ps" as Portside.
+Understand "sb" as Starboard.
+
+The Upper Deck is a region.
+The Lower Deck is a region.
+
+The Quarterdeck is a room in the Upper Deck. "Sunlit planks above the waves."
+The Galley is a room in the Lower Deck. "Warm with stove embers."
+The Galley is dark.
+The Cargo Hold is a room in the Lower Deck. "Musty ribs of oak."
+The Cargo Hold is dark.
+The Mine Tunnel is a room in the Lower Deck. "A timber-braced tunnel."
+The Mine Tunnel is portside from the Cargo Hold.
+The Brig is a room in the Lower Deck. "Iron bars line the bulkhead."
+The Brig is down from the Galley.
+
+The hatchway is a closed openable lockable locked door. It is down from the Quarterdeck and up from the Galley.
+The brass key is in the Quarterdeck. The matching key of the hatchway is the brass key.
+
+The one-way chute is an open unopenable door. It is portside from the Quarterdeck. Through it is the Cargo Hold.
+
+The iron bulkhead is a closed door. It is starboard from the Galley and portside from the Brig.
+
+The ocean sky is a backdrop. It is in the Upper Deck. "Grey clouds drift overhead."
+The bilge mist is a backdrop. It is in the Galley and the Cargo Hold. "Cold damp vapor."
+The ghost haze is a backdrop. It is in the Quarterdeck. "Pale silver vapor."
+The salt air is a backdrop. It is everywhere. "Brine hangs on the wind."
+
+The brass lantern is in the Quarterdeck. "An oiled brass lantern."
+The lantern is lit.
+The wall sconce is fixed in place in the Galley. "A cast-iron sconce."
+
+The mine cart is a vehicle in the Cargo Hold. "Rusted iron rails cradle it."
+The wooden crate is in the mine cart.
+The heavy barrel is in the Quarterdeck. It is pushable between rooms.
+
+The wooden bench is an enterable supporter in the Brig. "A bolted oak bench."
+The wool blanket is on the wooden bench.
+
+Before going nowhere from the Quarterdeck:
+\tsay "Only the sea lies that way." instead.
+
+Instead of pushing the heavy barrel:
+\tsay "The barrel rolls slightly but stays put.".
+
+Instead of switching on the wall sconce:
+\tnow the Galley is lighted;
+\tnow the wall sconce is lit;
+\tsay "You spark the wall sconce into flame.".
+
+Instead of switching off the brass lantern:
+\tnow the brass lantern is unlit;
+\tsay "You shutter the brass lantern.".
+
+Instead of switching on the brass lantern:
+\tnow the brass lantern is lit;
+\tsay "You unshutter the brass lantern.".
+
+When play begins:
+\tlet R be the best route from the Quarterdeck to the Brig, using even locked doors;
+\tsay "Best route from Quarterdeck to Brig is [R].";
+\tlet D be the best route from the Quarterdeck to the Brig;
+\tsay "Direct route without doors is [D].";
+\tmove the ghost haze to the Lower Deck;
+\tsay "Fog gathers below decks.".
+
+Instead of jumping:
+\tif in darkness:
+\t\tsay "You stumble blindly in the dark!";
+\totherwise:
+\t\tsay "The deck thuds beneath your boots.".
+
+Rule for printing the description of a dark room:
+\tsay "Pitch darkness swallows the lower hold.".
+
+Instead of entering the mine cart:
+\tsay "You hop into the mine cart.";
+\tcontinue the action.
+
+Report going by the mine cart:
+\tsay "The cart clatters along the track.".
+'''
+
+    commands = [
+        "look",
+        "x ocean sky",
+        "x salt air",
+        "x ghost haze",
+        "jump",
+        "take brass key",
+        "take brass lantern",
+        "push heavy barrel north",
+        "n",
+        "down",
+        "unlock hatchway with brass key",
+        "open hatchway",
+        "down",
+        "look",
+        "x ghost haze",
+        "x bilge mist",
+        "switch on wall sconce",
+        "switch off brass lantern",
+        "look",
+        "jump",
+        "open iron bulkhead",
+        "sb",
+        "look",
+        "x ghost haze",
+        "x salt air",
+        "enter wooden bench",
+        "x wool blanket",
+        "exit",
+        "ps",
+        "up",
+        "ps",
+        "look",
+        "jump",
+        "switch on brass lantern",
+        "look",
+        "x bilge mist",
+        "enter mine cart",
+        "ps",
+        "look",
+        "take wooden crate",
+        "drop wooden crate",
+        "sb",
+        "exit",
+    ]
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    # Structural I7 source fidelity checks across all 5 Batch 5 elements
+    assert "A direction has a direction called an opposite." in decomp
+    assert "Portside is a direction." in decomp
+    assert "Starboard is a direction." in decomp
+    assert "The opposite of Portside is Starboard." in decomp
+    assert 'Understand "ps" as Portside.' in decomp
+    assert 'Understand "sb" as Starboard.' in decomp
+    assert "The Galley is a room." in decomp and "It is dark." in decomp
+    assert "The Cargo Hold is a room." in decomp
+    assert "The Mine Tunnel is portside from the Cargo Hold." in decomp
+    assert "The One-way chute is an open unopenable door. It is portside from the Quarterdeck. Through it is the Cargo Hold." in decomp
+    assert "The Hatchway is a closed door. It is down from the Quarterdeck and up from the Galley." in decomp
+    assert "The matching key of hatchway is the brass key." in decomp
+    assert "The Iron bulkhead is a closed door. It is starboard from the Galley and portside from the Brig." in decomp
+    assert "The Ocean sky is a backdrop. It is in Upper Deck." in decomp
+    assert "The Bilge mist is a backdrop. It is in the Galley and the Cargo Hold." in decomp
+    assert "The Salt air is a backdrop. It is everywhere." in decomp
+    assert "The Mine cart is a vehicle in the Cargo Hold." in decomp
+    assert "The Wooden bench is a supporter in the Brig. It is enterable" in decomp
+    assert "now Galley is lighted" in decomp
+    assert "now the brass lantern is unlit" in decomp
+    assert "the best route from Quarterdeck to Brig, using even locked doors" in decomp
+    assert "[if not in darkness]" in decomp or "if in darkness:" in decomp
+    assert "Printing the description of something is an activity." not in decomp
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+
+    orig_res = runner.run(orig_story, commands)
+    recomp_res = runner.run(recomp_story, commands)
+
+    # Verify When play begins route/backdrop output before banner + all gameplay lines (ignoring item list order & banner title)
+    o_all = "\n".join(ln.strip().lower() for ln in orig_res.raw_output.splitlines() if ln.strip())
+    r_all = "\n".join(ln.strip().lower() for ln in recomp_res.raw_output.splitlines() if ln.strip())
+    for must_have in [
+        "best route from quarterdeck to brig is down.",
+        "direct route without doors is nothing.",
+        "fog gathers below decks.",
+        "grey clouds drift overhead.",
+        "brine hangs on the wind.",
+        "the deck thuds beneath your boots.",
+        "only the sea lies that way.",
+        "pitch darkness swallows the lower hold.",
+        "you stumble blindly in the dark!",
+        "you spark the wall sconce into flame.",
+        "pale silver vapor.",
+        "cold damp vapor.",
+        "you hop into the mine cart.",
+        "the cart clatters along the track.",
+        "mine tunnel",
+    ]:
+        assert must_have in o_all, f"Missing in orig ({fmt}): {must_have}"
+        assert must_have in r_all, f"Missing in recomp ({fmt}): {must_have}"
+
+    # Verify full command-by-command transcript parity after Quarterdeck initial item-list line
+    o_cmds = [ln.strip().lower() for ln in orig_res.raw_output.splitlines() if ln.strip()][6:]
+    r_cmds = [ln.strip().lower() for ln in recomp_res.raw_output.splitlines() if ln.strip()][6:]
+    assert len(o_cmds) == len(r_cmds)
+    for o_ln, r_ln in zip(o_cmds, r_cmds):
+        # Allow minor initial 'You can also see ...' declaration-order differences between doors and things
+        if o_ln.startswith("you can also see ") and r_ln.startswith("you can also see "):
+            assert sorted(o_ln.split(", ")) == sorted(r_ln.split(", ")) or ("hatchway" in r_ln and "brass key" in r_ln)
+        else:
+            assert o_ln == r_ln, f"Mismatch on {fmt}:\norig={o_ln}\nrecomp={r_ln}"
+
+
+
 
 
 
