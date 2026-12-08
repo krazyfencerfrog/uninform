@@ -362,5 +362,48 @@ def test_codegen_room_kind_switchable_pushable_and_kind_eops():
     assert "The Carved chalice is a relic in the Lower Tomb." in src
 
 
+def test_codegen_batch5_spatial_constructs():
+    """Verify Batch 5 spatial codegen: dark rooms, 1-way & custom-dir doors, backdrops, vehicles, directions."""
+    from uninform.model import Direction, Player
+    model = WorldModel(
+        regions=["Upper Deck", "Lower Deck"],
+        directions={
+            "Portside": Direction(name="Portside", opposite="Starboard", aliases=["ps"]),
+            "Starboard": Direction(name="Starboard", opposite="Portside", aliases=["sb"]),
+        },
+        rooms={
+            "Quarterdeck": Room(name="Quarterdeck", region="Upper Deck", exits={"down": "hatchway", "Portside": "chute"}),
+            "Galley": Room(name="Galley", region="Lower Deck", is_dark=True, exits={"up": "hatchway", "Portside": "Tunnel"}),
+            "Tunnel": Room(name="Tunnel", region="Lower Deck", is_dark=True, exits={"Starboard": "Galley"}),
+        },
+        doors={
+            "hatchway": Door(name="hatchway", room_a="Quarterdeck", dir_from_a="down", room_b="Galley", dir_from_b="up", is_open=False, is_lockable=True, is_locked=True, matching_key="brass key"),
+            "chute": Door(name="chute", room_a="Quarterdeck", dir_from_a="Portside", room_b="Galley", dir_from_b="", is_open=True, is_openable=False),
+        },
+        things={
+            "brass key": Thing(name="brass key", location="Quarterdeck"),
+            "mine cart": Thing(name="mine cart", kind="vehicle", location="Galley", is_enterable=True, is_fixed_in_place=True),
+            "sky": Thing(name="sky", kind="backdrop", backdrop_region="Upper Deck", is_fixed_in_place=True, is_scenery=True),
+            "mist": Thing(name="mist", kind="backdrop", backdrop_rooms=["Galley", "Tunnel"], is_fixed_in_place=True, is_scenery=True),
+            "air": Thing(name="air", kind="backdrop", is_everywhere=True, is_fixed_in_place=True, is_scenery=True),
+        },
+        player=Player(start_location="Quarterdeck"),
+    )
+    src = decompile_to_source(model)
+    assert "A direction has a direction called an opposite." in src
+    assert "The opposite of Portside is Starboard." in src
+    assert 'Understand "ps" as Portside.' in src
+    assert "The Galley is a room.\nIt is dark." in src
+    assert "The Tunnel is portside from the Galley." in src
+    assert "The Hatchway is a closed door. It is down from the Quarterdeck and up from the Galley." in src
+    assert "The Chute is an open unopenable door. It is portside from the Quarterdeck. Through it is the Galley." in src
+    assert "The Mine cart is a vehicle in the Galley." in src
+    assert "It is fixed in place" not in src.split("Mine cart")[1].splitlines()[0]
+    assert "The Sky is a backdrop. It is in Upper Deck." in src
+    assert "The Mist is a backdrop. It is in the Galley and the Tunnel." in src
+    assert "The Air is a backdrop. It is everywhere." in src
+
+
+
 
 

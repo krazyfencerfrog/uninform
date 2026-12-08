@@ -190,10 +190,14 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
     local_tables: Dict[int, Any] = {}
     local_exprs: Dict[int, str] = {}
     temp_ram_exprs: Dict[int, str] = {}
+    route_vars: Set[str] = set()
+    route_counter = [0]
     m_called_hdr = re.search(r"\(\s*called\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)\s*\)", heading, re.I)
     called_var_name = f"the {m_called_hdr.group(1).strip()}" if m_called_hdr else None
 
     def _res_obj(op: Any) -> Optional[str]:
+        if isinstance(op, str):
+            return op
         if hasattr(lifter, "resolve_object_name") and hasattr(lifter, "var_player_addr"):
             nm_o = lifter.resolve_object_name(op, heading)
             if nm_o:
@@ -207,6 +211,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
         return None
 
     def _fmt_op(op: Any, stack: List[Any]) -> str:
+        if isinstance(op, str):
+            return op
         if op.kind == "stack":
             if stack:
                 top = stack.pop()
@@ -313,7 +319,11 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
 
             if nm in ("callf", "callfi", "callfii", "callfiii", "call") and inst.operands:
                 fn_a = inst.operands[0].val
-                args = inst.operands[1:-1] if len(inst.operands) >= 2 else []
+                if nm == "call" and len(inst.operands) >= 3 and inst.operands[1].kind == "const":
+                    n_c = inst.operands[1].val
+                    args = [sim_stack.pop() for _ in range(min(n_c, len(sim_stack)))]
+                else:
+                    args = inst.operands[1:-1] if len(inst.operands) >= 2 else []
                 dst_o = inst.operands[-1]
                 if nm == "callf" and len(inst.operands) == 2 and dst_o.mode == 0 and heading.endswith(("_p10", "_p14", "_p21")):
                     ram_s = getattr(lifter, "ramstart", 0)
@@ -359,6 +369,31 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         act_s = lifter._format_attribute_action(o_n, args[1].val, args[2].val == 0)
                         if act_s:
                             stmts.append(act_s)
+                    continue
+                if fn_a == getattr(lifter, "map_route_to_addr", None) and len(args) >= 2:
+                    r1 = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
+                    r2 = _res_obj(args[1]) or _fmt_op(args[1], sim_stack)
+                    if r1 and r2:
+                        route_counter[0] += 1
+                        r_var = f"route_{route_counter[0]}"
+                        route_vars.add(r_var)
+                        door_opt = ""
+                        if len(args) >= 4 and hasattr(args[3], "kind") and args[3].kind == "const":
+                            if args[3].val == 1:
+                                door_opt = ", using doors"
+                            elif args[3].val == 2:
+                                door_opt = ", using even locked doors"
+                        stmts.append(f"let {r_var} be the best route from {r1} to {r2}{door_opt}")
+                        if dst_o.kind == "local":
+                            local_exprs[dst_o.val] = r_var
+                        elif dst_o.kind == "stack":
+                            sim_stack.append(r_var)
+                    continue
+                if fn_a == getattr(lifter, "print_short_name_addr", None) and args:
+                    o_p = _fmt_op(args[0], sim_stack)
+                    if o_p:
+                        tok_p = f"[{o_p}]" if o_p in route_vars else f"[{o_p.removeprefix('the ')}]"
+                        stmts.append(f'say "{tok_p}"')
                     continue
                 if fn_a in getattr(lifter, "def_art_addrs", ()) and args:
                     o_n = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
@@ -587,16 +622,28 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                                 cond = f"not ({vexpr} is a {ctype} listed in the {tname})"
                             else:
                                 gv_i = getattr(lifter, "gv_var_info", {}).get(v0)
-                                cond = f"{v0} is false" if (gv_i and "truth state" in gv_i[0]) else f"{v0} is 0"
+                                if v0 in route_vars:
+                                    cond = f"{v0} is nothing"
+                                else:
+                                    cond = f"{v0} is false" if (gv_i and "truth state" in gv_i[0]) else f"{v0} is 0"
                         else:
                             if v0.startswith("__BOOL__:"):
                                 cond = v0.split(":", 1)[1]
                             elif v0.startswith("__TBL_LISTED__:"):
                                 _, tname, ctype, vexpr = v0.split(":", 3)
                                 cond = f"{vexpr} is a {ctype} listed in the {tname}"
+                            elif v0 in route_vars:
+                                cond = f"{v0} is not nothing"
                             else:
                                 cond = f"{v0} is not 0"
                 elif nm in ("jeq", "jne", "jlt", "jgt", "jle", "jge") and len(inst.operands) >= 3:
+                    td_g = getattr(lifter, "thedark_addr", None)
+                    if nm in ("jeq", "jne") and td_g and (
+                        (inst.operands[0].kind == "const" and inst.operands[0].val == td_g)
+                        or (inst.operands[1].kind == "const" and inst.operands[1].val == td_g)
+                    ):
+                        cond = "in darkness" if nm == "jeq" else "not in darkness"
+                        continue
                     lhs = _fmt_op(inst.operands[0], sim_stack)
                     rhs = _fmt_op(inst.operands[1], sim_stack)
                     sym = {"jeq": "is", "jne": "is not", "jlt": "<", "jgt": ">", "jle": "is at most", "jge": "is at least"}[nm]
@@ -634,6 +681,14 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
         return stmts, cond, sim_stack
 
     def _negate(c: str) -> str:
+        if c == "in darkness":
+            return "not in darkness"
+        if c == "not in darkness":
+            return "in darkness"
+        if c.endswith(" is lighted"):
+            return c[:-11] + " is dark"
+        if c.endswith(" is dark"):
+            return c[:-8] + " is lighted"
         if c.startswith("not (") and c.endswith(")"):
             return c[5:-1]
         if " does not carry " in c:

@@ -469,11 +469,16 @@ class Inform7CodeGenerator:
         }
         activities = set()
         for r in self.model.rules:
-            m = re.match(r"^(?:Rule for|For)\s+([a-zA-Z0-9_\-\s]+?)\s+of\b", r.heading)
+            m = re.match(r"^(?:Rule for|For)\s+(.+?)(?:\s+(?:when|while|during)|:|$|\.)", r.heading)
             if m:
-                act = m.group(1).strip()
-                if not act.endswith(" rulebook") and not act.endswith(" rule") and act.lower() not in STANDARD_ACTIVITIES:
-                    activities.add(act)
+                full_act = m.group(1).strip().lower()
+                if any(full_act == sa or full_act.startswith(sa + " ") or full_act.endswith(" rulebook") or full_act.endswith(" rule") for sa in STANDARD_ACTIVITIES):
+                    continue
+                m_of = re.match(r"^([a-zA-Z0-9_\-\s]+?)\s+of\b", m.group(1).strip())
+                if m_of:
+                    act = m_of.group(1).strip()
+                    if not act.endswith(" rulebook") and not act.endswith(" rule") and act.lower() not in STANDARD_ACTIVITIES:
+                        activities.add(act)
         for act in sorted(activities):
             self.lines.append(f"{_capitalize_name(act)} of something is an activity.")
             has_decls = True
@@ -593,15 +598,20 @@ class Inform7CodeGenerator:
             self.lines.append("")
 
     def _generate_directions(self) -> None:
+        if not self.model.directions:
+            return
+        self.lines.append("A direction has a direction called an opposite.")
+        for d_name in self.model.directions:
+            self.lines.append(f"{d_name} is a direction.")
         for d_name, d_obj in self.model.directions.items():
-            line = f"{d_name} is a direction."
+            parts = []
             if d_obj.opposite:
-                line += f" The opposite of {d_name} is {d_obj.opposite}."
+                parts.append(f"The opposite of {d_name} is {d_obj.opposite}.")
             for alias in d_obj.aliases:
-                line += f' Understand "{alias}" as {d_name}.'
-            self.lines.append(line)
-        if self.model.directions:
-            self.lines.append("")
+                parts.append(f'Understand "{alias}" as {d_name}.')
+            if parts:
+                self.lines.append(" ".join(parts))
+        self.lines.append("")
 
     def _generate_rooms(self) -> None:
         processed_connections: Set[Tuple[str, str, str]] = set()
@@ -643,7 +653,7 @@ class Inform7CodeGenerator:
                     self.lines.append(f'The description of {cap_name} is "{desc}".')
             else:
                 self.lines.append(room_line)
-            active_r_conds = [
+            active_r_conds = (["dark"] if getattr(room, "is_dark", False) else []) + [
                 c for c in getattr(room, "can_be_conditions", [])
                 if getattr(room, "conditions_state", {}).get(c, False)
             ]
@@ -656,27 +666,42 @@ class Inform7CodeGenerator:
                 self.lines.append(f"{cap_name} is in {reg_decl}.")
 
             # Emit direct room-to-room exits (ignoring doors which are handled separately)
+            compass_8 = {"north", "south", "east", "west", "northeast", "northwest", "southeast", "southwest"}
             for exit_dir, target in room.exits.items():
                 if target in self.model.rooms:
-                    opp_dir = OPPOSITE_DIRECTIONS.get(exit_dir)
+                    dir_low = exit_dir.lower()
+                    opp_dir = OPPOSITE_DIRECTIONS.get(dir_low)
                     if not opp_dir and exit_dir in self.model.directions:
                         opp_dir = self.model.directions[exit_dir].opposite
+                    elif not opp_dir:
+                        for dn, dobj in self.model.directions.items():
+                            if dn.lower() == dir_low:
+                                opp_dir = dobj.opposite
+                                break
 
-                    conn_key = tuple(sorted([r_name, target]) + [exit_dir if r_name < target else opp_dir])
+                    conn_key = tuple(sorted([r_name, target]) + [dir_low if r_name < target else (opp_dir or "").lower()])
                     if conn_key in processed_connections:
                         continue
                     processed_connections.add(conn_key)
 
-                    prep = "from" if exit_dir in ("up", "down", "inside", "outside") else "of"
+                    prep = "of" if dir_low in compass_8 else "from"
                     target_room = self.model.rooms[target]
                     target_fmt = _format_name(target, is_proper=target_room.is_proper_named, leading_the=True)
                     curr_fmt = _format_name(r_name, is_proper=room.is_proper_named, leading_the=False)
 
                     prep_starts = ("in ", "on ", "inside ", "outside ", "under ", "behind ", "at ", "through ", "north ", "south ", "east ", "west ", "up ", "down ")
-                    if opp_dir and target_room.exits.get(opp_dir) == r_name and not target_fmt.lower().startswith(prep_starts):
+                    is_bidir = bool(opp_dir and (target_room.exits.get(opp_dir) == r_name or target_room.exits.get(opp_dir.lower()) == r_name))
+                    if is_bidir and not target_fmt.lower().startswith(prep_starts):
                         self.lines.append(
-                            f"{target_fmt} is {exit_dir} {prep} {curr_fmt}."
+                            f"{target_fmt} is {dir_low} {prep} {curr_fmt}."
                         )
+                    elif dir_low not in compass_8 and dir_low not in ("up", "down", "inside", "outside"):
+                        self.lines.append(
+                            f"{target_fmt} is {dir_low} {prep} {curr_fmt}."
+                        )
+                        if opp_dir and not is_bidir:
+                            t_ref = _format_name(target, is_proper=target_room.is_proper_named, leading_the=False)
+                            self.lines.append(f"Nowhere is {opp_dir.lower()} from {t_ref}.")
                     else:
                         self.lines.append(
                             f"{exit_dir.capitalize()} {prep} {curr_fmt} is {target_fmt}."
@@ -687,17 +712,21 @@ class Inform7CodeGenerator:
     def _generate_doors(self) -> None:
         rms = list(self.model.rooms.keys())
         fallback_idx = 0
+        compass_8 = {"north", "south", "east", "west", "northeast", "northwest", "southeast", "southwest"}
         for d_name, door in self.model.doors.items():
             cap_name = _format_name(d_name, is_proper=door.is_proper_named, leading_the=True)
             door_state = "open" if door.is_open else "closed"
+            state_art = "an" if door.is_open else "a"
+            unop = " unopenable" if not door.is_openable else ""
             d_lower = d_name.lower()
             if d_lower in ("door", "doors", "closed door", "open door", "locked door", "unlocked door"):
-                door_line = f"A door called the {d_name} is a {door_state} door."
+                door_line = f"A door called the {d_name} is {state_art} {door_state}{unop} door."
             else:
-                door_line = f"{cap_name} is a {door_state} door."
+                door_line = f"{cap_name} is {state_art} {door_state}{unop} door."
 
             room_a = door.room_a
             room_b = door.room_b
+            is_one_way = bool(room_a and room_b and door.dir_from_a and not door.dir_from_b)
             dir_a = door.dir_from_a or "inside"
             dir_b = door.dir_from_b or "outside"
             if not (room_a and room_b) and len(rms) >= 2:
@@ -712,12 +741,20 @@ class Inform7CodeGenerator:
             if room_a and room_b:
                 ra_prop = room_a in self.model.rooms and self.model.rooms[room_a].is_proper_named
                 rb_prop = room_b in self.model.rooms and self.model.rooms[room_b].is_proper_named
-                prep_a = "from" if dir_a in ("inside", "outside") else "of"
-                prep_b = "from" if dir_b in ("inside", "outside") else "of"
-                door_line += (
-                    f" It is {dir_a} {prep_a} {_format_name(room_a, is_proper=ra_prop)} "
-                    f"and {dir_b} {prep_b} {_format_name(room_b, is_proper=rb_prop)}."
-                )
+                dir_a_low = dir_a.lower()
+                dir_b_low = dir_b.lower()
+                prep_a = "of" if dir_a_low in compass_8 else "from"
+                prep_b = "of" if dir_b_low in compass_8 else "from"
+                if is_one_way:
+                    door_line += (
+                        f" It is {dir_a_low} {prep_a} {_format_name(room_a, is_proper=ra_prop)}."
+                        f" Through it is {_format_name(room_b, is_proper=rb_prop, leading_the=False)}."
+                    )
+                else:
+                    door_line += (
+                        f" It is {dir_a_low} {prep_a} {_format_name(room_a, is_proper=ra_prop)} "
+                        f"and {dir_b_low} {prep_b} {_format_name(room_b, is_proper=rb_prop)}."
+                    )
 
             self.lines.append(door_line)
 
@@ -730,7 +767,8 @@ class Inform7CodeGenerator:
                 traits.append("unlocked")
 
             if traits:
-                self.lines.append(f"It is {' and '.join(traits)}.")
+                subj_t = cap_name if is_one_way else "It"
+                self.lines.append(f"{subj_t} is {' and '.join(traits)}.")
 
             if door.matching_key:
                 k_prop = door.matching_key in self.model.things and self.model.things[door.matching_key].is_proper_named
@@ -921,12 +959,14 @@ class Inform7CodeGenerator:
                 line = f"{cap_name} is {article} {kind_str}{loc_str}."
 
             # Qualities
+            is_backdrop_k = kind_str.lower() == "backdrop" or any(kn.lower() == kind_str.lower() and pk.lower() == "backdrop" for kn, pk in self.model.custom_kinds)
+            is_vehicle_k = kind_str.lower() == "vehicle" or any(kn.lower() == kind_str.lower() and pk.lower() == "vehicle" for kn, pk in self.model.custom_kinds)
             qualities = []
-            if thing.is_enterable:
+            if thing.is_enterable and not is_vehicle_k:
                 qualities.append("enterable")
-            if thing.is_fixed_in_place:
+            if thing.is_fixed_in_place and not is_backdrop_k and not is_vehicle_k:
                 qualities.append("fixed in place")
-            if thing.is_scenery:
+            if thing.is_scenery and not is_backdrop_k:
                 qualities.append("scenery")
             if thing.is_undescribed:
                 qualities.append("undescribed")
@@ -943,7 +983,28 @@ class Inform7CodeGenerator:
             if thing.is_wearable:
                 qualities.append("wearable")
 
-            if thing.kind == "container":
+            backdrop_loc_line = ""
+            if is_backdrop_k:
+                if getattr(thing, "is_everywhere", False):
+                    backdrop_loc_line = " It is everywhere."
+                elif getattr(thing, "backdrop_region", ""):
+                    reg_b = thing.backdrop_region
+                    reg_b_decl = f"{reg_b}-region" if reg_b.lower() in ("great", "haunted", "stinky", "old", "enclosed", "main", "dark", "empty", "open", "closed") or reg_b.lower() in {rn.lower() for rn in self.model.rooms} else reg_b
+                    backdrop_loc_line = f" It is in {reg_b_decl}."
+                elif getattr(thing, "backdrop_rooms", []):
+                    rm_strs = [
+                        _format_name(rm, is_proper=(rm in self.model.rooms and self.model.rooms[rm].is_proper_named))
+                        for rm in thing.backdrop_rooms
+                    ]
+                    if len(rm_strs) == 1:
+                        joined_rms = rm_strs[0]
+                    elif len(rm_strs) == 2:
+                        joined_rms = f"{rm_strs[0]} and {rm_strs[1]}"
+                    else:
+                        joined_rms = ", ".join(rm_strs[:-1]) + f", and {rm_strs[-1]}"
+                    backdrop_loc_line = f" It is in {joined_rms}."
+
+            if thing.kind == "container" or (is_vehicle_k and (thing.is_transparent or thing.is_openable or not thing.is_open or thing.is_lockable)):
                 if thing.is_transparent:
                     qualities.append("transparent")
                 if thing.is_openable:
@@ -952,6 +1013,8 @@ class Inform7CodeGenerator:
                         qualities.append("open")
                     else:
                         qualities.append("closed")
+                elif is_vehicle_k and not thing.is_open:
+                    qualities.append("closed")
                 if thing.is_lockable:
                     qualities.append("lockable")
                     if thing.is_locked:
@@ -961,6 +1024,8 @@ class Inform7CodeGenerator:
 
             if qualities:
                 line += f" It is {' and '.join(qualities)}."
+            if backdrop_loc_line:
+                line += backdrop_loc_line
 
             # Custom conditions
             if thing.can_be_conditions:

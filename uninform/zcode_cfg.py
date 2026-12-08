@@ -13,6 +13,17 @@ import struct
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
+def _format_light_adj(model: Any, obj_name: str, is_negated: bool) -> str:
+    """Format 'light' attribute as lighted/dark for rooms and lit/unlit for things."""
+    clean_o = obj_name.lower().removeprefix("the ").strip()
+    is_room = clean_o == "location" or bool(
+        model and any(r.lower() == clean_o for r in getattr(model, "rooms", {}))
+    )
+    if is_room:
+        return "dark" if is_negated else "lighted"
+    return "unlit" if is_negated else "lit"
+
+
 def _append_say_chunk(buf: str, chunk: str) -> str:
     if not chunk:
         return buf
@@ -456,6 +467,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
     sw_aliases: Dict[int, str] = {}
     local_tables: Dict[int, Any] = {}
     local_exprs: Dict[int, str] = {}
+    route_vars: Set[str] = set()
+    route_counter = [0]
 
     def _res_val(op: Any, stack: List[str]) -> Optional[str]:
         if isinstance(op, tuple) and op[0] == "var":
@@ -744,12 +757,19 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     o_n = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack)
                     if o_n:
                         stmts.append(f"now the player is {'yourself' if o_n in ('the player', 'yourself', 'the yourself') else o_n}")
+                elif fn == getattr(lifter, "print_short_name_fn", None) and len(zi.ops) >= 2:
+                    o_p = _res_val(zi.ops[1], stack) or lifter.resolve_object_name(zi.ops[1])
+                    if o_p:
+                        tok_p = f"[{o_p}]" if o_p in route_vars else f"[{o_p.removeprefix('the ')}]"
+                        stmts.append(f'say "{tok_p}"')
                 elif fn in lifter.adj_setters:
                     o_n = lifter.resolve_object_name(zi.ops[1])
                     if o_n:
                         cond_s = lifter.adj_setters[fn]
                         is_neg = lifter.adj_setter_negated.get(fn, False)
-                        if is_neg and cond_s in ("undescribed", "concealed"):
+                        if cond_s in ("lit", "light"):
+                            stmts.append(f"now {o_n} is {_format_light_adj(lifter.model, o_n, is_neg)}")
+                        elif is_neg and cond_s in ("undescribed", "concealed"):
                             stmts.append(f"now {o_n} is described")
                         elif is_neg and cond_s == "fixed in place":
                             stmts.append(f"now {o_n} is portable")
@@ -934,6 +954,21 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     o1 = _res_val(c_args[0], stack)
                     if o1:
                         _store_val(store_t, f"the holder of {o1}")
+                elif fn == getattr(lifter, "map_route_to_fn", None) and len(c_args) >= 2:
+                    r1 = _res_val(c_args[0], stack) or lifter.resolve_object_name(c_args[0])
+                    r2 = _res_val(c_args[1], stack) or lifter.resolve_object_name(c_args[1])
+                    if r1 and r2:
+                        route_counter[0] += 1
+                        r_var = f"route_{route_counter[0]}"
+                        route_vars.add(r_var)
+                        door_opt = ""
+                        if len(c_args) >= 4 and isinstance(c_args[3], int):
+                            if c_args[3] == 1:
+                                door_opt = ", using doors"
+                            elif c_args[3] == 2:
+                                door_opt = ", using even locked doors"
+                        stmts.append(f"let {r_var} be the best route from {r1} to {r2}{door_opt}")
+                        _store_val(store_t, r_var)
                 elif fn == getattr(lifter, "mstack_fn", None) or fn in getattr(lifter, "mstack_fns", ()):
                     _res_val(c_args[0], stack)
                     _store_val(store_t, "__MSTACK_PARAM__")
@@ -941,7 +976,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     o1 = _res_val(c_args[0], stack) or "0"
                     _store_val(store_t, f"(result of fn_{fn:x} for {o1})")
 
-            if op in ("call_2s", "call_vs") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
+            if op in ("call_2s", "call_vs", "call_vs2") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
                 _handle_value_call(zi.ops[0], zi.ops[1:], zi.store)
                 continue
 
@@ -957,6 +992,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 if o1 and a_n:
                     if a_n == "worn":
                         stmts.append(f"now {o1} is worn by the player")
+                    elif a_n in ("lit", "light"):
+                        stmts.append(f"now {o1} is {_format_light_adj(lifter.model, o1, False)}")
                     else:
                         stmts.append(f"now {o1} is {a_n}")
                 continue
@@ -969,6 +1006,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         has_later_move = any(zi2.op in ("remove_obj", "insert_obj") for zi2 in blk.insts[idx+1:])
                         if not has_later_move:
                             stmts.append(f"move {o1} to the location")
+                    elif a_n in ("lit", "light"):
+                        stmts.append(f"now {o1} is {_format_light_adj(lifter.model, o1, True)}")
                     else:
                         stmts.append(f"now {o1} is not {a_n}")
                 continue
@@ -1107,7 +1146,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     o1 = lifter.resolve_object_name(zi.ops[0])
                     a_n = lifter.resolve_attr_name(zi.ops[1])
                     if o1 and a_n:
-                        cond_expr = f"{o1} is {a_n}"
+                        if a_n in ("lit", "light"):
+                            cond_expr = f"{o1} is {_format_light_adj(lifter.model, o1, False)}"
+                        else:
+                            cond_expr = f"{o1} is {a_n}"
                 elif op == "get_child" and zi.ops:
                     o1 = lifter.resolve_object_name(zi.ops[0]) or _res_val(zi.ops[0], stack)
                     if o1:
@@ -1125,7 +1167,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     if o1 and o2:
                         cond_expr = f"{o1} is in {o2}"
                 elif op == "je" and len(zi.ops) >= 2:
-                    if zi.ops[0] == ("var", getattr(lifter, "action_var", -1)) and any(isinstance(x, int) for x in zi.ops[1:]):
+                    td = getattr(lifter, "thedark_addr", None)
+                    if td and ((zi.ops[1] == td and isinstance(zi.ops[0], tuple)) or (zi.ops[0] == td and isinstance(zi.ops[1], tuple))):
+                        cond_expr = "in darkness"
+                    elif zi.ops[0] == ("var", getattr(lifter, "action_var", -1)) and any(isinstance(x, int) for x in zi.ops[1:]):
                         act_map = getattr(lifter, "action_names", {})
                         act_names = [act_map.get(x) for x in zi.ops[1:] if isinstance(x, int) and act_map.get(x)]
                         if act_names:
@@ -1228,7 +1273,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                                 cond_expr = f"not ({v1.split(':', 1)[1]})"
                             elif " is " in v1 or " can " in v1:
                                 cond_expr = f"not ({v1})"
-                            elif v1.startswith(("the holder of ", "the noun", "the second noun", "the player")):
+                            elif v1 in route_vars or v1.startswith(("the holder of ", "the noun", "the second noun", "the player")):
                                 cond_expr = f"{v1} is nothing"
                             else:
                                 gv_i = getattr(lifter, "gv_var_info", {}).get(v1)
@@ -1237,6 +1282,14 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
         return stmts, cond_expr, stack
 
     def _negate_simple(c: str) -> str:
+        if c == "in darkness":
+            return "not in darkness"
+        if c == "not in darkness":
+            return "in darkness"
+        if c.endswith(" is lighted"):
+            return c[:-11] + " is dark"
+        if c.endswith(" is dark"):
+            return c[:-8] + " is lighted"
         if c.startswith("not (") and c.endswith(")"):
             return c[5:-1]
         if " does not carry " in c:
@@ -1410,7 +1463,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
     # Clean & merge consecutive same-indent say statements / trailing paragraph breaks
     cleaned: List[str] = []
     for ln in raw_lines:
-        if ln == "say paragraph break":
+        if ln.lstrip() == "say paragraph break":
             continue
         ln = re.sub(r"\bthe \([A-Za-z0-9_ ]+\)", "the story", ln)
         if ln.lstrip().startswith(("if not (", "while not (")) and ln.rstrip().endswith("):"):

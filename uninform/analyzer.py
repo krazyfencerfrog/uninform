@@ -288,6 +288,7 @@ class StoryAnalyzer:
                 conditions_state=r_state,
                 printed_name=printed_name,
                 region=room_region,
+                is_dark="light" not in r_obj.attribute_names,
             )
 
         # Check for room-room, room-region, and room-adjective collisions
@@ -384,6 +385,7 @@ class StoryAnalyzer:
                         rn = _clean_entity_name(self.objects_by_addr[w].short_name, w)
                         found_rooms.append(room_rename_map.get(rn, rn))
 
+            dir_name_map = {dn.lower(): dn for dn in dir_names}
             if len(found_rooms) >= 2:
                 door.room_a = found_rooms[0]
                 door.room_b = found_rooms[1]
@@ -395,8 +397,8 @@ class StoryAnalyzer:
                         w = struct.unpack(">I", data[i:i+4])[0]
                         if w in self.objects_by_addr:
                             name = self.objects_by_addr[w].short_name.lower()
-                            if name in STANDARD_DIRECTIONS and name not in dirs_found:
-                                dirs_found.append(name)
+                            if name in dir_name_map and dir_name_map[name] not in dirs_found:
+                                dirs_found.append(dir_name_map[name])
                     if len(dirs_found) >= 2:
                         door.dir_from_a = dirs_found[0]
                         door.dir_from_b = dirs_found[1]
@@ -413,9 +415,8 @@ class StoryAnalyzer:
                         dd = d_obj.props_by_name["door_dir"].words[0]
                         if dd in self.objects_by_addr:
                             dname = self.objects_by_addr[dd].short_name.lower()
-                            if dname in STANDARD_DIRECTIONS:
-                                door.dir_from_a = dname
-                                door.dir_from_b = OPPOSITE_DIRECTIONS.get(dname, "")
+                            if dname in dir_name_map:
+                                door.dir_from_a = dir_name_map[dname]
             elif d_obj.addr in door_connections and len(door_connections[d_obj.addr]) >= 2:
                 dirs = list(door_connections[d_obj.addr].keys())
                 door.room_a = door_connections[d_obj.addr][dirs[0]]
@@ -686,6 +687,62 @@ class StoryAnalyzer:
                         model.rooms[parent_name].things.append(thing)
                     elif parent_addr in things_dict:
                         things_dict[parent_addr].contents.append(thing)
+
+            # Backdrop found_in placement (explicit room list, regional routine, or everywhere)
+            if thing.kind == "backdrop" and "found_in" in t_obj.props_by_name and self.story.raw_data:
+                fw = t_obj.props_by_name["found_in"].words
+                room_hits: List[str] = []
+                for w_f in fw:
+                    if w_f in self.objects_by_addr:
+                        rm_cand = _clean_entity_name(self.objects_by_addr[w_f].short_name, w_f)
+                        rm_cand = room_rename_map.get(rm_cand, rm_cand)
+                        if rm_cand in model.rooms and rm_cand not in room_hits:
+                            room_hits.append(rm_cand)
+                if room_hits:
+                    thing.backdrop_rooms = room_hits
+                elif len(fw) == 1 and fw[0] not in self.objects_by_addr:
+                    fn_w = fw[0]
+                    if is_zcode_early:
+                        from uninform.zcode_cfg import decode_z_inst
+                        r_addr_f = fn_w * scale_early
+                        if 0 < r_addr_f < len(self.story.raw_data) - 2 and self.story.raw_data[r_addr_f] <= 8:
+                            pc_f = r_addr_f + 1
+                            z_dummy = ZCodeLifter.__new__(ZCodeLifter)
+                            z_dummy.data = self.story.raw_data
+                            z_dummy.scale = scale_early
+                            first_f = decode_z_inst(z_dummy, pc_f)
+                            if first_f and first_f.op == "rtrue":
+                                thing.is_everywhere = True
+                            else:
+                                for _ in range(10):
+                                    zi_f = decode_z_inst(z_dummy, pc_f)
+                                    if not zi_f:
+                                        break
+                                    if zi_f.op.startswith("call") and zi_f.ops:
+                                        for op_f in zi_f.ops[1:]:
+                                            if isinstance(op_f, int) and op_f in reg_by_addr:
+                                                thing.backdrop_region = reg_by_addr[op_f]
+                                                break
+                                    if thing.backdrop_region or zi_f.op in ("rtrue", "rfalse"):
+                                        break
+                                    pc_f = zi_f.next_pc
+                    else:
+                        if 0x100 <= fn_w < self.story.ramstart and self.story.raw_data[fn_w] in (0xc0, 0xc1):
+                            gl_dummy = GlulxLifter.__new__(GlulxLifter)
+                            gl_dummy.data = self.story.raw_data
+                            gl_dummy.ramstart = self.story.ramstart
+                            ins_f = gl_dummy.disassemble_routine(fn_w, max_instructions=10)
+                            if ins_f and ins_f[0].name == "return" and ins_f[0].operands and ins_f[0].operands[0].val == 1:
+                                thing.is_everywhere = True
+                            else:
+                                for si_f in ins_f:
+                                    if si_f.name.startswith("call"):
+                                        for op_f in si_f.operands[1:-1]:
+                                            if op_f.kind == "const" and op_f.val in reg_by_addr:
+                                                thing.backdrop_region = reg_by_addr[op_f.val]
+                                                break
+                                    if thing.backdrop_region:
+                                        break
 
         # 8. Player position
         if player_obj and player_obj.parent in self.objects_by_addr:
@@ -1565,6 +1622,8 @@ class StoryAnalyzer:
                         for th in model.things.values():
                             if th.location == existing_rm:
                                 th.location = clean_r
+                            if existing_rm in th.backdrop_rooms:
+                                th.backdrop_rooms = [clean_r if r_b == existing_rm else r_b for r_b in th.backdrop_rooms]
                     return
             if is_zcode and model.rooms:
                 return
@@ -2677,7 +2736,9 @@ class StoryAnalyzer:
             if inherits(custom_k.replace(" ", "_")):
                 return custom_k
 
-        if "container" in attrs or inherits("container"):
+        if inherits("vehicle"):
+            return "vehicle"
+        elif "container" in attrs or inherits("container"):
             return "container"
         elif "supporter" in attrs or inherits("supporter"):
             return "supporter"
@@ -2689,6 +2750,8 @@ class StoryAnalyzer:
             return "person"
         elif "switchable" in attrs or inherits("device"):
             return "device"
+        elif inherits("backdrop"):
+            return "backdrop"
         return "thing"
 
     def _get_text_prop(self, obj: GlulxObject, prop_name: str) -> str:
