@@ -38,6 +38,94 @@ def _append_say_chunk(buf: str, chunk: str) -> str:
     return buf + " " + chunk
 
 
+def format_minutes_as_time(mins: int) -> str:
+    """Format integer minutes since midnight (0..1439) as 'H:MM AM/PM'."""
+    mins %= 1440
+    hr24, mn = divmod(mins, 60)
+    ampm = "AM" if hr24 < 12 else "PM"
+    hr12 = hr24 % 12 or 12
+    return f"{hr12}:{mn:02d} {ampm}"
+
+
+_TIME_EXPR_RE = re.compile(r"^\(remainder after dividing \((.+?) \+ 1200\) by 1440\)$")
+
+
+def try_format_time_comparison(lhs: str, sym: str, rhs: str) -> Optional[str]:
+    """Decode Inform 7 normalized (t + 1200) % 1440 time comparisons into 'T is before/after U'."""
+    m_l = _TIME_EXPR_RE.match(lhs)
+    m_r = _TIME_EXPR_RE.match(rhs)
+    if not m_l and not m_r:
+        return None
+    sym_map = {
+        "<": "is before",
+        ">": "is after",
+        "is": "is",
+        "is not": "is not",
+        "is at most": "is not after",
+        "is at least": "is not before",
+    }
+    time_op = sym_map.get(sym)
+    if not time_op:
+        return None
+
+    def _decode_side(side: str, m_obj: Optional[re.Match]) -> Optional[str]:
+        if m_obj:
+            return m_obj.group(1).strip()
+        if re.fullmatch(r"-?\d+", side.strip()):
+            return format_minutes_as_time((int(side.strip()) - 1200) % 1440)
+        return None
+
+    lhs_t = _decode_side(lhs, m_l)
+    rhs_t = _decode_side(rhs, m_r)
+    if lhs_t and rhs_t:
+        return f"{lhs_t} {time_op} {rhs_t}"
+    return None
+
+
+def format_kov_prop_value(lifter: Any, prop_id: int, val_str: str) -> str:
+    """Translate raw integer property value to its enum identifier or unit literal if mapped."""
+    kov_info = getattr(lifter, "prop_id_to_kov", {}).get(prop_id)
+    if not kov_info:
+        return val_str
+    kind_t, info_val = kov_info
+    if kind_t == "enum" and re.fullmatch(r"\d+", val_str):
+        return getattr(lifter, "kov_enums", {}).get(info_val, {}).get(int(val_str), val_str)
+    if kind_t == "unit" and re.fullmatch(r"-?\d+", val_str):
+        return f"{val_str} {info_val}"
+    return val_str
+
+
+def try_format_kov_comparison(lifter: Any, lhs: str, sym: str, rhs: str) -> Optional[str]:
+    """Translate integer literals compared against KOV/unit property reads into KOV/unit literals."""
+    prop_map = {nm: pid for pid, nm in getattr(lifter, "prop_id_to_name", {}).items()}
+    if not prop_map:
+        return None
+    m_l = re.match(r"^the\s+([a-zA-Z0-9_\-\s]+?)\s+of\s+.+$", lhs.strip())
+    if m_l and m_l.group(1).strip() in prop_map and re.fullmatch(r"-?\d+", rhs.strip()):
+        pid = prop_map[m_l.group(1).strip()]
+        fmt_rhs = format_kov_prop_value(lifter, pid, rhs.strip())
+        if fmt_rhs != rhs.strip():
+            return f"{lhs} {sym} {fmt_rhs}"
+    m_r = re.match(r"^the\s+([a-zA-Z0-9_\-\s]+?)\s+of\s+.+$", rhs.strip())
+    if m_r and m_r.group(1).strip() in prop_map and re.fullmatch(r"-?\d+", lhs.strip()):
+        pid = prop_map[m_r.group(1).strip()]
+        fmt_lhs = format_kov_prop_value(lifter, pid, lhs.strip())
+        if fmt_lhs != lhs.strip():
+            return f"{fmt_lhs} {sym} {rhs}"
+    return None
+
+
+def format_say_var_token(v_s: str) -> str:
+    """Normalize runtime variable names inside '[...]' say substitutions."""
+    if v_s in ("the score", "score"):
+        return "score"
+    if v_s in ("the time of day", "time of day"):
+        return "time of day"
+    if v_s in ("the turn count", "turn count"):
+        return "turn count"
+    return v_s
+
+
 def fold_inline_say(s_lines: List[str]) -> Optional[str]:
     """Fold linear + single-level if/otherwise say lines into an inline I7 text string."""
     out_s = ""
@@ -250,7 +338,8 @@ def decode_z_inst(lifter: Any, pc: int) -> Optional[ZInst]:
             op_map = {
                 1: "je", 2: "jl", 3: "jg", 4: "dec_chk", 5: "inc_chk", 6: "jin", 8: "or", 9: "and", 10: "test_attr",
                 11: "set_attr", 12: "clear_attr", 13: "store", 14: "insert_obj",
-                15: "loadw", 16: "loadb", 17: "get_prop", 25: "call_2s", 26: "call_2n", 27: "set_colour",
+                15: "loadw", 16: "loadb", 17: "get_prop", 20: "add", 21: "sub", 22: "mul", 23: "div", 24: "mod",
+                25: "call_2s", 26: "call_2n", 27: "set_colour",
             }
             name = op_map.get(op_code, f"2opv_{op_code}")
             if op_code in (1, 2, 3, 4, 5, 6, 7, 10):
@@ -467,6 +556,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
     sw_aliases: Dict[int, str] = {}
     local_tables: Dict[int, Any] = {}
     local_exprs: Dict[int, str] = {}
+    temp_var_exprs: Dict[int, str] = {}
     route_vars: Set[str] = set()
     route_counter = [0]
 
@@ -478,6 +568,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 return sw_aliases[op[1]]
             if op[1] in local_exprs:
                 return local_exprs[op[1]]
+            if op[1] in temp_var_exprs:
+                return temp_var_exprs[op[1]]
             o = lifter.resolve_object_name(op)
             if o:
                 return o
@@ -633,7 +725,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
 
             if op == "print_num" and zi.ops:
                 v_s = str(zi.ops[0]) if isinstance(zi.ops[0], int) else (_res_val(zi.ops[0], stack) or str(zi.ops[0]))
-                stmts.append(f'say "[{v_s}]"')
+                stmts.append(f'say "[{format_say_var_token(v_s)}]"')
                 continue
 
             if op == "print_char" and zi.ops:
@@ -784,6 +876,13 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 elif getattr(lifter, "place_in_scope_fn", None) and fn == lifter.place_in_scope_fn:
                     sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
                     stmts.append(f"place {sc_o} in scope")
+                elif getattr(lifter, "print_time_of_day_fn", None) and fn == lifter.print_time_of_day_fn:
+                    t_arg = _res_val(zi.ops[1], stack) or "the time of day"
+                    stmts.append(f'say "[{format_say_var_token(t_arg)}]"')
+                elif fn in getattr(lifter, "kov_printer_map", {}) or fn in getattr(lifter, "kov_unit_map", {}):
+                    k_arg = _res_val(zi.ops[1], stack)
+                    if k_arg:
+                        stmts.append(f'say "[{k_arg}]"')
                 elif lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     fn_addr_2n = fn * scale
                     is_def_p = fn_addr_2n + 4 <= len(lifter.data) and lifter.data[fn_addr_2n:fn_addr_2n + 4] == b"\x02\x2d\x02\xb7"
@@ -845,11 +944,18 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             stmts.append(f"now {o1} is part of {o2}")
                         else:
                             stmts.append(f"move {o1} to {o2}")
-                elif lifter.write_gprop_fn and fn == lifter.write_gprop_fn and len(zi.ops) == 4 and isinstance(zi.ops[2], int):
-                    o_n = lifter.resolve_object_name(zi.ops[1])
-                    p_n = lifter.custom_text_prop_names.get(zi.ops[2]) or lifter.resolve_prop_name(zi.ops[2]) or f"property {zi.ops[2]}"
-                    v_n = _res_val(zi.ops[3], stack) or ("0" if isinstance(zi.ops[3], tuple) else str(zi.ops[3]))
-                    if o_n:
+                elif lifter.write_gprop_fn and fn == lifter.write_gprop_fn and len(zi.ops) in (4, 5):
+                    if len(zi.ops) == 5 and zi.ops[1] == 10 and isinstance(zi.ops[3], int):
+                        o_arg, p_id, v_arg = zi.ops[2], zi.ops[3], zi.ops[4]
+                    elif len(zi.ops) == 4 and isinstance(zi.ops[2], int):
+                        o_arg, p_id, v_arg = zi.ops[1], zi.ops[2], zi.ops[3]
+                    else:
+                        o_arg, p_id, v_arg = None, None, None
+                    o_n = lifter.resolve_object_name(o_arg) if o_arg is not None else None
+                    if o_n and p_id is not None:
+                        p_n = getattr(lifter, "prop_id_to_name", {}).get(p_id) or lifter.custom_text_prop_names.get(p_id) or lifter.resolve_prop_name(p_id) or f"property {p_id}"
+                        v_n = _res_val(v_arg, stack) or ("0" if isinstance(v_arg, tuple) else str(v_arg))
+                        v_n = format_kov_prop_value(lifter, p_id, v_n)
                         stmts.append(f"now the {p_n} of {o_n} is {v_n}")
                 elif getattr(lifter, "text_ty_copy_fn", None) and fn == lifter.text_ty_copy_fn and len(zi.ops) >= 3 and isinstance(zi.ops[2], int):
                     dst_v = _res_val(zi.ops[1], stack)
@@ -942,7 +1048,21 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     o2 = _res_val(c_args[1], stack)
                     if o1 and o2:
                         _store_val(store_t, f"{o1} can see {o2}")
-                elif fn == getattr(lifter, "read_gprop_fn", None) and len(c_args) >= 2 and c_args[1] == 8:
+                elif fn in (getattr(lifter, "read_gprop_fns", None) or ({lifter.read_gprop_fn} if getattr(lifter, "read_gprop_fn", None) else set())) and len(c_args) >= 3 and c_args[0] == 10 and isinstance(c_args[2], int):
+                    o1 = _res_val(c_args[1], stack) or lifter.resolve_object_name(c_args[1])
+                    prop_id = c_args[2]
+                    if o1:
+                        if prop_id == 8:
+                            _store_val(store_t, f"__COMP_PARENT__:{o1}")
+                        else:
+                            p_nm = (
+                                getattr(lifter, "prop_id_to_name", {}).get(prop_id)
+                                or getattr(lifter, "custom_text_prop_names", {}).get(prop_id)
+                                or lifter.resolve_prop_name(prop_id)
+                                or f"property {prop_id}"
+                            )
+                            _store_val(store_t, f"the {p_nm} of {o1}")
+                elif fn in (getattr(lifter, "read_gprop_fns", None) or ({lifter.read_gprop_fn} if getattr(lifter, "read_gprop_fn", None) else set())) and len(c_args) >= 2 and c_args[1] == 8:
                     o1 = _res_val(c_args[0], stack)
                     if o1:
                         _store_val(store_t, f"__COMP_PARENT__:{o1}")
@@ -972,6 +1092,9 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 elif fn == getattr(lifter, "mstack_fn", None) or fn in getattr(lifter, "mstack_fns", ()):
                     _res_val(c_args[0], stack)
                     _store_val(store_t, "__MSTACK_PARAM__")
+                elif fn == getattr(lifter, "time_normalise_fn", None):
+                    t_norm = _res_val(c_args[0], stack) or "0"
+                    _store_val(store_t, t_norm)
                 else:
                     o1 = _res_val(c_args[0], stack) or "0"
                     _store_val(store_t, f"(result of fn_{fn:x} for {o1})")
@@ -1046,7 +1169,13 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     m_inc_g = re.match(rf"^\({re.escape(vn_g)}\s*([+-])\s*(\d+)\)$", vs_g)
                     if m_inc_g:
                         verb_g = "increase" if m_inc_g.group(1) == "+" else "decrease"
-                        stmts.append(f"{verb_g} {vn_g} by {m_inc_g.group(2)}")
+                        amt_g = m_inc_g.group(2)
+                        vinfo = getattr(lifter, "gv_var_info", {}).get(vn_g)
+                        if vinfo and "time" in vinfo[0]:
+                            unit_g = "minute" if amt_g == "1" else "minutes"
+                            stmts.append(f"{verb_g} {vn_g} by {amt_g} {unit_g}")
+                        else:
+                            stmts.append(f"{verb_g} {vn_g} by {amt_g}")
                     else:
                         vinfo = getattr(lifter, "gv_var_info", {}).get(vn_g)
                         if vinfo and "truth state" in vinfo[0] and vs_g in ("0", "1"):
@@ -1087,10 +1216,21 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         sw_aliases[255] = vs_sw
                 elif vn and isinstance(val_op, int):
                     stmts.append(f"now {vn} is {val_op}")
-                elif not vn and isinstance(v_num, int) and v_num >= 0x60 and v_num not in (0xc5, 0xfb, getattr(lifter, "debug_rules_var", -1)):
-                    vs = _res_val(val_op, stack)
-                    if vs:
-                        stmts.append(f"now global_{v_num} is {vs}")
+                elif not vn and isinstance(v_num, int):
+                    vs_tmp = _res_val(val_op, stack)
+                    if v_num >= 0x60 and v_num not in (0xc5, 0xfb, getattr(lifter, "debug_rules_var", -1)):
+                        if vs_tmp:
+                            stmts.append(f"now global_{v_num} is {vs_tmp}")
+                    elif vs_tmp and v_num >= 0x10 and v_num not in (
+                        getattr(lifter, "action_var", -1),
+                        getattr(lifter, "actor_var", -1),
+                        getattr(lifter, "player_var", -1),
+                        getattr(lifter, "location_var", -1),
+                        getattr(lifter, "noun_var", -1),
+                        getattr(lifter, "second_var", -1),
+                        getattr(lifter, "debug_rules_var", -1),
+                    ):
+                        temp_var_exprs[v_num] = vs_tmp
                 continue
 
             if op == "push" and zi.ops:
@@ -1225,7 +1365,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         v1 = _res_val(zi.ops[0], stack)
                         v2 = _res_val(zi.ops[1], stack)
                         if v1 and v2:
-                            if v1.startswith("__COMP_PARENT__:"):
+                            t_cmp = try_format_time_comparison(v1, "is", v2)
+                            if t_cmp:
+                                cond_expr = t_cmp
+                            elif v1.startswith("__COMP_PARENT__:"):
                                 cond_expr = f"{v1.split(':', 1)[1]} is part of {v2}"
                             elif v2.startswith("__COMP_PARENT__:"):
                                 cond_expr = f"{v2.split(':', 1)[1]} is part of {v1}"
@@ -1234,7 +1377,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             elif v2 == "the player" and v1.startswith("the holder of "):
                                 cond_expr = f"the player carries {v1.removeprefix('the holder of ')}"
                             else:
-                                cond_expr = f"{v1} is {v2}"
+                                cond_expr = try_format_kov_comparison(lifter, v1, "is", v2) or f"{v1} is {v2}"
                 elif op in ("jl", "jg") and len(zi.ops) == 2:
                     dbg_v = getattr(lifter, "debug_rules_var", None)
                     if dbg_v is not None and isinstance(zi.ops[0], tuple) and zi.ops[0] == ("var", dbg_v):
@@ -1249,7 +1392,16 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         v2 = str(zi.ops[1]) if isinstance(zi.ops[1], int) else _res_val(zi.ops[1], stack)
                         if v1 and v2:
                             sym = "<" if op == "jl" else ">"
-                            cond_expr = f"{v1} {sym} {v2}"
+                            t_cmp = try_format_time_comparison(v1, sym, v2)
+                            if t_cmp:
+                                cond_expr = t_cmp
+                            else:
+                                cmp_word = "is less than" if op == "jl" else "is greater than"
+                                cov_cmp = try_format_kov_comparison(lifter, v1, cmp_word, v2)
+                                if cov_cmp:
+                                    cond_expr = cov_cmp
+                                else:
+                                    cond_expr = f"{v1} {cmp_word} {v2}" if (" of " in v1 or " of " in v2) else f"{v1} {sym} {v2}"
                 elif op == "jz" and zi.ops:
                     dbg_v = getattr(lifter, "debug_rules_var", None)
                     if dbg_v is not None and isinstance(zi.ops[0], tuple) and zi.ops[0] == ("var", dbg_v):
@@ -1296,12 +1448,24 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             return c.replace(" does not carry ", " carries ", 1)
         if " carries " in c:
             return c.replace(" carries ", " does not carry ", 1)
+        if " is not before " in c:
+            return c.replace(" is not before ", " is before ", 1)
+        if " is before " in c:
+            return c.replace(" is before ", " is not before ", 1)
+        if " is not after " in c:
+            return c.replace(" is not after ", " is after ", 1)
+        if " is after " in c:
+            return c.replace(" is after ", " is not after ", 1)
+        if " is greater than " in c:
+            return c.replace(" is greater than ", " is at most ", 1)
+        if " is less than " in c:
+            return c.replace(" is less than ", " is at least ", 1)
         if " is not " in c:
             return c.replace(" is not ", " is ", 1)
         if " is at most " in c:
-            return c.replace(" is at most ", " > ", 1)
+            return c.replace(" is at most ", " is greater than ", 1)
         if " is at least " in c:
-            return c.replace(" is at least ", " < ", 1)
+            return c.replace(" is at least ", " is less than ", 1)
         if " > " in c:
             return c.replace(" > ", " is at most ", 1)
         if " < " in c:

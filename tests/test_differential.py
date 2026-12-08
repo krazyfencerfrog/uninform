@@ -11,7 +11,7 @@ from uninform.analyzer import StoryAnalyzer
 from uninform.codegen import decompile_to_source
 from uninform.glulx import parse_glulx
 from uninform.zcode import parse_zcode
-from uninform.solver import Inform7Solver
+from uninform.solver import Inform7Solver, Walkthrough
 from uninform.runner import GameRunner, DifferentialTester, DEFAULT_GLULXE, DEFAULT_DFROTZ
 
 NI_BIN, _, I6_BIN = resolve_toolchain_paths()
@@ -1090,6 +1090,242 @@ Report going by the mine cart:
             assert sorted(o_ln.split(", ")) == sorted(r_ln.split(", ")) or ("hatchway" in r_ln and "brass key" in r_ln)
         else:
             assert o_ln == r_ln, f"Mismatch on {fmt}:\norig={o_ln}\nrecomp={r_ln}"
+
+
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch6_scenes_scoring_ranks_time_and_kovs(tmp_path, fmt):
+    """Test Batch 6 differential parity across Z-code and Glulx: scenes, scoring/ranks, time, and KOVs/units."""
+    if not NI_BIN or not I6_BIN:
+        pytest.skip("ni or inform6 toolchain missing")
+    if fmt == "z8" and not DFROTZ_BIN:
+        pytest.skip("dfrotz missing")
+    if fmt == "glulx" and not GLULXE_BIN:
+        pytest.skip("glulxe missing")
+
+    source = '''
+"Clockwork Foundry" by "Batch6"
+
+Use scoring.
+The maximum score is 20.
+
+Table of Rankings
+Score\tRank
+0\t"Apprentice"
+5\t"Tinker"
+15\t"Machinist"
+20\t"Master"
+
+Colour is a kind of value. The colours are crimson, cobalt, and amber.
+A mass-unit is a kind of value. 10 kg specifies a mass-unit.
+
+A thing has a colour called tint.
+A thing has a mass-unit called mass.
+
+The chime time is a time that varies. The chime time is 9:01 AM.
+
+The Workshop is a room. "A humming iron foundry."
+
+The brass gear is in the Workshop. The tint of the brass gear is cobalt. The mass of the brass gear is 15 kg.
+The iron weight is in the Workshop. The tint of the iron weight is crimson. The mass of the iron weight is 20 kg.
+The calibration lever is in the Workshop. It is fixed in place.
+
+Morning Shift is a recurring scene.
+Morning Shift begins when play begins.
+Morning Shift ends happily when the score is 10.
+Morning Shift ends tragically when the turn count is 5.
+
+Evening Shift is a scene.
+Evening Shift begins when Morning Shift ends happily.
+Evening Shift ends happily when the time since Evening Shift began is 2 minutes.
+
+When Morning Shift begins:
+\tsay "Shift bell rings."
+
+When Morning Shift ends happily:
+\tsay "Morning quota met!"
+
+When Morning Shift ends tragically:
+\tsay "Quota missed in darkness."
+
+When Evening Shift begins:
+\tsay "Evening lanterns flare."
+
+When Evening Shift ends happily:
+\tsay "Foundry closes cleanly.";
+\tend the story finally saying "All shifts complete."
+
+At 9:02 AM:
+\tsay "Whistle blows at 9:02."
+
+Every turn when the time of day is after the chime time:
+\tif the time of day is before 9:03 AM:
+\t\tsay "Chime echoes."
+
+Every turn when the score is at least 15:
+\tsay "High output reached!"
+
+After taking the brass gear:
+\tif the tint of the brass gear is cobalt:
+\t\tsay "Cobalt glint noticed.";
+\tnow the tint of the brass gear is amber;
+\tincrease the score by 5.
+
+After taking the iron weight:
+\tif the mass of the iron weight is greater than 12 kg:
+\t\tsay "Heavy weight lifted.";
+\tnow the mass of the iron weight is 8 kg;
+\tincrease the score by 5.
+
+Instead of pulling the calibration lever:
+\tincrease the score by 10;
+\tdecrease the score by 5;
+\tsay "Calibrated to [tint of brass gear] at [mass of iron weight]."
+'''
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    # Structural I7 source checks across Batch 6 features
+    assert "Use scoring." in decomp
+    assert "The maximum score is 20." in decomp
+    assert "Table of Rankings" in decomp
+    assert "Score (number)\tRank (text)" in decomp
+    assert "Morning Shift is a recurring scene." in decomp
+    assert "Morning Shift ends happily when" in decomp
+    assert "Morning Shift ends tragically when" in decomp
+    assert "Evening Shift begins when Morning Shift ends happily." in decomp
+    assert "10 kg specifies a" in decomp
+    assert "cobalt" in decomp and "crimson" in decomp and "amber" in decomp
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    tester = DifferentialTester(runner)
+
+    happy_wt = Walkthrough(
+        name="happy_shift",
+        description="Complete morning shift, transition to evening, trigger rankings & time checks",
+        goal_type="victory",
+        commands=[
+            "take brass gear",
+            "take iron weight",
+            "pull calibration lever",
+            "score",
+            "wait",
+        ],
+    )
+    happy_rep = tester.compare(orig_story, recomp_story, happy_wt)
+    assert happy_rep.matches, f"Happy walkthrough mismatch on {fmt}: {happy_rep.summary}"
+
+    tragic_wt = Walkthrough(
+        name="tragic_shift",
+        description="Let Morning Shift time out on turn count",
+        goal_type="turn_limit",
+        commands=["wait", "wait", "wait", "wait", "wait"],
+    )
+    tragic_rep = tester.compare(orig_story, recomp_story, tragic_wt)
+    assert tragic_rep.matches, f"Tragic walkthrough mismatch on {fmt}: {tragic_rep.summary}"
+
+    # Verify expected semantic milestones in both original and recompiled outputs
+    o_happy = runner.run(orig_story, happy_wt.commands).raw_output.lower()
+    r_happy = runner.run(recomp_story, happy_wt.commands).raw_output.lower()
+    for expected in [
+        "shift bell rings.",
+        "cobalt glint noticed.",
+        "heavy weight lifted.",
+        "morning quota met!",
+        "evening lanterns flare.",
+        "whistle blows at 9:02.",
+        "chime echoes.",
+        "calibrated to amber at 8 kg.",
+        "high output reached!",
+        "machinist",
+        "all shifts complete.",
+    ]:
+        assert expected in o_happy, f"Missing in orig happy ({fmt}): {expected}"
+        assert expected in r_happy, f"Missing in recomp happy ({fmt}): {expected}"
+
+    o_tragic = runner.run(orig_story, tragic_wt.commands).raw_output.lower()
+    r_tragic = runner.run(recomp_story, tragic_wt.commands).raw_output.lower()
+    assert "quota missed in darkness." in o_tragic
+    assert "quota missed in darkness." in r_tragic
+
+
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch6_custom_start_time_during_scene_and_time_arithmetic(tmp_path, fmt):
+    """Test non-9:00 AM initial time, During <Scene>: scoping, and increase <time> by N minutes."""
+    if not NI_BIN or not I6_BIN:
+        pytest.skip("ni or inform6 toolchain missing")
+    if fmt == "z8" and not DFROTZ_BIN:
+        pytest.skip("dfrotz missing")
+    if fmt == "glulx" and not GLULXE_BIN:
+        pytest.skip("glulxe missing")
+
+    source = '''
+"Clock Tower" by "Batch6Edge"
+
+The time of day is 8:58 AM.
+
+Hue is a kind of value. The hues are red and blue.
+Weight is a kind of value. 10 kg specifies a weight.
+
+A thing has a hue called shade.
+A thing has a weight called load.
+
+The bell time is a time that varies. The bell time is 9:00 AM.
+
+The Belfry is a room. "A drafty belfry high above town."
+The gem is in the Belfry. The shade of the gem is blue.
+The crate is in the Belfry. The load of the crate is 15 kg.
+
+Watch is a scene.
+Watch begins when play begins.
+
+Before taking the gem during Watch:
+\tif the shade of the gem is blue:
+\t\tsay "It hums loudly.";
+\t\tstop the action.
+
+After jumping:
+\tincrease the bell time by 2 minutes;
+\tnow the load of the crate is 25 kg;
+\tsay "Time [time of day]; bell [bell time]; crate [load of crate]."
+
+Every turn when the time of day is after 8:59 AM:
+\tsay "Nine approaches."
+'''
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_edge_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    assert "The time of day is 8:58 AM." in decomp
+    assert "watch" in decomp.lower()
+    assert "increase" in decomp and "2 minutes" in decomp
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_edge_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name="belfry_check",
+        description="Test During Watch before rule, time progression from 8:58 AM, and time/unit mutation",
+        goal_type="explore",
+        commands=["take gem", "jump", "wait"],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Edge walkthrough mismatch on {fmt}: {rep.summary}"
+
+    o_out = runner.run(orig_story, wt.commands).raw_output.lower()
+    r_out = runner.run(recomp_story, wt.commands).raw_output.lower()
+    for expected in [
+        "it hums loudly.",
+        "time 8:59 am; bell 9:02 am; crate 25 kg.",
+        "nine approaches.",
+    ]:
+        assert expected in o_out, f"Missing in orig edge ({fmt}): {expected}"
+        assert expected in r_out, f"Missing in recomp edge ({fmt}): {expected}"
+
 
 
 

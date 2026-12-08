@@ -404,6 +404,59 @@ def test_codegen_batch5_spatial_constructs():
     assert "The Air is a backdrop. It is everywhere." in src
 
 
+def test_codegen_batch6_scenes_scoring_time_and_kovs():
+    """Verify Batch 6 emission: scoring, recurring scenes, KOVs/units, and initial time."""
+    model = WorldModel()
+    model.metadata = StoryMetadata(title="Shift Log", author="Tester")
+    model.rooms["workshop"] = Room(name="workshop")
+    model.player.start_location = "workshop"
+
+    model.use_scoring = True
+    model.maximum_score = 20
+
+    model.scenes = ["Morning Shift", "Evening Shift"]
+    model.recurring_scenes = ["Morning Shift"]
+    model.scene_triggers = [
+        "Morning Shift begins when play begins.",
+        "Morning Shift ends happily when score is 10.",
+        "Evening Shift begins when Morning Shift ends happily.",
+    ]
+
+    model.initial_time_of_day = "8:58 AM"
+    model.variables = [("chime time", "time", "9:01 AM")]
+
+    model.kinds_of_value = {"colour": ["red", "blue", "green"]}
+    model.unit_kovs = [("mass-unit", "kg")]
+    model.thing_properties = ["tint", "mass", "serial"]
+    model.thing_kov_properties = {"tint": "colour", "mass": "mass-unit"}
+
+    model.things["brass gear"] = Thing(
+        name="brass gear",
+        location="workshop",
+        kov_properties={"tint": "blue", "mass": "15 kg"},
+    )
+
+    src = decompile_to_source(model)
+    assert "Use scoring." in src
+    assert "The maximum score is 20." in src
+    assert "A colour is a kind of value. The colours are red, blue, green." in src
+    assert "A mass-unit is a kind of value. 10 kg specifies a mass-unit." in src
+    assert "A thing has a colour called tint." in src
+    assert "A thing has a mass-unit called mass." in src
+    assert "A thing has a number called tint." not in src
+    assert "A thing has a number called mass." not in src
+    assert "A thing has a number called serial." in src
+    assert "The tint of the brass gear is blue." in src
+    assert "The mass of the brass gear is 15 kg." in src
+    assert "The time of day is 8:58 AM." in src
+    assert "The chime time is a time that varies. The chime time is 9:01 AM." in src
+    assert "Morning Shift is a recurring scene." in src
+    assert "Evening Shift is a scene." in src
+    assert "Morning Shift ends happily when score is 10." in src
+    assert "Evening Shift begins when Morning Shift ends happily." in src
+
+
+
 
 
 

@@ -598,7 +598,7 @@ class GlulxParser:
                         continue
                     if s.startswith("When "):
                         s_clean = s.strip()
-                        if not (s_clean.endswith(" begins") or s_clean.endswith(" ends")):
+                        if not re.search(r"\b(?:begins|ends)\b", s_clean):
                             continue
                     if ", you " in s or " you " in s or ", I " in s:
                         continue

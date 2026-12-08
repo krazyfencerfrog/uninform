@@ -296,6 +296,13 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     elif dst.val in getattr(lifter, "ram_to_var", {}):
                         vname = lifter.ram_to_var[dst.val]
                         stmts.append(f"now {vname} is {_fmt_op(src, sim_stack)}")
+                    elif not (df_addr and dst.val == df_addr) and not (df_addr and dst.val == df_addr + 4):
+                        # Scratch/temp RAM slot (e.g. say__n) holding a named expression
+                        src_s = _fmt_op(src, sim_stack)
+                        if src.kind == "ram" and src.val in getattr(lifter, "ram_to_var", {}):
+                            temp_ram_exprs[dst.val] = lifter.ram_to_var[src.val]
+                        elif src_s and not re.fullmatch(r"-?\d+|ram_[0-9a-f]+", src_s):
+                            temp_ram_exprs[dst.val] = src_s
                 continue
 
             if nm == "streamstr" and inst.operands and inst.operands[0].kind == "const":
@@ -306,7 +313,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 continue
 
             if nm == "streamnum" and inst.operands:
-                stmts.append(f'say "[{_fmt_op(inst.operands[0], sim_stack)}]"')
+                from uninform.zcode_cfg import format_say_var_token
+                stmts.append(f'say "[{format_say_var_token(_fmt_op(inst.operands[0], sim_stack))}]"')
                 continue
 
             if nm == "streamchar" and inst.operands and inst.operands[0].kind == "const":
@@ -350,10 +358,44 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     if o_n and dst_o.kind == "stack":
                         sim_stack.append(f"__HOLDER__:{o_n}")
                     continue
-                if fn_a == getattr(lifter, "read_gproperty_addr", None) and len(args) >= 2 and args[1].kind == "const" and args[1].val == 8:
-                    o_n = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
-                    if o_n and dst_o.kind == "stack":
-                        sim_stack.append(f"__COMP_PARENT__:{o_n}")
+                read_gprops = getattr(lifter, "read_gproperty_addrs", None) or (
+                    {lifter.read_gproperty_addr} if getattr(lifter, "read_gproperty_addr", None) else set()
+                )
+                if fn_a in read_gprops:
+                    if len(args) == 2 and args[1].kind == "const" and args[1].val == 8:
+                        o_n = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
+                        if o_n and dst_o.kind == "stack":
+                            sim_stack.append(f"__COMP_PARENT__:{o_n}")
+                        continue
+                    if len(args) >= 3 and args[0].kind == "const" and args[0].val == 10 and args[2].kind == "const":
+                        prop_id = args[2].val
+                        o_n = _res_obj(args[1]) or _fmt_op(args[1], sim_stack)
+                        if o_n and prop_id == 8:
+                            if dst_o.kind == "stack":
+                                sim_stack.append(f"__COMP_PARENT__:{o_n}")
+                        elif o_n and dst_o.kind in ("stack", "local"):
+                            p_nm = (
+                                getattr(lifter, "prop_id_to_name", {}).get(prop_id)
+                                or re.sub(r"^p\d+_", "", (getattr(lifter.story, "indiv_props", {}).get(prop_id) or getattr(lifter.story, "common_props", {}).get(prop_id) or f"property {prop_id}")).replace("_", " ").strip()
+                            )
+                            expr_p = f"the {p_nm} of {o_n}"
+                            if dst_o.kind == "stack":
+                                sim_stack.append(expr_p)
+                            else:
+                                local_exprs[dst_o.val] = expr_p
+                        continue
+                if fn_a == getattr(lifter, "write_gproperty_addr", None) and len(args) >= 4 and args[2].kind == "const":
+                    from uninform.zcode_cfg import format_kov_prop_value
+                    prop_id = args[2].val
+                    o_n = _res_obj(args[1]) or _fmt_op(args[1], sim_stack)
+                    val_s = _fmt_op(args[3], sim_stack)
+                    val_s = format_kov_prop_value(lifter, prop_id, val_s)
+                    p_nm = (
+                        getattr(lifter, "prop_id_to_name", {}).get(prop_id)
+                        or re.sub(r"^p\d+_", "", (getattr(lifter.story, "indiv_props", {}).get(prop_id) or getattr(lifter.story, "common_props", {}).get(prop_id) or f"property {prop_id}")).replace("_", " ").strip()
+                    )
+                    if o_n:
+                        stmts.append(f"now the {p_nm} of {o_n} is {val_s}")
                     continue
                 if fn_a in getattr(lifter, "adj_helpers", {}) and args and dst_o.mode == 0:
                     aid, is_neg = lifter.adj_helpers[fn_a]
@@ -510,6 +552,24 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     if dst_t and str_cp is not None:
                         stmts.append(f'now {dst_t} is "{_safe_str(str_cp)}"')
                     continue
+                if fn_a == getattr(lifter, "print_time_of_day_addr", None) and args:
+                    from uninform.zcode_cfg import format_say_var_token
+                    t_v = _fmt_op(args[0], sim_stack) or "the time of day"
+                    stmts.append(f'say "[{format_say_var_token(t_v)}]"')
+                    continue
+                if fn_a in getattr(lifter, "kov_printer_map", {}) or fn_a in getattr(lifter, "kov_unit_map", {}):
+                    if args:
+                        k_v = _fmt_op(args[0], sim_stack)
+                        if k_v:
+                            stmts.append(f'say "[{k_v}]"')
+                    continue
+                if fn_a == getattr(lifter, "time_normalise_addr", None) and args:
+                    t_norm = _fmt_op(args[0], sim_stack)
+                    if t_norm and dst_o.kind == "stack":
+                        sim_stack.append(t_norm)
+                    elif t_norm and dst_o.kind == "local":
+                        local_exprs[dst_o.val] = t_norm
+                    continue
                 if fn_a == getattr(lifter, "da_truthstate_addr", None) and args:
                     ts_v = _fmt_op(args[0], sim_stack)
                     if ts_v:
@@ -546,30 +606,55 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 if b_op.kind == "const" and s_op.kind == "const" and (b_op.val, s_op.val) in getattr(lifter, "table_to_var", {}):
                     vn_a = lifter.table_to_var[(b_op.val, s_op.val)]
                     vs_a = _fmt_op(v_op, sim_stack)
+                    vinfo = getattr(lifter, "gv_var_info", {}).get(vn_a)
+                    is_time_v = bool(vinfo and "time" in vinfo[0])
+                    m_inc_g = re.match(rf"^\({re.escape(vn_a)}\s*([+-])\s*(\d+)\)$", vs_a)
                     if vs_a.startswith("__MATH__:add:") or vs_a.startswith("__MATH__:sub:"):
                         _, mop, mval = vs_a.split(":", 2)
                         verb_m = "increase" if mop == "add" else "decrease"
-                        stmts.append(f"{verb_m} {vn_a} by {mval}")
+                        if is_time_v:
+                            unit_m = "minute" if mval == "1" else "minutes"
+                            stmts.append(f"{verb_m} {vn_a} by {mval} {unit_m}")
+                        else:
+                            stmts.append(f"{verb_m} {vn_a} by {mval}")
+                    elif m_inc_g:
+                        verb_m = "increase" if m_inc_g.group(1) == "+" else "decrease"
+                        mval = m_inc_g.group(2)
+                        if is_time_v:
+                            unit_m = "minute" if mval == "1" else "minutes"
+                            stmts.append(f"{verb_m} {vn_a} by {mval} {unit_m}")
+                        else:
+                            stmts.append(f"{verb_m} {vn_a} by {mval}")
                     else:
-                        vinfo = getattr(lifter, "gv_var_info", {}).get(vn_a)
                         if vinfo and "truth state" in vinfo[0] and vs_a in ("0", "1"):
                             vs_a = "true" if vs_a == "1" else "false"
                         stmts.append(f"now {vn_a} is {vs_a}")
                 continue
 
-            if nm in ("add", "sub") and len(inst.operands) >= 3:
+            if nm in ("add", "sub", "mul", "div", "mod") and len(inst.operands) >= 3:
                 dst = inst.operands[2]
                 v_lhs = _fmt_op(inst.operands[0], sim_stack)
-                if dst.kind == "stack" and inst.operands[1].kind == "const":
+                v_rhs = str(inst.operands[1].val) if inst.operands[1].kind == "const" else (_fmt_op(inst.operands[1], sim_stack) or str(inst.operands[1].val))
+                if dst.kind == "stack" and nm in ("add", "sub") and inst.operands[1].kind == "const" and v_lhs in getattr(lifter, "table_to_var", {}).values():
                     sim_stack.append(f"__MATH__:{nm}:{inst.operands[1].val}")
-                elif dst.kind == "ram" and dst.val == getattr(lifter, "score_ram_addr", None) and inst.operands[1].kind == "const":
+                elif dst.kind == "stack":
+                    if nm == "mod":
+                        sim_stack.append(f"(remainder after dividing {v_lhs} by {v_rhs})")
+                    else:
+                        op_sym = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[nm]
+                        sim_stack.append(f"({v_lhs} {op_sym} {v_rhs})")
+                elif dst.kind == "local":
+                    if nm == "mod":
+                        local_exprs[dst.val] = f"(remainder after dividing {v_lhs} by {v_rhs})"
+                    else:
+                        op_sym = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[nm]
+                        local_exprs[dst.val] = f"({v_lhs} {op_sym} {v_rhs})"
+                elif dst.kind == "ram" and dst.val == getattr(lifter, "score_ram_addr", None) and inst.operands[1].kind == "const" and nm in ("add", "sub"):
                     verb = "increase" if nm == "add" else "decrease"
                     stmts.append(f"{verb} the score by {inst.operands[1].val}")
-                elif dst.kind == "ram" and dst.val in getattr(lifter, "ram_to_var", {}) and inst.operands[1].kind == "const":
+                elif dst.kind == "ram" and dst.val in getattr(lifter, "ram_to_var", {}) and inst.operands[1].kind == "const" and nm in ("add", "sub"):
                     verb = "increase" if nm == "add" else "decrease"
                     stmts.append(f"{verb} {lifter.ram_to_var[dst.val]} by {inst.operands[1].val}")
-                elif v_lhs:
-                    pass
                 continue
 
             if nm == "glk" and len(inst.operands) >= 2 and inst.operands[0].kind == "const":
@@ -647,6 +732,11 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     lhs = _fmt_op(inst.operands[0], sim_stack)
                     rhs = _fmt_op(inst.operands[1], sim_stack)
                     sym = {"jeq": "is", "jne": "is not", "jlt": "<", "jgt": ">", "jle": "is at most", "jge": "is at least"}[nm]
+                    from uninform.zcode_cfg import try_format_time_comparison
+                    t_cmp = try_format_time_comparison(lhs, sym, rhs)
+                    if t_cmp:
+                        cond = t_cmp
+                        continue
                     if nm in ("jeq", "jne"):
                         if lhs.startswith("__COMP_PARENT__:"):
                             part_o = lhs.split(":", 1)[1]
@@ -664,7 +754,10 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                             held_o = lhs.split(":", 1)[1]
                             cond = f"the player {'carries' if nm == 'jeq' else 'does not carry'} {held_o}"
                             continue
-                    cond = f"{lhs} {sym} {rhs}"
+                    if sym in ("<", ">") and (" of " in lhs or " of " in rhs):
+                        sym = "is less than" if sym == "<" else "is greater than"
+                    from uninform.zcode_cfg import try_format_kov_comparison
+                    cond = try_format_kov_comparison(lifter, lhs, sym, rhs) or f"{lhs} {sym} {rhs}"
             elif nm == "return" and inst.operands:
                 op_r = inst.operands[0]
                 if (
@@ -677,6 +770,15 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     and (stmts or blk.start_addr > entry)
                 ):
                     stmts.append("continue the action")
+                elif (
+                    op_r.kind == "const"
+                    and op_r.val in (1, 2)
+                    and heading.strip().lower().startswith("before ")
+                    and stmts
+                    and "stop the action" not in stmts
+                    and not any("end the story" in s for s in stmts)
+                ):
+                    stmts.append("stop the action")
 
         return stmts, cond, sim_stack
 
@@ -695,12 +797,24 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
             return c.replace(" does not carry ", " carries ", 1)
         if " carries " in c:
             return c.replace(" carries ", " does not carry ", 1)
+        if " is not before " in c:
+            return c.replace(" is not before ", " is before ", 1)
+        if " is before " in c:
+            return c.replace(" is before ", " is not before ", 1)
+        if " is not after " in c:
+            return c.replace(" is not after ", " is after ", 1)
+        if " is after " in c:
+            return c.replace(" is after ", " is not after ", 1)
+        if " is greater than " in c:
+            return c.replace(" is greater than ", " is at most ", 1)
+        if " is less than " in c:
+            return c.replace(" is less than ", " is at least ", 1)
         if " is not " in c:
             return c.replace(" is not ", " is ", 1)
         if " is at most " in c:
-            return c.replace(" is at most ", " > ", 1)
+            return c.replace(" is at most ", " is greater than ", 1)
         if " is at least " in c:
-            return c.replace(" is at least ", " < ", 1)
+            return c.replace(" is at least ", " is less than ", 1)
         if " > " in c:
             return c.replace(" > ", " is at most ", 1)
         if " < " in c:
