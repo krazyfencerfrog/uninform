@@ -52,6 +52,13 @@ def infer_col_kind_and_normalize(values: List[str]) -> Tuple[str, List[str]]:
         return "number", norm
 
 
+def _normalize_table_column_names(table_name: str, columns: List[TableColumn]) -> None:
+    """Apply canonical column names for built-in Inform 7 special tables (e.g., Table of Rankings)."""
+    if table_name.lower() == "table of rankings" and len(columns) == 2:
+        columns[0].name = "Score"
+        columns[1].name = "Rank"
+
+
 def extract_tables_from_glulx(story: GlulxStory) -> List[Table]:
     """
     Extract author-defined tables from Glulx RAM.
@@ -210,6 +217,7 @@ def extract_tables_from_glulx(story: GlulxStory) -> List[Table]:
             col_name = f"{clean_prefix}_c{c_idx + 1}"
             columns.append(TableColumn(name=col_name, col_type=col_kind, values=norm_vals))
 
+        _normalize_table_column_names(table_name, columns)
         if columns and any(col.values for col in columns):
             tables.append(Table(name=table_name, columns=columns, ram_address=table_ptr))
 
@@ -645,6 +653,7 @@ def extract_tables_from_zcode(story: GlulxStory) -> List[Table]:
                 col_name = f"{clean_prefix}_c{c_idx + 1}"
             columns.append(TableColumn(name=col_name, col_type=col_kind, values=norm_vals))
 
+        _normalize_table_column_names(name, columns)
         # Filter standard final question options by row content
         if any(any("RESTART" in str(v) for v in col.values) for col in columns):
             continue

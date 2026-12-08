@@ -136,9 +136,20 @@ class Inform7CodeGenerator:
             self.lines.append("")
 
         # 1a. Scoring option
-        has_scoring = any("score" in act.lower() for r in self.model.rules for act in r.code_actions)
+        has_scoring = (
+            getattr(self.model, "use_scoring", False)
+            or getattr(self.model, "maximum_score", None) is not None
+            or any(t.name.lower() == "table of rankings" for t in self.model.tables)
+            or any("score" in trig.lower() for trig in getattr(self.model, "scene_triggers", []))
+            or any(
+                "score" in (r.heading + " " + " ".join(r.code_actions) + " " + " ".join(r.multiline_body or [])).lower()
+                for r in self.model.rules
+            )
+        )
         if has_scoring:
             self.lines.append("Use scoring.")
+            if getattr(self.model, "maximum_score", None) is not None and self.model.maximum_score > 0:
+                self.lines.append(f"The maximum score is {self.model.maximum_score}.")
             self.lines.append("")
 
         # 1a2. Blorb Multimedia Resources (Figures, Sounds, Cover Art)
@@ -232,6 +243,11 @@ class Inform7CodeGenerator:
             self.lines.append(f"A {kov} is a kind of value. The {plural_kov} are {', '.join(clean_vals)}.")
             has_decls = True
 
+        # Numeric unit kinds of value (e.g. "10 kg specifies a mass-unit.")
+        for uk_name, uk_unit in sorted(getattr(self.model, "unit_kovs", [])):
+            self.lines.append(f"A {uk_name} is a kind of value. 10 {uk_unit} specifies a {uk_name}.")
+            has_decls = True
+
         # Custom actions
         for act_name, arity in self.model.custom_actions:
             cap_name = _capitalize_name(act_name)
@@ -257,8 +273,9 @@ class Inform7CodeGenerator:
 
         # Custom thing properties
         for prop in self.model.thing_properties:
-            self.lines.append(f"A thing has a number called {prop}.")
-            has_decls = True
+            if prop not in self.model.thing_kov_properties:
+                self.lines.append(f"A thing has a number called {prop}.")
+                has_decls = True
 
         for prop, kov in sorted(self.model.thing_kov_properties.items()):
             self.lines.append(f"A thing has a {kov} called {prop}.")
@@ -431,8 +448,12 @@ class Inform7CodeGenerator:
             has_decls = True
 
         # Custom scenes
+        recurring_set = {s.lower() for s in getattr(self.model, "recurring_scenes", [])}
         for scene in self.model.scenes:
-            self.lines.append(f"{scene} is a scene.")
+            if scene.lower() in recurring_set:
+                self.lines.append(f"{scene} is a recurring scene.")
+            else:
+                self.lines.append(f"{scene} is a scene.")
             has_decls = True
 
         # Emit binary-extracted SceneQuestions triggers when present; otherwise fallback to rule-heading outcome declarations
@@ -1062,6 +1083,9 @@ class Inform7CodeGenerator:
             if thing.initial_appearance:
                 init = _safe_i7_string(thing.initial_appearance)
                 self.lines.append(f'The initial appearance of {clean_name} is "{init}".')
+
+            for prop_n, prop_v in sorted(getattr(thing, "kov_properties", {}).items()):
+                self.lines.append(f"The {prop_n} of {clean_name} is {prop_v}.")
 
             self.lines.append("")
 

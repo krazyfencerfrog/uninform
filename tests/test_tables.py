@@ -81,5 +81,25 @@ name (text)\tgreeting (text)\tage (number)
         assert '3735932433' not in col.values
 
 
+def test_table_of_rankings_normalization():
+    """Verify _normalize_table_column_names renames Table of Rankings columns to Score/Rank."""
+    from uninform.tables import _normalize_table_column_names
+
+    cols = [
+        TableColumn(name="rankings_c0", col_type="number", values=["0", "5", "15"]),
+        TableColumn(name="rankings_c1", col_type="text", values=['"Apprentice"', '"Journeyman"', '"Master"']),
+    ]
+    _normalize_table_column_names("Table of Rankings", cols)
+    assert [c.name for c in cols] == ["Score", "Rank"]
+
+    model = WorldModel()
+    model.tables.append(Table(name="Table of Rankings", columns=cols))
+    src = decompile_to_source(model)
+    assert "Table of Rankings" in src
+    assert "Score (number)\tRank (text)" in src
+    assert '15\t"Master"' in src
+
+
+
 
 

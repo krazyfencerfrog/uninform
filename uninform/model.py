@@ -89,6 +89,7 @@ class Thing:
     contents: List["Thing"] = field(default_factory=list)
     printed_name: str = ""
     dict_words: List[str] = field(default_factory=list)
+    kov_properties: Dict[str, str] = field(default_factory=dict)  # prop_name -> formatted value (e.g. "cobalt", "15 kg")
     backdrop_rooms: List[str] = field(default_factory=list)
     backdrop_region: str = ""
     is_everywhere: bool = False
@@ -122,6 +123,7 @@ class Room:
     conditions_state: Dict[str, bool] = field(default_factory=dict)
     printed_name: str = ""
     dict_words: List[str] = field(default_factory=list)
+    kov_properties: Dict[str, str] = field(default_factory=dict)  # prop_name -> formatted value (e.g. "cobalt", "15 kg")
     backdrop_rooms: List[str] = field(default_factory=list)
     backdrop_region: str = ""
     is_everywhere: bool = False
@@ -204,6 +206,10 @@ class WorldModel:
     custom_say_phrases: List[CustomSayPhrase] = field(default_factory=list)
     has_exact_verb: bool = False
     scene_triggers: List[str] = field(default_factory=list)
+    recurring_scenes: List[str] = field(default_factory=list)
+    use_scoring: bool = False
+    maximum_score: Optional[int] = None
+    unit_kovs: List[Tuple[str, str]] = field(default_factory=list)  # (kov_name, unit_suffix)
     custom_relations: List[Tuple[str, str, List[Tuple[str, str]]]] = field(default_factory=list)
     figures: List[Tuple[int, str, Optional[str]]] = field(default_factory=list)  # (num, filename, alt_text)
     sounds: List[Tuple[int, str, Optional[str]]] = field(default_factory=list)   # (num, filename, alt_text)

@@ -882,7 +882,7 @@ class StoryAnalyzer:
             m = re.match(r"When\s+(.*?)\s+(?:begins|ends)", s, re.IGNORECASE)
             if m:
                 sc = m.group(1).strip()
-                if sc.lower() != "play":
+                if sc.lower() not in ("play", "scene", "a scene", "the scene"):
                     scenes.add(sc)
             for m in re.finditer(r"\b([a-zA-Z0-9_\-\s]+?)\s+is\s+happening\b", s):
                 raw = m.group(1).strip()
@@ -1125,14 +1125,14 @@ class StoryAnalyzer:
                     subj = m2.group(2).strip().lower()
                     if subj in ["the player", "yourself", "player"]:
                         continue
-                    if prop in ("instead", "before", "after", "check", "carry out", "report", "rule", "out", "none", "front", "ahead", "kind", "part", "not part", "location", "description", "holder", "parent", "child", "sibling", "printed name", "initial appearance", "capacity", "matching key", "name", "rating"):
+                    if prop in ("instead", "before", "after", "check", "carry out", "report", "rule", "out", "none", "front", "ahead", "kind", "part", "not part", "location", "description", "holder", "parent", "child", "sibling", "printed name", "initial appearance", "capacity", "matching key", "name", "rating", "time"):
                         continue
                     val_str = m2.group(3).strip()
                     if val_str.lower().startswith(("less than", "greater than", "at least", "at most", "not ")):
                         continue
                     val = re.split(r"\b(?:for|when|while|if|which|that|who)\b|:|,|\.", val_str)[0].strip()
                     val_low = val.lower()
-                    if val_low.startswith(("not ", "in ", "on ", "at ", "to ", "from ", "with ", "into ", "part of ")):
+                    if val_low.startswith(("not ", "in ", "on ", "at ", "to ", "from ", "with ", "into ", "part of ", "after ", "before ", "greater ", "less ", "at least ", "at most ")):
                         continue
                     if val_low in STANDARD_ADJS or val_low in STANDARD_ACTIONS:
                         continue
@@ -1189,6 +1189,7 @@ class StoryAnalyzer:
         var_names = set()
         truth_var_names = set()
         thing_var_names = set()
+        time_var_names = set()
         RESERVED_VAR_NAMES = {
             "player", "yourself", "location", "item", "noun", "second noun",
             "score", "time of day", "turn count", "here", "it", "they", "them",
@@ -1237,6 +1238,16 @@ class StoryAnalyzer:
                 cv = f"{m.group(1).lower()} {m.group(2).lower()}"
                 if cv not in RESERVED_VAR_NAMES:
                     thing_var_names.add(cv)
+            for m_t in re.finditer(r"\btime of day\s+is\s+(?:after|before|is)\s+(?:the\s+)?([a-zA-Z][a-zA-Z0-9_\-\s]*)", s, re.IGNORECASE):
+                raw_tv = re.split(r"\b(?:when|while|and|or|if)\b|:|,|\.", m_t.group(1).strip())[0].strip()
+                if (
+                    raw_tv
+                    and len(raw_tv.split()) <= 3
+                    and raw_tv.lower() not in RESERVED_VAR_NAMES
+                    and raw_tv.lower() not in things_lower
+                    and not re.match(r"^\d+:\d+", raw_tv)
+                ):
+                    time_var_names.add(raw_tv)
 
         table_var_names = set()
 
@@ -1245,6 +1256,8 @@ class StoryAnalyzer:
             vars_list.append((tv, "truth state that varies", "false"))
         for tv in sorted(thing_var_names):
             vars_list.append((tv, "thing that varies", "nothing"))
+        for tv in sorted(time_var_names):
+            vars_list.append((tv, "time that varies", "9:00 AM"))
         for tb in sorted(table_var_names):
             vars_list.append((tb, "table-name that varies", ""))
         model.variables = vars_list
@@ -2092,12 +2105,91 @@ class StoryAnalyzer:
                     return f"[{sub_name}]"
             return None
 
+        def _apply_kov_metadata(lifter_obj: Any, word_mask: int, word_sign_bit: int) -> None:
+            kov_map = getattr(lifter_obj, "kov_enums", {})
+            prop_kovs = getattr(lifter_obj, "prop_id_to_kov", {})
+            prop_names = getattr(lifter_obj, "prop_id_to_name", {})
+            rule_blob = "\n".join(
+                (r.heading + " " + (r.body_text or "") + " " + " ".join(r.code_actions) + " " + " ".join(r.multiline_body or []))
+                for r in model.rules
+            ).lower()
+            for kn, kvals_d in kov_map.items():
+                if kn == "quip" or kn in BUILTIN_KOVS:
+                    continue
+                is_act = (
+                    kn in model.kinds_of_value
+                    or ("enum", kn) in prop_kovs.values()
+                    or any(v.lower() in rule_blob for v in kvals_d.values())
+                )
+                if is_act and kvals_d:
+                    model.kinds_of_value[kn] = [v for _, v in sorted(kvals_d.items())]
+            for pid, (ktype, kval) in prop_kovs.items():
+                p_nm = prop_names.get(pid)
+                if not p_nm:
+                    continue
+                if p_nm in model.thing_properties:
+                    model.thing_properties.remove(p_nm)
+                if p_nm in model.thing_object_properties:
+                    model.thing_object_properties.remove(p_nm)
+                if ktype == "enum":
+                    model.thing_kov_properties[p_nm] = kval
+                    e_map = kov_map.get(kval, {})
+                    for t_o in raw_things:
+                        if t_o.addr in things_dict and pid in t_o.properties and t_o.properties[pid].words:
+                            wv = t_o.properties[pid].words[0]
+                            if wv in e_map:
+                                things_dict[t_o.addr].kov_properties[p_nm] = e_map[wv]
+                elif ktype == "unit":
+                    u_kov = f"{p_nm}-unit"
+                    if (u_kov, kval) not in model.unit_kovs:
+                        model.unit_kovs.append((u_kov, kval))
+                    model.thing_kov_properties[p_nm] = u_kov
+                    for t_o in raw_things:
+                        if t_o.addr in things_dict and pid in t_o.properties and t_o.properties[pid].words:
+                            wv = t_o.properties[pid].words[0]
+                            sv = wv - (word_mask + 1) if (wv & word_sign_bit) else wv
+                            things_dict[t_o.addr].kov_properties[p_nm] = f"{sv} {kval}"
+            # Promote custom properties compared/assigned as integers in rules (e.g. unprinted enum KOVs or numeric props).
+            reserved_props = {
+                "opposite", "recurring", "adaptive text viewpoint", "relation storage",
+                "specification", "description", "initial appearance", "printed name",
+                "indefinite appearance", "list grouping key", "carrying capacity",
+                "matching key", "map region", "scenery", "enterable",
+            }
+            for pid, p_nm in prop_names.items():
+                if (
+                    pid in prop_kovs
+                    or not p_nm
+                    or p_nm.lower() in reserved_props
+                    or p_nm in model.thing_properties
+                    or p_nm in model.thing_kov_properties
+                    or p_nm in model.thing_object_properties
+                    or p_nm in model.player_properties
+                ):
+                    continue
+                if re.search(
+                    rf"\bthe\s+{re.escape(p_nm.lower())}\s+of\s+[^:\n]+?\s+(?:is(?:\s+not)?|is greater than|is less than|is at least|is at most)\s+-?\d+\b",
+                    rule_blob,
+                ):
+                    model.thing_properties.append(p_nm)
+                    for t_o in raw_things:
+                        if t_o.addr in things_dict and pid in t_o.properties and t_o.properties[pid].words:
+                            wv = t_o.properties[pid].words[0]
+                            sv = wv - (word_mask + 1) if (wv & word_sign_bit) else wv
+                            if sv != 0:
+                                things_dict[t_o.addr].kov_properties[p_nm] = str(sv)
+
         # Extract SceneQuestions triggers and helper decision phrases in Z-code stories
         if is_zcode and self.story.raw_data:
             try:
                 z_lifter = ZCodeLifter(self.story, model)
                 sc_triggers, sc_phrases = z_lifter.extract_scene_triggers()
                 model.scene_triggers = sc_triggers
+                if getattr(z_lifter, "recurring_scenes", None):
+                    model.recurring_scenes = list(z_lifter.recurring_scenes)
+                if getattr(z_lifter, "max_score_val", None) and model.maximum_score is None:
+                    model.maximum_score = z_lifter.max_score_val
+                _apply_kov_metadata(z_lifter, 0xFFFF, 0x8000)
                 for scp in sc_phrases:
                     if scp not in model.condition_phrases:
                         model.condition_phrases.append(scp)
@@ -2164,6 +2256,7 @@ class StoryAnalyzer:
                         p_scan += 1
                     if prop_base is not None:
                         break
+                g_addr_z = struct.unpack(">H", raw_b[12:14])[0] if len(raw_b) >= 14 else 0x100
                 if prop_base is not None:
                     for pid_c in range(64, 128):
                         off_c = prop_base + 2 * pid_c
@@ -2171,8 +2264,25 @@ class StoryAnalyzer:
                             s_a = struct.unpack(">H", raw_b[off_c:off_c+2])[0] * scale
                             s_v = self.story.all_strings.get(s_a)
                             if s_v and re.match(r"^p\d+_", s_v) and not any(k in s_v for k in ("recurring", "adaptive_text", "opposite", "relation_stor")):
-                                clean_p = re.sub(r"^p\d+_", "", s_v).replace("_", " ").strip()
-                                custom_tp_map[pid_c] = clean_p
+                                # Only treat as text property if values point to RAM/high-mem text blocks (not small KOV/unit ints)
+                                p_vals = [
+                                    o.properties[pid_c].words[0]
+                                    for o in self.story.objects
+                                    if pid_c in o.properties and o.properties[pid_c].words
+                                ]
+                                has_small_int = any(0 < w < g_addr_z for w in p_vals)
+                                has_text_blk = any(
+                                    w >= g_addr_z
+                                    and w + 4 <= len(raw_b)
+                                    and (
+                                        struct.unpack(">H", raw_b[w:w+2])[0] in (0x0023, 0x0061, 0x0024)
+                                        or z_lifter.resolve_string_block(w) is not None
+                                    )
+                                    for w in p_vals
+                                )
+                                if p_vals and has_text_blk and not has_small_int:
+                                    clean_p = re.sub(r"^p\d+_", "", s_v).replace("_", " ").strip()
+                                    custom_tp_map[pid_c] = clean_p
                 self.story.custom_text_prop_names = custom_tp_map
                 # Emit declarations & defaults for discovered custom text properties
                 tp_defaults: Dict[int, str] = {}
@@ -2248,6 +2358,14 @@ class StoryAnalyzer:
         elif not is_zcode and self.story.raw_data:
             try:
                 g_lifter = GlulxLifter(self.story, model)
+                sc_triggers_g, sc_phrases_g = g_lifter.extract_scene_triggers()
+                if sc_triggers_g and not model.scene_triggers:
+                    model.scene_triggers = sc_triggers_g
+                if getattr(g_lifter, "recurring_scenes", None):
+                    model.recurring_scenes = list(g_lifter.recurring_scenes)
+                if getattr(g_lifter, "max_score_val", None) and model.maximum_score is None:
+                    model.maximum_score = g_lifter.max_score_val
+                _apply_kov_metadata(g_lifter, 0xFFFFFFFF, 0x80000000)
                 raw_b = self.story.raw_data
                 gtext_sub_cache: Dict[int, str] = {}
                 used_gsub_names: Set[str] = {r.heading.lower() for r in model.rules if r.heading}
@@ -2291,18 +2409,22 @@ class StoryAnalyzer:
                         l_txt = _lift_gtext_prop(t_obj, pid, f"{th_m.name}_p{pid}")
                         if l_txt:
                             setattr(th_m, attr_f, l_txt)
-                # Extract Glulx Global_Vars[3] (initial time of day)
-                if raw_rooms:
-                    p_addr = player_obj.addr if player_obj else 0
-                    gv_hdr = struct.pack(">III", p_addr, 0, raw_rooms[0].addr)
-                    gv_pos = raw_b.find(gv_hdr, self.story.ramstart)
-                    if gv_pos != -1 and gv_pos + 16 <= len(raw_b):
-                        t_mins = struct.unpack(">I", raw_b[gv_pos + 12 : gv_pos + 16])[0]
-                        if 0 < t_mins < 1440 and t_mins != 540:
-                            hr24, mn = divmod(t_mins, 60)
-                            ampm = "AM" if hr24 < 12 else "PM"
-                            hr12 = hr24 % 12 or 12
-                            model.initial_time_of_day = f"{hr12}:{mn:02d} {ampm}"
+                # Extract Glulx InitialSituation[3] (initial time of day)
+                gv_pos = None
+                p_addr = player_obj.addr if player_obj else 0
+                for rm_init in raw_rooms:
+                    gv_hdr = struct.pack(">III", p_addr, 0, rm_init.addr)
+                    pos_cand = raw_b.find(gv_hdr, self.story.ramstart)
+                    if pos_cand != -1:
+                        gv_pos = pos_cand
+                        break
+                if gv_pos is not None and gv_pos + 16 <= len(raw_b):
+                    t_mins = struct.unpack(">I", raw_b[gv_pos + 12 : gv_pos + 16])[0]
+                    if 0 < t_mins < 1440 and t_mins != 540:
+                        hr24, mn = divmod(t_mins, 60)
+                        ampm = "AM" if hr24 < 12 else "PM"
+                        hr12 = hr24 % 12 or 12
+                        model.initial_time_of_day = f"{hr12}:{mn:02d} {ampm}"
             except Exception:
                 pass
 
@@ -2636,8 +2758,13 @@ class StoryAnalyzer:
                     model.variables.append((gname, gkind, ginit))
                     existing_vars.add(gname)
 
-            # 5b. Auto-declare any referenced gvar_N (Global_Vars slots) with inferred type and initial value
+            # 5b. Sync named variables and auto-declare referenced gvar_N (Global_Vars slots) with binary types/values
             gv_info = getattr(lifter, "gv_var_info", {})
+            if gv_info:
+                model.variables = [
+                    (vn, gv_info[vn][0], gv_info[vn][1]) if vn in gv_info else (vn, vt, vi)
+                    for vn, vt, vi in model.variables
+                ]
             for m_gv in re.finditer(r"\bgvar_(\d+)\b", all_rule_blob):
                 gv_name = f"gvar_{m_gv.group(1)}"
                 if gv_name not in existing_vars:
@@ -2679,6 +2806,11 @@ class StoryAnalyzer:
                 for r in model.rules
             )
             gv_info_g = getattr(glx_lifter, "gv_var_info", {})
+            if gv_info_g:
+                model.variables = [
+                    (vn, gv_info_g[vn][0], gv_info_g[vn][1]) if vn in gv_info_g else (vn, vt, vi)
+                    for vn, vt, vi in model.variables
+                ]
             for m_gv in re.finditer(r"\bgvar_(\d+)\b", all_rule_blob_g):
                 gv_name = f"gvar_{m_gv.group(1)}"
                 if gv_name not in existing_vars_g:
