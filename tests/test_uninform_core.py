@@ -720,3 +720,46 @@ def test_zcode_part_and_wear_classification_without_move_fns():
 
 
 
+def test_lint_detects_sentinels_i6_traces_undeclared_symbols_and_unbalanced_ifs():
+    """Verify lint.py catches compile-breaking sentinels, I6 classes/traces, undeclared symbols, bad ops, and unbalanced inline ifs."""
+    from uninform.lint import validate_i7_source
+
+    dirty = '''"Broken" by Tester
+
+Lab is a room.
+VPH_Class is a thing in Lab.
+The K15_lab_chamber is a thing in Lab.
+
+When play begins:
+\tif __BOOL__:flag == 1:
+\t\tsay "[bracket]if something[stopped: success]"
+\tif gvar_12 is > 0:
+\t\tevent_4a12 triggers in 2 turns from now;
+\t\tsay "Count [gvar_13] [if the player is in Lab]open";
+\t\tsay "*** Fatal programming error"
+'''
+    report = validate_i7_source(dirty)
+    assert not report.is_clean
+    assert report.issue_counts["leaked_sentinels"] == 2
+    assert report.issue_counts["raw_i6_objs"] == 2
+    assert report.issue_counts["leaked_i6_traces"] == 2
+    assert report.issue_counts["undef_gvars"] == 2
+    assert report.issue_counts["undef_events"] == 1
+    assert report.issue_counts["bad_i7_ops"] == 2
+    assert report.issue_counts["unbalanced_inline_ifs"] == 1
+
+    clean = '''"Clean" by Tester
+
+Lab is a room.
+The gvar_10 is a number that varies.
+
+At the time when event_4a12 triggers:
+\tsay "Ding!"
+
+When play begins:
+\tif gvar_10 is greater than 0:
+\t\tevent_4a12 triggers in 2 turns from now;
+\t\tsay "Count [gvar_10]: [if the player is in Lab]here[otherwise]away[end if]."
+'''
+    clean_report = validate_i7_source(clean)
+    assert clean_report.is_clean, f"Unexpected lint issues: {clean_report.issue_counts}"
