@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/krazyfencerfrog/uninform/actions/workflows/ci.yml/badge.svg)](https://github.com/krazyfencerfrog/uninform/actions/workflows/ci.yml)
 
-An independent, pure-Python decompiler that turns compiled **Inform 7** interactive fiction story files (`.zblorb`, `.gblorb`, `.z8`, `.z5`, `.ulx`) back into readable Inform 7 source code (`story.ni`) and project bundles (`.inform` + `.materials`).
+An independent, pure-Python decompiler that turns compiled **Inform 7** interactive fiction story files (`.zblorb`, `.gblorb`, `.z8`, `.z5`, `.z3`, `.ulx`) back into readable Inform 7 source code (`story.ni`) and project bundles (`.inform` + `.materials`).
 
 > **Note:** This is an independent open-source project and is not affiliated with or endorsed by Graham Nelson or the Inform 7 development team.
 
@@ -50,10 +50,10 @@ uninform story.zblorb --info
 
 ## What It Recovers
 
-- **World & Geography**: Rooms, descriptions, 12-way compass and custom directions, two-sided doors, locks, matching keys, containers, supporters, people, scenery, player carrying capacity, and initial placement.
-- **Rules & Control Flow**: Basic-block CFG + post-dominator + natural-loop lifters (`zcode_cfg.py` and `glulx_cfg.py`) reconstruct `if` / `otherwise:` branches, `repeat` / `while` loops, `say` prose (including inline `[if ...]` substitutions), `now` state changes (`is part of`, attributes), timed events (`At the time when ... triggers:`), `Global_Vars` slots, `try` actions, `follow` rule calls, arithmetic, and `end the story` outcomes.
-- **Tables & Grammar**: Data tables (`Table of ...`), `Understand ... as ...` directives, custom kinds, actions, properties, and helper `To ...` phrases.
-- **Blorb Media & Screen Commands**: Extracts cover art (`Fspc`), figures (`PNG`/`JPEG`), audio (`OGG`/`AIFF` with valid `FORM` headers), alt-text (`RDes`), and scaling metadata (`Reso`), emits `Figure`/`Sound` declarations, and lifts Z-code and Glulx Glk screen/audio commands.
+- **World & Geography**: Rooms, regions, descriptions, 12-way compass and custom directions, two-sided doors, locks, matching keys, containers, supporters, people, scenery, multi-level custom sub-kinds and assemblies, inherited properties, and name-collision sanitization.
+- **Rules, Activities & Control Flow**: Basic-block CFG + post-dominator + natural-loop lifters (`zcode_cfg.py` and `glulx_cfg.py`) reconstruct `if` / `otherwise:` branches, `repeat` / `while` loops, `say` prose (inline `[if ...]`, adaptive viewpoint/tense, pluralization), `now` state changes, timed events, `Global_Vars` slots, `MStack` action variables (`Setting action variables`), activities, custom rulebooks, NPC persuasion, parser recovery (`supplying a missing noun`), raw Inform 6 helper routines, and `end the story` outcomes.
+- **Data Structures & Grammar**: Data tables (`Table of ...`) with row/cell mutations, dynamic lists, indexed text and regular-expression matching, relations, command rewriting, `Understand ... as ...` directives (including slash alternatives, optional filler tokens, and conversation verbs), and helper `To ...` phrases.
+- **Multi-Version Z-Machine, Glulx & Blorb Media**: Supports Z-machine v3/v5/v8 (including ZSCII 10-bit escapes, custom alphabets/Unicode tables, abbreviations, streams, and header flags), Glulx, and Inform 7 `6L38`/`6M62` builds; extracts Blorb cover art (`Fspc`), figures (`PNG`/`JPEG`), audio (`OGG`/`AIFF`), alt-text (`RDes`), and scaling metadata (`Reso`); lifts screen, typography, status-line, and audio commands.
 - **Release-Mode Rule Discovery**: Falls back to walking compiled RAM rulebook pointer arrays when rule-name strings are stripped in release builds.
 
 ## What Cannot Be Recovered

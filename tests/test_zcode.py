@@ -861,3 +861,13 @@ def test_batch15_malformed_binary_fuzzing_and_legacy_v5_scale4():
     assert "A thing called the iron key is in the Hall of Mirrors." in src_out
     assert "A thing called the red iron key is in the Hall of Mirrors." in src_out
     assert 'The printed name of the Salt-and-Pepper Shaker is "Salt and Pepper Shaker".' in src_out or 'The printed name of Salt-and-Pepper Shaker is "Salt and Pepper Shaker".' in src_out
+
+
+def test_package_public_exports():
+    """Verify every symbol listed in uninform.__all__ is importable."""
+    import uninform
+
+    for sym in uninform.__all__:
+        assert hasattr(uninform, sym), f"uninform.__all__ exports missing symbol: {sym}"
+    assert "parse_zcode" in uninform.__all__
+    assert "decompile_file" in uninform.__all__
