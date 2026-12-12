@@ -18,6 +18,11 @@ NI_BIN, _, I6_BIN = resolve_toolchain_paths()
 GLULXE_BIN = DEFAULT_GLULXE if DEFAULT_GLULXE.is_file() else (Path(shutil.which("glulxe")) if shutil.which("glulxe") else None)
 DFROTZ_BIN = DEFAULT_DFROTZ if DEFAULT_DFROTZ.is_file() else (Path(shutil.which("dfrotz")) if shutil.which("dfrotz") else None)
 
+pytestmark = pytest.mark.skipif(
+    not NI_BIN or not I6_BIN,
+    reason="Inform 7 toolchain missing",
+)
+
 
 @pytest.mark.skipif(not GLULXE_BIN or not NI_BIN or not I6_BIN, reason="glulxe or ni toolchain missing")
 def test_differential_lethal_item_and_modes(tmp_path):
@@ -1949,6 +1954,7 @@ Carry out testing dice:
     assert "rolled " in dice_out, f"Dice action failed on {fmt}:\n{dice_out}"
 
 
+@pytest.mark.skipif(not NI_BIN or not I6_BIN or not DFROTZ_BIN or not GLULXE_BIN, reason="Inform 7 / dfrotz / glulxe toolchain missing")
 @pytest.mark.parametrize("fmt", ["z8", "glulx"])
 def test_batch8_persuasion_scope_disambiguation_grammar_and_errors_differential(tmp_path: Path, fmt: str):
     """Batch 8 (Issue #4): NPC persuasion & autonomous actions, scope & visibility, DTPM & mistakes, custom grammar tokens & reading a command, parser errors & try silently."""
@@ -2111,6 +2117,7 @@ Check pushing the red button:
         assert expected in r_out, f"Missing expected output {expected!r} on {fmt}:\n{r_out}"
 
 
+@pytest.mark.skipif(not NI_BIN or not I6_BIN or not DFROTZ_BIN or not GLULXE_BIN, reason="Inform 7 / dfrotz / glulxe toolchain missing")
 @pytest.mark.parametrize("fmt", ["z8", "glulx"])
 def test_batch9_tables_lists_indexed_text_regex_and_command_rewriting_differential(tmp_path, fmt):
     """Batch 9: table mutations, dynamic lists, indexed text, regex matching, and command rewriting."""
