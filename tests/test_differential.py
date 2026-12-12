@@ -1718,3 +1718,54 @@ Carry out wiping board:
 
     recomp_story = compile_source(decomp, target_format="z8", build_dir=tmp_path / "recomp_i22_z8")
     assert recomp_story.is_file()
+
+
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_dynamic_text_prop_readonly_global_and_comparison_ops_differential(tmp_path, fmt):
+    """Regression test for #23: dynamic text properties resolve read-only globals (no unresolved 'it') and emit 'is greater than'/'is less than' instead of raw '>'/'<'."""
+    if not NI_BIN or not I6_BIN:
+        pytest.skip("ni or inform6 toolchain missing")
+    if fmt == "z8" and not DFROTZ_BIN:
+        pytest.skip("dfrotz missing")
+    if fmt == "glulx" and not GLULXE_BIN:
+        pytest.skip("glulxe missing")
+
+    source = """"Boiler House" by "Tester"
+
+The boiler pressure is a number that varies. The boiler pressure is 1.
+The safety limit is a number that varies. The safety limit is 2.
+
+The Boiler House is a room. "Riveted tanks line the wall. [if the boiler pressure is greater than 1 and the safety limit is greater than 1]The gauge needles climb past [boiler pressure] bar.[otherwise if the boiler pressure is greater than 1]Pressure rises with no limit set.[otherwise]The boiler rests cold and quiet.[end if]"
+
+The brass gauge is fixed in place in the Boiler House.
+The description of the brass gauge is "[if the boiler pressure is greater than 1 and the safety limit is greater than 1]Active gauge reading [boiler pressure].[otherwise]Idle gauge reading [boiler pressure].[end if]".
+
+Stoking is an action applying to nothing.
+Understand "stoke" as stoking.
+
+Carry out stoking:
+	increase the boiler pressure by 1;
+	say "You feed coal into the firebox. Pressure is now [boiler pressure].".
+"""
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_i23_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+    low = decomp.lower()
+
+    assert " > " not in decomp, f"Raw '>' leaked into decompiled source on {fmt}:\n{decomp}"
+    assert " < " not in decomp, f"Raw '<' leaked into decompiled source on {fmt}:\n{decomp}"
+    assert "if it " not in low, f"Unresolved 'it' leaked into decompiled source on {fmt}:\n{decomp}"
+    assert "is greater than 1" in low, f"Expected 'is greater than 1' comparison on {fmt}:\n{decomp}"
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_i23_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name="dynamic_text_prop_readonly_global",
+        description="Verify dynamic description with read-only global before and after stoking",
+        goal_type="explore",
+        commands=["look", "examine brass gauge", "stoke", "look", "examine brass gauge"],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Dynamic text prop mismatch on {fmt}: {rep.summary}"

@@ -1013,7 +1013,18 @@ class GlulxLifter:
         truth_slots_g: Set[int] = set()
         math_slots_g: Set[int] = set()
         time_slots_g: Set[int] = set()
-        for rw_g in list(getattr(self.story, "rule_routines", {}).values()):
+        scan_routines_g = list(getattr(self.story, "rule_routines", {}).values())
+        seen_scan_g = set(scan_routines_g)
+        for obj_g in getattr(self.story, "objects", []):
+            for pr_g in getattr(obj_g, "properties", {}).values():
+                if pr_g.words:
+                    p_addr_g = pr_g.words[0]
+                    if self.ramstart <= p_addr_g < len(self.data) - 8:
+                        t_g, fn_g = struct.unpack(">II", self.data[p_addr_g:p_addr_g+8])
+                        if t_g == 0x61 and 0 < fn_g < self.ramstart and fn_g not in seen_scan_g:
+                            seen_scan_g.add(fn_g)
+                            scan_routines_g.append(fn_g)
+        for rw_g in scan_routines_g:
             ins_g = self.disassemble_routine(rw_g, max_instructions=90)
             for idx_g, ig in enumerate(ins_g):
                 if ig.name == "callfii" and len(ig.operands) >= 4:
@@ -3702,7 +3713,19 @@ class ZCodeLifter:
         z_truth_slots: Set[int] = set()
         z_math_slots: Set[int] = set()
         z_time_slots: Set[int] = set()
-        for _, addr_gv in getattr(self.story, "rule_routines", {}).items():
+        z_scan_addrs = list(getattr(self.story, "rule_routines", {}).values())
+        seen_z_scan = set(z_scan_addrs)
+        for obj_z in getattr(self.story, "objects", []):
+            for pr_z in getattr(obj_z, "properties", {}).values():
+                if pr_z.words:
+                    w_z = pr_z.words[0]
+                    if 0 < w_z < high_mem - 4:
+                        tw_z, pw_z = struct.unpack(">HH", self.data[w_z:w_z+4])
+                        fn_z_addr = pw_z * self.scale
+                        if tw_z == 0x0061 and high_mem <= fn_z_addr < len(self.data) - 10 and fn_z_addr not in seen_z_scan:
+                            seen_z_scan.add(fn_z_addr)
+                            z_scan_addrs.append(fn_z_addr)
+        for addr_gv in z_scan_addrs:
             if not (high_mem <= addr_gv < len(self.data) - 10):
                 continue
             ins_z: List[Any] = []

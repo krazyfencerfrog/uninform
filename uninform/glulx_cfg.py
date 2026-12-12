@@ -651,8 +651,17 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
 
             if nm == "aload" and len(inst.operands) >= 3:
                 b_op, s_op, d_op = inst.operands[0], inst.operands[1], inst.operands[2]
-                if b_op.kind == "const" and s_op.kind == "const" and (b_op.val, s_op.val) in getattr(lifter, "table_to_var", {}):
-                    vn_a = lifter.table_to_var[(b_op.val, s_op.val)]
+                tbl_map = getattr(lifter, "table_to_var", {})
+                if (
+                    b_op.kind == "const"
+                    and s_op.kind == "const"
+                    and (b_op.val, s_op.val) not in tbl_map
+                    and b_op.val == getattr(lifter, "gv_base", None)
+                    and 10 <= s_op.val < 80
+                ):
+                    tbl_map[(b_op.val, s_op.val)] = f"gvar_{s_op.val}"
+                if b_op.kind == "const" and s_op.kind == "const" and (b_op.val, s_op.val) in tbl_map:
+                    vn_a = tbl_map[(b_op.val, s_op.val)]
                     if d_op.kind == "stack":
                         sim_stack.append(vn_a)
                     elif d_op.kind == "local":
@@ -843,7 +852,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                                 break
                         if matched_containment:
                             continue
-                    if sym in ("<", ">") and (" of " in lhs or " of " in rhs):
+                    if sym in ("<", ">"):
                         sym = "is less than" if sym == "<" else "is greater than"
                     from uninform.zcode_cfg import try_format_kov_comparison
                     cond = try_format_kov_comparison(lifter, lhs, sym, rhs) or f"{lhs} {sym} {rhs}"

@@ -1326,7 +1326,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 elif op in ("inc_chk", "dec_chk") and len(zi.ops) == 2:
                     v_s = _res_val(zi.ops[0], stack) or f"local_{zi.ops[0]}"
                     b_s = str(zi.ops[1]) if isinstance(zi.ops[1], int) else (_res_val(zi.ops[1], stack) or str(zi.ops[1]))
-                    cond_expr = f"{v_s} > {b_s}" if op == "inc_chk" else f"{v_s} < {b_s}"
+                    cond_expr = f"{v_s} is greater than {b_s}" if op == "inc_chk" else f"{v_s} is less than {b_s}"
                 elif op == "jin" and len(zi.ops) == 2:
                     o1 = lifter.resolve_object_name(zi.ops[0])
                     o2 = lifter.resolve_object_name(zi.ops[1])
@@ -1452,7 +1452,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                                 if cov_cmp:
                                     cond_expr = cov_cmp
                                 else:
-                                    cond_expr = f"{v1} {cmp_word} {v2}" if (" of " in v1 or " of " in v2) else f"{v1} {sym} {v2}"
+                                    cond_expr = f"{v1} {cmp_word} {v2}"
                 elif op == "jz" and zi.ops:
                     dbg_v = getattr(lifter, "debug_rules_var", None)
                     if dbg_v is not None and isinstance(zi.ops[0], tuple) and zi.ops[0] == ("var", dbg_v):
