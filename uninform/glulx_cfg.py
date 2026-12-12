@@ -591,7 +591,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     cls_obj = lifter.story.objects_by_addr[args[1].val]
                     sn_cls = cls_obj.short_name or ""
                     if sn_cls.startswith("K") and "_" in sn_cls:
-                        kn = sn_cls.split("_", 1)[1].replace("_", " ").lower()
+                        from uninform.model import canonical_kind_name
+                        kn = canonical_kind_name(sn_cls, lifter.story.custom_kinds)
                         o1_c = _fmt_op(args[0], sim_stack)
                         if o1_c and dst_o.kind == "stack":
                             art_c = "an" if kn[0] in "aeiou" else "a"

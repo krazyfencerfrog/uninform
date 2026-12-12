@@ -897,7 +897,11 @@ class GlulxParser:
                         if cname and cname.startswith("K") and "_" in cname:
                             knum_s = cname[1:].split("_", 1)[0]
                             if knum_s.isdigit() and int(knum_s) > 15:
-                                ram_classes[cp] = cname.split("_", 1)[1].replace("_", " ")
+                                c_clean = cname.split("_", 1)[1].replace("_", " ")
+                                c_hyphen = cname.split("_", 1)[1].replace("_", "-")
+                                if any(len(w) == 1 for w in c_clean.split()) or c_hyphen in self._str_cache.values():
+                                    c_clean = c_hyphen
+                                ram_classes[cp] = c_clean
 
                 for vnum, words in sorted(verb_words.items()):
                     offset = grammar_addr + (vnum + 1) * 4
@@ -1062,7 +1066,7 @@ class GlulxParser:
                                     if p_name.startswith("K") and "_" in p_name:
                                         p_clean = p_name.split("_", 1)[1].replace("_", " ")
                                         p_hyphen = p_name.split("_", 1)[1].replace("_", "-")
-                                        if any(len(w) == 1 for w in p_clean.split()):
+                                        if any(len(w) == 1 for w in p_clean.split()) or p_hyphen in self._str_cache.values() or any(p_hyphen in s for _, s in rule_strings):
                                             p_clean = p_hyphen
                                         if p_clean in STANDARD_KIND_NAMES or p_clean != clean_kind:
                                             parent_kind = p_clean

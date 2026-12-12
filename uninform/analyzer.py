@@ -12,7 +12,8 @@ import struct
 
 from uninform.model import (
     WorldModel, Room, Door, Thing, Player, Rule, StoryMetadata,
-    Direction, UnderstandDirective, Table, TableColumn, STANDARD_ACTIONS
+    Direction, UnderstandDirective, Table, TableColumn, STANDARD_ACTIONS,
+    canonical_kind_name,
 )
 from uninform.glulx import GlulxStory, GlulxObject, STANDARD_DIRECTIONS, OPPOSITE_DIRECTIONS
 from uninform.blorb import BlorbPackage
@@ -199,7 +200,7 @@ class StoryAnalyzer:
             for idx_ca, (attr_idx, cond_name) in enumerate(sorted_attrs):
                 clean_cn = cond_name.replace("_", " ")
                 owner_raw = owner_map.get(cond_name, "")
-                owner_kind = owner_raw.split("_", 1)[1].replace("_", " ").lower() if (owner_raw.startswith("K") and "_" in owner_raw) else ""
+                owner_kind = canonical_kind_name(owner_raw, self.story.custom_kinds) if (owner_raw.startswith("K") and "_" in owner_raw) else ""
                 if is_room_pool and owner_kind and owner_kind not in ("room",) and owner_kind != kind_name.lower() and not any(rk.lower() == owner_kind and pk.lower() == "room" for rk, pk in self.story.custom_kinds):
                     continue
                 if not is_room_pool and owner_kind in ("room",) or (not is_room_pool and owner_kind and any(rk.lower() == owner_kind and "room" in pk.lower() for rk, pk in self.story.custom_kinds)):
@@ -272,7 +273,7 @@ class StoryAnalyzer:
                     for w in p2.words:
                         ko = self.objects_by_addr.get(w)
                         if ko and ko.short_name.startswith("K") and "_" in ko.short_name:
-                            kn_l = ko.short_name.split("_", 1)[1].replace("_", " ").lower()
+                            kn_l = canonical_kind_name(ko.short_name, self.story.custom_kinds)
                             if kn_l in room_custom_kinds:
                                 r_kind = kn_l
                                 break
@@ -793,7 +794,7 @@ class StoryAnalyzer:
                 m_k = re.match(r"^K\d+_([a-zA-Z0-9_\-]+)$", getattr(obj, "short_name", ""))
                 if m_k:
                     k_name = m_k.group(1).lower().replace("_", " ")
-                    if k_name not in STANDARD_BASE_KINDS and not any(k_name == ck[0] for ck in custom_kinds):
+                    if k_name not in STANDARD_BASE_KINDS and not any(k_name == ck[0].replace("-", " ").lower() for ck in custom_kinds):
                         custom_kinds.append((k_name, "thing"))
 
         if not custom_kinds:
@@ -991,7 +992,7 @@ class StoryAnalyzer:
             owner_raw = early_cond_owners.get(attr, cond_owners.get(attr, ""))
             owner_kind = ""
             if owner_raw.startswith("K") and "_" in owner_raw:
-                owner_kind = owner_raw.split("_", 1)[1].replace("_", " ").lower()
+                owner_kind = canonical_kind_name(owner_raw, model.custom_kinds)
             elif owner_raw in model.rooms:
                 owner_kind = model.rooms[owner_raw].kind.lower()
             elif owner_raw in model.things:
@@ -2373,7 +2374,7 @@ class StoryAnalyzer:
                         if pid_c in obj_c.properties and obj_c.properties[pid_c].words:
                             sn_c = (obj_c.short_name or "")
                             if sn_c.startswith("K") and "_" in sn_c:
-                                k_nm = sn_c.split("_", 1)[1].replace("_", " ").lower()
+                                k_nm = canonical_kind_name(sn_c, model.custom_kinds)
                                 w_c = obj_c.properties[pid_c].words[0]
                                 if 0 < w_c < len(raw_b) - 4:
                                     tw_c, pw_c = struct.unpack(">HH", raw_b[w_c:w_c+4])
@@ -2950,7 +2951,7 @@ class StoryAnalyzer:
 
         # Check custom kinds first
         for custom_k, _ in self.story.custom_kinds:
-            if inherits(custom_k.replace(" ", "_")):
+            if inherits(custom_k.replace(" ", "_").replace("-", "_")):
                 return custom_k
 
         if inherits("vehicle"):

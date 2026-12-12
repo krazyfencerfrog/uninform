@@ -1635,3 +1635,55 @@ Carry out dialing:
     )
     rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
     assert rep.matches, f"Negative-init global / number understood mismatch on z8: {rep.summary}"
+
+
+@pytest.mark.skipif(not GLULXE_BIN or not NI_BIN or not I6_BIN, reason="glulxe or ni toolchain missing")
+def test_glulx_hyphenated_custom_kinds_and_eop_differential(tmp_path):
+    """Regression test for #21: Glulx hyphenated custom kinds keep canonical hyphenated spelling across declarations, EOPs, instances, and OfClass checks."""
+    source = """"Vault Archive" by "Tester"
+
+A stone-vault is a kind of room.
+A stone-vault can be dry or damp. A stone-vault is usually dry.
+
+A wax-seal is a kind of thing.
+A wax-seal can be intact or cracked. A wax-seal is usually intact.
+
+The Upper Crypt is a dry stone-vault. "Chiseled arches span the ceiling."
+The Lower Crypt is a damp stone-vault. "Water drips down the masonry."
+The Lower Crypt is down from the Upper Crypt.
+
+The royal crest is a wax-seal in the Upper Crypt. "A crimson stamp on parchment."
+
+Before going to a damp stone-vault:
+	say "Cold condensation mists your lantern.".
+
+Instead of jumping:
+	if the location is a stone-vault:
+		say "Your boots echo across the stone-vault.";
+	otherwise:
+		say "Nothing echoes.".
+"""
+
+    orig_story = compile_source(source, target_format="glulx", build_dir=tmp_path / "orig_i21_glx")
+    world = StoryAnalyzer(parse_glulx(orig_story.read_bytes())).analyze()
+    decomp = decompile_to_source(world)
+    low = decomp.lower()
+
+    assert "stone-vault is a kind of room." in low, f"Missing hyphenated room kind decl:\n{decomp}"
+    assert "a stone-vault can be " in low, f"EOP dropped hyphen from stone-vault:\n{decomp}"
+    assert "a stone vault can be " not in low, f"Spaced EOP leaked for stone-vault:\n{decomp}"
+    assert "is a stone-vault." in low, f"Room instances lost stone-vault kind:\n{decomp}"
+    assert "wax-seal is a kind of thing." in low, f"Missing hyphenated thing kind decl:\n{decomp}"
+    assert "is a wax-seal in " in low, f"Thing instance lost wax-seal kind:\n{decomp}"
+    assert "location is a stone-vault" in low, f"OfClass check dropped hyphen from stone-vault:\n{decomp}"
+
+    recomp_story = compile_source(decomp, target_format="glulx", build_dir=tmp_path / "recomp_i21_glx")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name="glulx_hyphenated_kinds",
+        description="Verify hyphenated custom room/thing kinds, EOP rules, and OfClass checks on Glulx",
+        goal_type="explore",
+        commands=["examine royal crest", "jump", "down", "jump", "up"],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Hyphenated custom kind mismatch on glulx: {rep.summary}"

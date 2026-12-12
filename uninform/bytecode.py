@@ -3887,7 +3887,8 @@ class ZCodeLifter:
         for obj in getattr(self.story, "objects", []):
             sname = getattr(obj, "short_name", "") or ""
             if sname.startswith("K") and "_" in sname and sname.split("_", 1)[0][1:].isdigit():
-                clean_k = sname.split("_", 1)[1].replace("_", " ").lower()
+                from uninform.model import canonical_kind_name
+                clean_k = canonical_kind_name(sname, self.story.custom_kinds)
                 self.kind_id_to_name[obj.addr] = clean_k
 
         # Discover OfClass routine (most frequent e0 27 <fn> <obj> <kind_id> 00) and TestScope routine (e0 (17|1b|2b) <fn> 3c|<person> <obj> 00)

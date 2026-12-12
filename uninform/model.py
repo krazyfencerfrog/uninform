@@ -3,7 +3,7 @@ Domain models for decompiled Inform 7 interactive fiction stories.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 
 STANDARD_ACTIONS = {
@@ -215,3 +215,15 @@ class WorldModel:
     figures: List[Tuple[int, str, Optional[str]]] = field(default_factory=list)  # (num, filename, alt_text)
     sounds: List[Tuple[int, str, Optional[str]]] = field(default_factory=list)   # (num, filename, alt_text)
     has_cover_art: bool = False
+
+
+def canonical_kind_name(raw_name: str, custom_kinds: Iterable[Tuple[str, str]]) -> str:
+    """Resolve an I6 class name (e.g. 'K16_lab_chamber') or kind string to its canonical custom_kinds spelling."""
+    base = raw_name.strip()
+    if base.startswith("K") and "_" in base and base[1:].split("_", 1)[0].isdigit():
+        base = base.split("_", 1)[1]
+    spaced = base.replace("_", " ").replace("-", " ").lower()
+    for ck, _ in custom_kinds:
+        if ck.replace("_", " ").replace("-", " ").lower() == spaced:
+            return ck.lower()
+    return base.replace("_", " ").lower()
