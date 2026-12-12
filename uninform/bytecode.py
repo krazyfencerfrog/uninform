@@ -6016,7 +6016,7 @@ class ZCodeLifter:
                 elif w == 0:
                     emit_stmt("clear only the main screen")
                 elif w == 1:
-                    emit_stmt("clear the status line")
+                    emit_stmt("clear only the status line")
                 curr = next_pc
                 continue
 

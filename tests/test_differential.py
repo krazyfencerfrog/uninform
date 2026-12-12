@@ -1687,3 +1687,34 @@ Instead of jumping:
     )
     rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
     assert rep.matches, f"Hyphenated custom kind mismatch on glulx: {rep.summary}"
+
+
+@pytest.mark.skipif(not DFROTZ_BIN or not NI_BIN or not I6_BIN, reason="dfrotz or ni toolchain missing")
+def test_zcode_basic_screen_effects_include_and_clear_screen_roundtrip(tmp_path):
+    """Regression test for #22: Z-code lifted Basic Screen Effects phrases emit Include Basic Screen Effects by Emily Short and valid phrase spelling."""
+    source = """"Slate Room" by "Tester"
+
+Include Basic Screen Effects by Emily Short.
+
+The Slate Room is a room. "A chalkboard hangs beside the door."
+The wipe count is a number that varies. The wipe count is 0.
+
+Wiping board is an action applying to nothing.
+Understand "wipe" as wiping board.
+
+Carry out wiping board:
+	clear the screen;
+	increase the wipe count by 1;
+	say "The slate gleams clean (wipe [wipe count]).".
+"""
+
+    orig_story = compile_source(source, target_format="z8", build_dir=tmp_path / "orig_i22_z8")
+    world = parse_zcode(orig_story.read_bytes())
+    decomp = decompile_to_source(world)
+
+    assert "Include Basic Screen Effects by Emily Short." in decomp, f"Missing Basic Screen Effects include on z8:\n{decomp}"
+    assert "clear the screen" in decomp.lower(), f"Missing lifted 'clear the screen' on z8:\n{decomp}"
+    assert "clear the status line" not in decomp.lower(), f"Invalid phrase 'clear the status line' on z8:\n{decomp}"
+
+    recomp_story = compile_source(decomp, target_format="z8", build_dir=tmp_path / "recomp_i22_z8")
+    assert recomp_story.is_file()

@@ -497,3 +497,30 @@ def test_codegen_while_action_not_emitted_as_activity():
     assert "Splicing the rope is an activity." not in src
     assert "Setting the dial is an activity." not in src
     assert "Cataloging cargo is an activity." in src
+
+
+def test_codegen_basic_screen_effects_include_only_for_code():
+    """Verify Basic Screen Effects include is emitted for BSE code phrases and ignored inside quoted prose."""
+    prose_model = WorldModel()
+    prose_model.metadata = StoryMetadata(title="Prose Only", author="Tester")
+    prose_model.rooms["hall"] = Room(name="hall")
+    prose_model.player.start_location = "hall"
+    prose_model.rules = [
+        Rule(
+            heading="Instead of jumping",
+            multiline_body=['say "You wait for any key to clear the screen."'],
+        )
+    ]
+    assert "Include Basic Screen Effects by Emily Short." not in decompile_to_source(prose_model)
+
+    code_model = WorldModel()
+    code_model.metadata = StoryMetadata(title="Screen FX", author="Tester")
+    code_model.rooms["hall"] = Room(name="hall")
+    code_model.player.start_location = "hall"
+    code_model.rules = [
+        Rule(
+            heading="Instead of jumping",
+            multiline_body=["clear only the status line;", "wait for any key;", 'say "Done."'],
+        )
+    ]
+    assert "Include Basic Screen Effects by Emily Short." in decompile_to_source(code_model)

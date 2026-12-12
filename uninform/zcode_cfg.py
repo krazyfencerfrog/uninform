@@ -677,7 +677,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 elif w == 0:
                     stmts.append("clear only the main screen")
                 elif w == 1:
-                    stmts.append("clear the status line")
+                    stmts.append("clear only the status line")
                 else:
                     stmts.append(f"clear window {w}")
                 continue

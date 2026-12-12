@@ -135,6 +135,25 @@ class Inform7CodeGenerator:
             self.lines.append(f'The story headline is "{self.model.metadata.headline}".')
             self.lines.append("")
 
+        # 1a0. Standard extensions required by lifted phrases (e.g. Basic Screen Effects)
+        BSE_PHRASES = (
+            "clear the screen",
+            "clear only the main screen",
+            "clear only the status line",
+            "wait for any key",
+            "wait for the space key",
+            "pause the game",
+            "stop the game abruptly",
+        )
+        uses_bse = any(
+            any(p in re.sub(r'"[^"]*"', '""', line).lower() for p in BSE_PHRASES)
+            for r in self.model.rules
+            for line in (list(r.code_actions) + list(r.multiline_body or []))
+        )
+        if uses_bse:
+            self.lines.append("Include Basic Screen Effects by Emily Short.")
+            self.lines.append("")
+
         # 1a. Scoring option
         has_scoring = (
             getattr(self.model, "use_scoring", False)
