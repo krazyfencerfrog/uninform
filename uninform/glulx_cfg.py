@@ -799,6 +799,16 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         cond = t_cmp
                         continue
                     if nm in ("jeq", "jne"):
+                        if lhs.startswith("__BOOL__:") and rhs in ("0", "1", "false", "true"):
+                            inner_b = lhs.split(":", 1)[1]
+                            is_truthy = (nm == "jeq") == (rhs in ("1", "true"))
+                            cond = inner_b if is_truthy else _negate(inner_b)
+                            continue
+                        if rhs.startswith("__BOOL__:") and lhs in ("0", "1", "false", "true"):
+                            inner_b = rhs.split(":", 1)[1]
+                            is_truthy = (nm == "jeq") == (lhs in ("1", "true"))
+                            cond = inner_b if is_truthy else _negate(inner_b)
+                            continue
                         if lhs.startswith("__COMP_PARENT__:"):
                             part_o = lhs.split(":", 1)[1]
                             cond = f"{part_o} is {'part' if nm == 'jeq' else 'not part'} of {rhs}"

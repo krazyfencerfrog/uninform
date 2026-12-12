@@ -1364,3 +1364,52 @@ The brass key is carried by the steward.
     rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
     assert rep.matches, f"Carrier/wearer walkthrough mismatch on {fmt}: {rep.summary}"
 
+
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_truth_state_to_say_and_inline_bool_no_sentinel_differential(tmp_path, fmt):
+    """Regression test for #13: truth-state conditionals never leak __BOOL__: sentinels."""
+    if not NI_BIN or not I6_BIN:
+        pytest.skip("ni or inform6 toolchain missing")
+    if fmt == "z8" and not DFROTZ_BIN:
+        pytest.skip("dfrotz missing")
+    if fmt == "glulx" and not GLULXE_BIN:
+        pytest.skip("glulxe missing")
+
+    source = """"Bool Sentinel Check" by "Tester"
+
+The crucible sealed is a truth state that varies. The crucible sealed is false.
+
+The Lab is a room. "Oak shelves gleam [if the brass burner is switched on]in firelight[otherwise]in daylight[end if]. [exam status]."
+
+To say exam status:
+	if the crucible sealed is true:
+		say "The crucible stands sealed and ready";
+	otherwise:
+		say "The worktable awaits your mixture".
+
+The brass burner is a device in the Lab. It is switched off.
+
+Instead of jumping:
+	now the crucible sealed is true;
+	say "You clamp the crucible shut.".
+"""
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_i13_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    assert "__BOOL__" not in decomp, f"Leaked __BOOL__ sentinel on {fmt}:\n{decomp}"
+    assert "[bracket]if" not in decomp, f"Escaped inline if on {fmt}:\n{decomp}"
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_i13_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name="bool_sentinel_check",
+        description="Verify truth-state To say conditional before and after toggling",
+        goal_type="explore",
+        commands=["look", "switch on brass burner", "look", "jump", "look"],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Truth-state To say mismatch on {fmt}: {rep.summary}"
+

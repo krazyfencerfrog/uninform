@@ -1368,6 +1368,12 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             t_cmp = try_format_time_comparison(v1, "is", v2)
                             if t_cmp:
                                 cond_expr = t_cmp
+                            elif v1.startswith("__BOOL__:") and v2 in ("0", "1", "false", "true"):
+                                inner_b = v1.split(":", 1)[1]
+                                cond_expr = inner_b if v2 in ("1", "true") else _negate_simple(inner_b)
+                            elif v2.startswith("__BOOL__:") and v1 in ("0", "1", "false", "true"):
+                                inner_b = v2.split(":", 1)[1]
+                                cond_expr = inner_b if v1 in ("1", "true") else _negate_simple(inner_b)
                             elif v1.startswith("__COMP_PARENT__:"):
                                 cond_expr = f"{v1.split(':', 1)[1]} is part of {v2}"
                             elif v2.startswith("__COMP_PARENT__:"):
