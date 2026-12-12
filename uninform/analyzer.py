@@ -1592,6 +1592,8 @@ class StoryAnalyzer:
         # Reconcile custom action arity from grammar directives
         target_max_args = {}
         target_has_text = set()
+        target_has_number = set()
+        target_has_any = set()
         for phrase, raw_target, cond in self.story.grammar_directives:
             target = raw_target
             for cand in custom_acts:
@@ -1601,8 +1603,13 @@ class StoryAnalyzer:
             if target in custom_acts:
                 num_args = len(re.findall(r"\[.*?\]", phrase))
                 target_max_args[target] = max(target_max_args.get(target, 0), num_args)
-                if "[text]" in phrase.lower():
+                pl = phrase.lower()
+                if "[text]" in pl:
                     target_has_text.add(target)
+                if "[number]" in pl:
+                    target_has_number.add(target)
+                if "[any " in pl:
+                    target_has_any.add(target)
 
         # Collect actions that are used with an argument in rule headings
         actions_with_rule_args = set()
@@ -1627,6 +1634,12 @@ class StoryAnalyzer:
                     custom_acts[target] = "one topic"
                 else:
                     custom_acts[target] = "one thing and one topic" if target in target_text_second else "one topic and one thing"
+                continue
+            if target in target_has_number and max_args == 1:
+                custom_acts[target] = "one number"
+                continue
+            if target in target_has_any and max_args == 1:
+                custom_acts[target] = "one visible thing"
                 continue
             if target in story_arities:
                 custom_acts[target] = story_arities[target]
@@ -3176,7 +3189,7 @@ class StoryAnalyzer:
             heading = re.sub(r"\b(Before|Instead of|After|Check|Carry out|Report)\s+trying\s+", r"\1 ", heading)
 
             rule_type = "Instead"
-            for r_t in ("Instead", "After", "Before", "Check", "Carry out", "Report", "Every turn", "Does the player mean"):
+            for r_t in ("Instead", "After", "Before", "Check", "Carry out", "Report", "Every turn", "Does the player mean", "Persuasion", "A persuasion", "Unsuccessful attempt", "An unsuccessful attempt"):
                 if heading.startswith(r_t):
                     rule_type = r_t
                     break
@@ -3198,11 +3211,35 @@ class StoryAnalyzer:
             end_story_saying: Optional[str] = None
             end_story_finally = False
 
-            if "does the player mean" in norm_heading:
+            if rw and lifter:
+                used_rw_addrs.add(rw)
+                lifted = lifter.lift_rule(heading, rw)
+                body_text = lifted.body_text
+                code_actions = lifted.code_actions
+                multiline_body = lifted.multiline_body
+                end_story = lifted.end_story
+                end_story_saying = getattr(lifted, "end_story_saying", None)
+                end_story_finally = getattr(lifted, "end_story_finally", False)
+                is_unlikely = lifted.is_unlikely
+                say_instead = getattr(lifted, "say_instead", False)
+                if "does the player mean" in norm_heading:
+                    _dtpm_outcomes = ("it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely")
+                    _has_dtpm = any(
+                        any(o in ln.lower() for o in _dtpm_outcomes)
+                        for ln in (multiline_body or []) + (code_actions or [])
+                    )
+                    if not _has_dtpm:
+                        body_text = None
+                        code_actions = []
+                        multiline_body = None
+                        is_unlikely = True
+                elif not body_text and not code_actions and not multiline_body:
+                    raw_body = self._find_rule_body_text(pos, heading)
+                    if raw_body:
+                        body_text, multiline_body = self._parse_rule_raw_body(raw_body)
+            elif "does the player mean" in norm_heading:
                 is_unlikely = True
-                if rw:
-                    used_rw_addrs.add(rw)
-            elif rw and lifter:
+            elif False:
                 used_rw_addrs.add(rw)
                 lifted = lifter.lift_rule(heading, rw)
                 body_text = lifted.body_text

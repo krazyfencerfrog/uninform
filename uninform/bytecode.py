@@ -1593,6 +1593,8 @@ class GlulxLifter:
 
         if ram_counts:
             self.action_var_addr, _ = max(ram_counts.items(), key=lambda x: x[1])
+        if getattr(self, "var_actor_addr", None):
+            self.ram_to_var[self.var_actor_addr] = "the person asked"
 
         # Standard Inform 6 / Inform 7 action names mapping
         STANDARD_I6_ACTIONS = {
@@ -2619,10 +2621,22 @@ class GlulxLifter:
                 (op.kind == "const" and op.val in batch6_fns) or (op.kind == "ram" and op.val in batch6_rams)
                 for ins in body_insts for op in ins.operands
             )
+            _VALID_DTPM = ("it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely")
             has_phrase_or_math = bool(
-                g_cfg and any(tok in l for l in g_cfg for tok in ("phrase_", "fn_", "remainder after dividing", "random ", "[one of]", "repeat with ", "number of ", "every "))
+                g_cfg and any(
+                    tok in l for l in g_cfg for tok in (
+                        "phrase_", "fn_", "remainder after dividing", "random ", "[one of]",
+                        "repeat with ", "number of ", "every ",
+                        "persuasion succeeds", "persuasion fails",
+                        "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely",
+                        "reject the player's command", "place ", "try ", "can see ", "[the number understood]", "[the topic understood]",
+                    )
+                )
             )
-            has_unresolved = g_cfg and any("ram_" in l or "it is" in l or "__" in l or "local_" in l for l in g_cfg)
+            has_unresolved = g_cfg and any(
+                "ram_" in l or "__" in l or "local_" in l or ("it is" in l and l.strip() not in _VALID_DTPM)
+                for l in g_cfg
+            )
             if (has_ctrl or has_gv_op or has_route_op or has_batch6_op or has_phrase_or_math) and not has_unresolved:
                 is_pure_say = all(l.lstrip().startswith(('say "', "if ", "otherwise:")) for l in g_cfg)
                 if is_text_prop or (is_pure_say and not any(" and " in l for l in g_cfg) and not any(re.search(r"\d+:\d+", l) for l in g_cfg)):
@@ -2686,7 +2700,7 @@ class GlulxLifter:
                             return sub_res
 
         if (statements or body_texts) and last_return_val in (1, 2):
-            if heading.startswith("Before") and "stop the action" not in statements:
+            if heading.startswith(("Before", "Check")) and "stop the action" not in statements:
                 statements.append("stop the action")
         elif (statements or body_texts) and last_return_val == 0 and heading.startswith("Instead") and "continue the action" not in statements:
             statements.append("continue the action")
@@ -4233,7 +4247,108 @@ class ZCodeLifter:
                                     self.action_arities[act_id] = arity
                             break
 
-        # Fallback: map standard speech actions 9..13 only if not already claimed by story actions
+        # 4a-extra. Scan Z-machine RAM #action_names table ("Go", "Take", ..., "A<id>_<name>") for exact action IDs
+        _STD_I6_ACTIONS_Z = {
+            "Go": ("going", "one thing", None),
+            "Take": ("taking", "one thing", None),
+            "Drop": ("dropping", "one thing", None),
+            "Look": ("looking", "nothing", None),
+            "Examine": ("examining", "one thing", None),
+            "Inv": ("taking inventory", "nothing", None),
+            "Wait": ("waiting", "nothing", None),
+            "Eat": ("eating", "one thing", None),
+            "Enter": ("entering", "one thing", None),
+            "Exit": ("exiting", "nothing", None),
+            "GetOff": ("getting off", "one thing", None),
+            "Open": ("opening", "one thing", None),
+            "Close": ("closing", "one thing", None),
+            "Wear": ("wearing", "one thing", None),
+            "Disrobe": ("taking off", "one thing", None),
+            "Give": ("giving it to", "two things", "to"),
+            "Show": ("showing it to", "two things", "to"),
+            "PutOn": ("putting it on", "two things", "on"),
+            "Insert": ("inserting it into", "two things", "into"),
+            "Lock": ("locking it with", "two things", "with"),
+            "Unlock": ("unlocking it with", "two things", "with"),
+            "SwitchOn": ("switching on", "one thing", None),
+            "SwitchOff": ("switching off", "one thing", None),
+            "Touch": ("touching", "one thing", None),
+            "Kiss": ("kissing", "one thing", None),
+            "Attack": ("attacking", "one thing", None),
+            "ThrowAt": ("throwing it at", "two things", "at"),
+            "Smell": ("smelling", "one thing", None),
+            "Listen": ("listening to", "one thing", "to"),
+            "Drink": ("drinking", "one thing", None),
+            "Pull": ("pulling", "one thing", None),
+            "Push": ("pushing", "one thing", None),
+            "Turn": ("turning", "one thing", None),
+            "Search": ("searching", "one thing", None),
+            "Consult": ("consulting it about", "two things", "about"),
+            "Answer": ("answering it that", "two things", "that"),
+            "Ask": ("asking it about", "two things", "about"),
+            "Tell": ("telling it about", "two things", "about"),
+            "AskFor": ("asking it for", "two things", "for"),
+            "LookUnder": ("looking under", "one thing", "under"),
+            "WakeOther": ("waking", "one thing", None),
+            "Jump": ("jumping", "nothing", None),
+            "Climb": ("climbing", "one thing", None),
+            "Wave": ("waving", "one thing", None),
+            "Tie": ("tying it to", "two things", "to"),
+            "Rub": ("rubbing", "one thing", None),
+            "Squeeze": ("squeezing", "one thing", None),
+            "Swing": ("swinging", "one thing", None),
+            "Blow": ("blowing", "one thing", None),
+            "WaveHands": ("waving hands", "nothing", None),
+            "Buy": ("buying", "one thing", None),
+            "Burn": ("burning", "one thing", None),
+            "Cut": ("cutting", "one thing", None),
+            "PushDir": ("pushing it to", "two things", "to"),
+            "Sing": ("singing", "nothing", None),
+            "Sleep": ("sleeping", "nothing", None),
+            "Think": ("thinking", "nothing", None),
+            "Wake": ("waking up", "nothing", None),
+            "Yes": ("saying yes", "nothing", None),
+            "No": ("saying no", "nothing", None),
+            "Sorry": ("saying sorry", "nothing", None),
+            "Strong": ("swearing obscenely", "nothing", None),
+            "Mild": ("swearing mildly", "nothing", None),
+            "Taste": ("tasting", "one thing", None),
+            "SetTo": ("setting it to", "two things", "to"),
+        }
+        _take_pks = {a // scale for a, st in getattr(self.story, "all_strings", {}).items() if st == "Take"}
+        _ans_pks = {a // scale for a, st in getattr(self.story, "all_strings", {}).items() if st == "Answer"}
+        if _take_pks and _ans_pks:
+            _ram_lim = min(self.parser.static_mem if self.parser.static_mem else len(self.data), len(self.data) - 8)
+            for _pa1 in range(0x42, _ram_lim - 4, 2):
+                _w1 = (self.data[_pa1] << 8) | self.data[_pa1 + 1]
+                _w2 = (self.data[_pa1 + 2] << 8) | self.data[_pa1 + 3]
+                if _w1 in _take_pks and _w2 in _ans_pks:
+                    _pa = _pa1 - 2
+                    if 0 not in self.action_names:
+                        self.action_names[0] = "going"
+                        self.action_arities[0] = "one thing"
+                    for _ai in range(1, 256):
+                        if _pa + _ai * 2 + 2 > _ram_lim:
+                            break
+                        _wa = (self.data[_pa + _ai * 2] << 8) | self.data[_pa + _ai * 2 + 1]
+                        _sa = self.story.all_strings.get(_wa * scale, "")
+                        if not _sa or " " in _sa or _sa == "LanguageGNAsToArticles":
+                            break
+                        if _sa in _STD_I6_ACTIONS_Z:
+                            _an, _ar, _ap = _STD_I6_ACTIONS_Z[_sa]
+                            if _ai not in self.action_names:
+                                self.action_names[_ai] = _an
+                            if _ar and _ai not in self.action_arities:
+                                self.action_arities[_ai] = _ar
+                            if _ap and _ai not in self.action_prepositions:
+                                self.action_prepositions[_ai] = _ap
+                        elif _sa.startswith("A") and "_" in _sa:
+                            _ps = _sa.split("_", 1)
+                            if _ps[0][1:].isdigit() and _ai not in self.action_names:
+                                self.action_names[_ai] = _ps[1].replace("_", " ").lower()
+                    break
+
+                # Fallback: map standard speech actions 9..13 only if not already claimed by story actions
         has_std_speech = "swearing obscenely" in getattr(self.story, "action_arities", {}) or any(
             ca[0] == "swearing obscenely" for ca in getattr(self.model, "custom_actions", [])
         )
@@ -7784,7 +7899,11 @@ class ZCodeLifter:
             or any(gv is not None and gv in data[rw:r_end] for gv in (self.score_var, self.turns_var, self.time_var))
         )
         has_batch7_op = (not heading.lower().startswith("when play begins")) and (b"\xe6\xbf" in data[rw:r_end] or b"\xe6\x7f" in data[rw:r_end] or b"\xe6\x3f" in data[rw:r_end])
-        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or has_route_fn or has_dark_check or has_batch6_op or has_batch7_op or (not statements and not cond_rule):
+        has_batch8_op = (
+            heading.lower().startswith(("persuasion ", "a persuasion ", "does the player mean", "after deciding the scope", "after reading a command", "check "))
+            or b"\xe6" in data[rw:r_end]
+        )
+        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or has_route_fn or has_dark_check or has_batch6_op or has_batch7_op or has_batch8_op or (not statements and not cond_rule):
             try:
                 from uninform.zcode_cfg import lift_routine_via_cfg
                 cfg_start = (rw + 1) if body_start_pc <= rw else body_start_pc
@@ -7799,7 +7918,7 @@ class ZCodeLifter:
                     has_richer_cfg = any(
                         tok in lc
                         for lc in cfg_lines
-                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ")
+                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "stop the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ", "persuasion succeeds", "persuasion fails", "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely", "reject the player's command", "place ", "try silently ", "[the number understood]", "[the topic understood]")
                     )
                     if (
                         (self.scale == 4)

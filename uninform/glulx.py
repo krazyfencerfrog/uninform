@@ -573,7 +573,8 @@ class GlulxParser:
         rule_strings: List[Tuple[int, str]] = []
         rule_prefixes = (
             "Instead of ", "After ", "Before ", "Check ", "Carry out ",
-            "Report ", "Every turn", "When ", "At ", "Rule for ", "Does the player mean"
+            "Report ", "Every turn", "When ", "At ", "Rule for ", "Does the player mean",
+            "Persuasion ", "A persuasion ", "Unsuccessful attempt", "An unsuccessful attempt"
         )
 
         # Glulx strings area typically ends at ramstart
@@ -692,7 +693,9 @@ class GlulxParser:
                         continue
                     if any(heading.startswith(x) for x in (
                         "Instead", "After", "Before", "Check", "Carry out",
-                        "Report", "Every turn", "Does the player mean", "When", "At "
+                        "Report", "Every turn", "Does the player mean", "When", "At ",
+                        "Rule for ", "For ", "Persuasion ", "A persuasion ",
+                        "Unsuccessful attempt", "An unsuccessful attempt"
                     )):
                         for b in range(1, 15):
                             if p - b >= 0:
@@ -920,6 +923,8 @@ class GlulxParser:
                         tok_ptr = line_ptr + 3
                         tokens = []
                         cond_room = None
+                        mistake_tok_info = None
+                        raw_act_name_pre = self.action_names[act].lstrip("#") if act < len(self.action_names) else ""
                         while tok_ptr + 5 <= len(self.data) and self.data[tok_ptr] != 0x0f:
                             ttype = self.data[tok_ptr] & 0x0f
                             tdata = struct.unpack(">I", self.data[tok_ptr+1:tok_ptr+5])[0]
@@ -951,14 +956,49 @@ class GlulxParser:
                                 tokens.append(f"[{matched_kind}]" if matched_kind else "[things]")
                             elif ttype == 4:
                                 tokens.append("[things]")
+                            elif ttype == 5:  # SCOPE_TT (e.g. [any room], [any thing])
+                                scope_k = "something"
+                                if 0x100 <= tdata < self.ramstart:
+                                    r_sl = self.data[tdata : min(tdata + 180, len(self.data))]
+                                    for o_addr, o_obj in objects_by_addr.items():
+                                        sn_o = o_obj.short_name or ""
+                                        if sn_o.startswith("K") and "_" in sn_o:
+                                            if struct.pack(">I", o_addr) in r_sl:
+                                                k_cl = sn_o.split("_", 1)[1].replace("_", " ").lower()
+                                                scope_k = f"any {k_cl}"
+                                                break
+                                tokens.append(f"[{scope_k}]")
                             elif ttype == 6:
-                                for gp in range(tdata, min(tdata + 30, len(self.data) - 4)):
-                                    gw = struct.unpack(">I", self.data[gp:gp+4])[0]
-                                    if gw in objects_by_addr:
-                                        obj = objects_by_addr[gw]
-                                        if "mark_as_room" in obj.attribute_names:
-                                            cond_room = obj.short_name
-                                            break
+                                if 0x100 <= tdata < self.ramstart:
+                                    gpr_sl = self.data[tdata : min(tdata + 120, len(self.data))]
+                                    if len(gpr_sl) >= 3 and gpr_sl[1] == 4 and gpr_sl[2] >= 8 and b"\x27\x10" in gpr_sl:
+                                        tokens.append("[number]")
+                                    else:
+                                        for gp in range(tdata, min(tdata + 20, len(self.data) - 4)):
+                                            gw = struct.unpack(">I", self.data[gp:gp+4])[0]
+                                            if gw in objects_by_addr:
+                                                obj = objects_by_addr[gw]
+                                                if "mark_as_room" in obj.attribute_names:
+                                                    cond_room = obj.short_name
+                                                    break
+                                        # Check Mistake_Token_*: copy const N -> ram understand_as_mistake_number, return 0
+                                        if raw_act_name_pre == "MistakeAction":
+                                            small_m = self.data[tdata : min(tdata + 24, len(self.data))]
+                                            for mp in range(len(small_m) - 4):
+                                                if small_m[mp] == 0x40:
+                                                    md = small_m[mp + 1]
+                                                    src_m = md & 0x0f
+                                                    dst_m = (md >> 4) & 0x0f
+                                                    if src_m in (1, 2) and dst_m in (13, 14, 15):
+                                                        s_len = 1 if src_m == 1 else 2
+                                                        d_len = {13: 1, 14: 2, 15: 4}[dst_m]
+                                                        if mp + 2 + s_len + d_len <= len(small_m):
+                                                            m_val = small_m[mp+2] if s_len == 1 else struct.unpack(">H", small_m[mp+2:mp+4])[0]
+                                                            d_off_b = small_m[mp+2+s_len : mp+2+s_len+d_len]
+                                                            m_ram = self.ramstart + int.from_bytes(d_off_b, "big")
+                                                            if m_val > 0:
+                                                                mistake_tok_info = (m_val, m_ram)
+                                                                break
                             elif ttype == 7:
                                 tokens.append("[someone]")
                             elif ttype in (8, 10):
@@ -989,7 +1029,45 @@ class GlulxParser:
                                 is_custom_v = (vnum >= 78) and (raw_act_name not in ("NotifyOn", "NotifyOff", "Pronouns", "ScriptOn", "ScriptOff"))
                                 is_custom_phrase = (vnum == 37 and tokens == ["ah"]) or (cond_room is not None)
                                 is_custom_act = not is_standard and ((act >= 78) or ("_" in raw_act_name))
-                                if is_custom_phrase or is_custom_act or (is_custom_v and not is_standard):
+                                if raw_act_name == "MistakeAction" and mistake_tok_info is not None:
+                                    m_id, m_ram = mistake_tok_info
+                                    m_text = None
+                                    # Locate MistakeActionSub via RAM reference (m_ram - ramstart) in ROM
+                                    ram_off = m_ram - self.ramstart
+                                    ram_pat = struct.pack(">H", ram_off) if ram_off < 0x10000 else struct.pack(">I", ram_off)
+                                    id_pat2 = struct.pack(">H", m_id)
+                                    id_pat1 = bytes([m_id]) if m_id < 256 else None
+                                    scan_p = 0
+                                    while scan_p < self.ramstart:
+                                        hit = self.data.find(ram_pat, scan_p, self.ramstart)
+                                        if hit == -1:
+                                            break
+                                        win = self.data[hit : min(hit + 1200, self.ramstart)]
+                                        id_pos = win.find(id_pat2)
+                                        if id_pos == -1 and id_pat1 is not None:
+                                            id_pos = win.find(id_pat1)
+                                        if id_pos != -1:
+                                            # Look right after id_pos for a 4-byte RAM TEXT_TY pointer or ROM string pointer
+                                            sub_w = win[id_pos : min(id_pos + 28, len(win))]
+                                            for sp_i in range(len(sub_w) - 4):
+                                                cand_p = struct.unpack(">I", sub_w[sp_i:sp_i+4])[0]
+                                                if self.ramstart <= cand_p < len(self.data) - 8:
+                                                    tag_m = struct.unpack(">I", self.data[cand_p:cand_p+4])[0]
+                                                    if tag_m in (0x23, 0x24, 0x60, 0x61):
+                                                        s_ptr_m = struct.unpack(">I", self.data[cand_p+4:cand_p+8])[0]
+                                                        dec_m = self._str_cache.get(s_ptr_m) or self.decode_string(s_ptr_m)
+                                                        if dec_m:
+                                                            m_text = dec_m.strip()
+                                                            break
+                                                elif cand_p in self._str_cache and len(self._str_cache[cand_p]) > 3:
+                                                    m_text = self._str_cache[cand_p].strip()
+                                                    break
+                                            if m_text:
+                                                break
+                                        scan_p = hit + 2
+                                    if m_text:
+                                        grammar_directives.append((phrase, f'a mistake ("{m_text}")', cond_room))
+                                elif is_custom_phrase or is_custom_act or (is_custom_v and not is_standard):
                                     rev_cond = "(with nouns reversed)" if (flags & 1) else cond_room
                                     grammar_directives.append((phrase, target_action, rev_cond))
 

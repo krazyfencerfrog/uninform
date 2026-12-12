@@ -1947,3 +1947,165 @@ Carry out testing dice:
     # Verify @random dice action executes cleanly on both original and recompiled stories
     dice_out = runner.run(recomp_story, ["dice"]).raw_output.lower()
     assert "rolled " in dice_out, f"Dice action failed on {fmt}:\n{dice_out}"
+
+
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch8_persuasion_scope_disambiguation_grammar_and_errors_differential(tmp_path: Path, fmt: str):
+    """Batch 8 (Issue #4): NPC persuasion & autonomous actions, scope & visibility, DTPM & mistakes, custom grammar tokens & reading a command, parser errors & try silently."""
+    source = '''"Batch Eight Fidelity" by "Tester"
+
+The Control Room is a room. "A gleaming station."
+The Vault is east of the Control Room. "A sealed vault."
+
+The robot is a person in the Control Room. "A helpful brass robot."
+The wrench is a thing in the Control Room.
+The red button is a thing in the Control Room.
+The blue button is a thing in the Control Room.
+The glass case is a closed transparent container in the Vault.
+The emerald is in the glass case.
+The remote beacon is in the Vault.
+
+Persuasion rule for asking the robot to try taking something:
+	if the person asked is the robot:
+		say "The robot nods.";
+	persuasion succeeds.
+
+Unsuccessful attempt by the robot doing something:
+	say "The robot beeps in confusion.".
+
+After deciding the scope of the player:
+	place the remote beacon in scope;
+	place the contents of the glass case in scope.
+
+Does the player mean pushing the red button:
+	it is very likely.
+
+Does the player mean pushing the blue button:
+	it is unlikely.
+
+Understand "cheat" as a mistake ("No cheating allowed here.") when the location is the Control Room.
+
+Dialing is an action applying to one number.
+Understand "dial [number]" as dialing.
+Carry out dialing:
+	say "Dialed [the number understood].".
+
+Chanting is an action applying to one topic.
+Understand "chant [text]" as chanting.
+Carry out chanting:
+	say "Chanted [the topic understood].".
+
+Teleporting to is an action applying to one visible thing.
+Understand "warp [any room]" as teleporting to.
+Carry out teleporting to:
+	say "Warping to [the noun].";
+	move the player to the noun.
+
+Greeting is an action applying to one thing.
+Understand "greet [someone]" as greeting.
+Carry out greeting:
+	say "You greet [the noun].".
+
+After reading a command:
+	if the player's command matches "xyzzy":
+		say "Magic fizzles.";
+		reject the player's command.
+
+Rule for printing a parser error when the latest parser error is the didn't understand error:
+	say "Custom parser error: unknown verb.".
+
+Check pushing the red button:
+	if the player can see the remote beacon:
+		say "Beacon visible. ";
+	try silently taking the wrench;
+	try the robot taking the blue button;
+	say "Button clicked." instead.
+'''
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_b8_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    # 1. NPC Persuasion, autonomous actions, and Unsuccessful attempt
+    assert "Persuasion rule for asking the robot to try taking something:" in decomp
+    assert "persuasion succeeds." in decomp
+    assert "Unsuccessful attempt by the robot doing something:" in decomp
+    assert "try the robot taking the blue button" in decomp
+
+    # 2. Scope & visibility manipulation
+    assert "After deciding the scope of the player:" in decomp
+    assert "place the remote beacon in scope" in decomp
+    assert "place the contents of the glass case in scope" in decomp
+    assert "if the player can see the remote beacon:" in decomp
+
+    # 3. Disambiguation & conditional mistakes
+    assert "Does the player mean pushing the red button:" in decomp
+    assert "it is very likely." in decomp
+    assert "Does the player mean pushing the blue button:" in decomp
+    assert "it is unlikely." in decomp
+    assert 'Understand "cheat" as a mistake ("No cheating allowed here.") when location is Control Room.' in decomp
+
+    # 4. Custom grammar tokens, typed parsing & After reading a command
+    assert "Dialing is an action applying to one number." in decomp
+    assert 'Understand "dial [number]" as dialing.' in decomp
+    assert "[the number understood]" in decomp
+    assert "Chanting is an action applying to one topic." in decomp
+    assert 'Understand "chant [text]" as chanting.' in decomp
+    assert "[the topic understood]" in decomp
+    assert "Teleporting to is an action applying to one visible thing." in decomp
+    assert 'Understand "warp [any room]" as teleporting to.' in decomp
+    assert 'Understand "greet [someone]" as greeting.' in decomp
+    assert 'if the player\'s command matches "xyzzy":' in decomp
+    assert "reject the player's command." in decomp
+
+    # 5. Parser error rules, Check stop the action & try silently
+    assert "Rule for printing a parser error when the latest parser error is the didn't understand error:" in decomp
+    assert "try silently taking the wrench" in decomp
+    assert "stop the action." in decomp
+    assert "phrase_" not in decomp and "fn_" not in decomp
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_b8_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    tester = DifferentialTester(runner)
+
+    wt = Walkthrough(
+        name="batch8_full",
+        description="Exercise persuasion, scope, DTPM, mistakes, typed grammar, reading a command, parser errors, and try silently",
+        goal_type="exploration",
+        commands=[
+            "x remote beacon",
+            "x emerald",
+            "push button",
+            "inventory",
+            "robot, take wrench",
+            "robot, drop wrench",
+            "cheat",
+            "dial 42",
+            "chant hello world",
+            "greet robot",
+            "xyzzy",
+            "blargh",
+            "warp vault",
+            "cheat",
+        ],
+    )
+    rep = tester.compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Batch 8 walkthrough mismatch on {fmt}: {rep.summary}\nDECOMP:\n{decomp}"
+
+    r_out = runner.run(recomp_story, wt.commands).raw_output.lower()
+    for expected in [
+        "beacon visible.",
+        "button clicked.",
+        "a wrench",
+        "the robot nods.",
+        "the robot beeps in confusion.",
+        "no cheating allowed here.",
+        "dialed 42.",
+        "chanted hello world.",
+        "you greet the robot.",
+        "magic fizzles.",
+        "custom parser error: unknown verb.",
+        "warping to the vault.",
+    ]:
+        assert expected in r_out, f"Missing expected output {expected!r} on {fmt}:\n{r_out}"

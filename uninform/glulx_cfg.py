@@ -353,6 +353,70 @@ def _classify_prop_helper_glulx(lifter: Any, fn_addr: int) -> Optional[Tuple[str
     return res
 
 
+def _is_print_snippet_glulx(lifter: Any, fn_addr: int) -> bool:
+    """Detect Inform 7 PrintSnippet(snippet): divides and mods local_0 by 100 (0x64)."""
+    cache = getattr(lifter, "_print_snippet_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._print_snippet_cache = cache
+    if fn_addr in cache:
+        return cache[fn_addr]
+    ram_s = getattr(lifter, "ramstart", 0)
+    res = False
+    if 0x100 <= fn_addr < ram_s and hasattr(lifter, "disassemble_routine"):
+        sub = lifter.disassemble_routine(fn_addr, max_instructions=10, strict_return=False)
+        has_div100 = any(si.name == "div" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 100 for si in sub)
+        has_mod100 = any(si.name == "mod" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 100 for si in sub)
+        res = has_div100 and has_mod100
+    cache[fn_addr] = res
+    return res
+
+
+def _extract_consult_grammar_words_glulx(lifter: Any, fn_addr: int) -> Optional[str]:
+    """Extract matched dictionary words from a Consult_Grammar_* routine in Glulx."""
+    ram_s = getattr(lifter, "ramstart", 0)
+    data = getattr(lifter, "data", b"")
+    if not (0x100 <= fn_addr < ram_s) or not hasattr(lifter, "disassemble_routine"):
+        return None
+    sub = lifter.disassemble_routine(fn_addr, max_instructions=30, strict_return=False)
+    words: List[str] = []
+    for si in sub:
+        if si.name in ("jeq", "jne") and len(si.operands) >= 2:
+            for op_v in si.operands[:2]:
+                if op_v.kind == "const" and ram_s <= op_v.val < len(data) - 10 and data[op_v.val] == 0x60:
+                    w = data[op_v.val + 1 : op_v.val + 10].decode("latin1", errors="replace").rstrip("\x00").strip().lower()
+                    if w:
+                        words.append(w)
+    return " ".join(words) if words else None
+
+
+def _is_test_visibility_glulx(lifter: Any, fn_addr: int) -> bool:
+    """Detect Inform 7 TestVisibility(actor, obj): checks aloadb 0x70 and ends with callfii(TestScope, local_4, local_0)."""
+    cache = getattr(lifter, "_test_vis_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._test_vis_cache = cache
+    if fn_addr in cache:
+        return cache[fn_addr]
+    ram_s = getattr(lifter, "ramstart", 0)
+    res = False
+    if 0x100 <= fn_addr < ram_s and hasattr(lifter, "disassemble_routine"):
+        sub = lifter.disassemble_routine(fn_addr, max_instructions=25, strict_return=False)
+        has_70 = any(
+            si.name == "jne" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 0x70
+            for si in sub
+        )
+        has_swap_call = any(
+            si.name == "callfii" and len(si.operands) >= 4
+            and si.operands[1].kind == "local" and si.operands[1].val == 4
+            and si.operands[2].kind == "local" and si.operands[2].val == 0
+            for si in sub
+        )
+        res = has_70 and has_swap_call
+    cache[fn_addr] = res
+    return res
+
+
 def _is_integer_remainder_glulx(lifter: Any, fn_addr: int) -> bool:
     """Detect Inform 7 IntegerRemainder(A, B) helper in Glulx."""
     cache = getattr(lifter, "_int_rem_cache", None)
@@ -537,6 +601,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
         stmts: List[str] = []
         sim_stack: List[Any] = list(init_stack or [])
         cond: Optional[str] = None
+        silent_ram_addr: Optional[int] = None
         n_inst = len(blk.insts)
 
         for idx, inst in enumerate(blk.insts):
@@ -545,6 +610,22 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
 
             if nm == "copy" and len(inst.operands) >= 2:
                 src, dst = inst.operands[0], inst.operands[1]
+                if (
+                    src.kind == "ram" and dst.kind == "stack"
+                    and idx + 1 < n_inst
+                    and blk.insts[idx + 1].name == "copy"
+                    and len(blk.insts[idx + 1].operands) >= 2
+                    and blk.insts[idx + 1].operands[0].kind == "const"
+                    and blk.insts[idx + 1].operands[0].val == 1
+                    and blk.insts[idx + 1].operands[1].kind == "ram"
+                    and blk.insts[idx + 1].operands[1].val == src.val
+                ):
+                    silent_ram_addr = src.val
+                elif src.kind == "stack" and dst.kind == "ram" and silent_ram_addr is not None and dst.val == silent_ram_addr:
+                    silent_ram_addr = None
+                    if sim_stack:
+                        sim_stack.pop()
+                    continue
                 ram_tbls = getattr(lifter, "ram_to_table", {})
                 if src.kind == "const" and src.val in ram_tbls:
                     if dst.kind == "local":
@@ -610,7 +691,10 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
 
             if nm == "streamnum" and inst.operands:
                 from uninform.zcode_cfg import format_say_var_token
-                stmts.append(f'say "[{format_say_var_token(_fmt_op(inst.operands[0], sim_stack))}]"')
+                snum_v = _fmt_op(inst.operands[0], sim_stack)
+                if snum_v.startswith("ram_"):
+                    snum_v = "the number understood"
+                stmts.append(f'say "[{format_say_var_token(snum_v)}]"')
                 continue
 
             if nm == "streamchar" and inst.operands and inst.operands[0].kind == "const":
@@ -642,6 +726,54 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                                     lifter.model.rules.append(Rule(heading=f"To say say_fn_{fn_a:x}", rule_type="To say", multiline_body=cleaned_g))
                                 stmts.append(f'say "[say_fn_{fn_a:x}]"')
                                 continue
+                # Suppress ClearParagraphing(1) / DivideParagraphPoint() / AdjustParagraphPoint() during try silently
+                if silent_ram_addr is not None and dst_o.mode == 0:
+                    if nm == "callf" and not args:
+                        continue
+                    if nm == "callfi" and len(args) == 1 and args[0].kind == "const" and args[0].val == 1:
+                        continue
+                # RulebookSucceeds(22, RBNO_k) -> persuasion succeeds/fails, it is very likely/...
+                if (
+                    len(args) == 2
+                    and getattr(args[0], "kind", None) == "const" and args[0].val == 22
+                    and getattr(args[1], "kind", None) == "const"
+                ):
+                    rb_s_g = getattr(lifter.story, "all_strings", {}).get(args[1].val)
+                    if rb_s_g and rb_s_g.strip().lower() in (
+                        "persuasion succeeds", "persuasion fails",
+                        "it is very likely", "it is likely", "it is possible",
+                        "it is unlikely", "it is very unlikely",
+                    ):
+                        stmts.append(rb_s_g.strip().lower())
+                        continue
+                # TryAction(req, actor, action, noun, second)
+                if fn_a == getattr(lifter, "try_action_addr", None) and len(args) >= 3:
+                    req_op = args[0]
+                    actor_op = args[1]
+                    act_op = args[2]
+                    noun_op = args[3] if len(args) > 3 else None
+                    sec_op = args[4] if len(args) > 4 else None
+                    act_id = act_op.val if getattr(act_op, "kind", None) == "const" else None
+                    act_n = getattr(lifter, "action_names", {}).get(act_id) if act_id is not None else None
+                    if not act_n and act_id is not None:
+                        act_n = f"action_{act_id}"
+                    actor_s = _res_obj(actor_op) if (getattr(actor_op, "kind", None) != "const" or actor_op.val != 0) else None
+                    if actor_s in ("the player", "player", "yourself", "the yourself"):
+                        actor_s = None
+                    n_s = _res_obj(noun_op) if (noun_op is not None and (getattr(noun_op, "kind", None) != "const" or noun_op.val != 0)) else None
+                    s_s = _res_obj(sec_op) if (sec_op is not None and (getattr(sec_op, "kind", None) != "const" or sec_op.val != 0)) else None
+                    sil_p = "silently " if silent_ram_addr is not None else ""
+                    act_pfx = f"{actor_s} " if actor_s else ""
+                    if act_n:
+                        if n_s and s_s:
+                            prep = getattr(lifter, "action_prepositions", {}).get(act_id) or lifter._get_action_preposition(act_n)
+                            verb = act_n.split(" it ")[0] if " it " in act_n else act_n
+                            stmts.append(f"try {sil_p}{act_pfx}{verb} {n_s} {prep} {s_s}")
+                        elif n_s:
+                            stmts.append(f"try {sil_p}{act_pfx}{act_n} {n_s}")
+                        else:
+                            stmts.append(f"try {sil_p}{act_pfx}{act_n}")
+                    continue
                 rg_info = _classify_rguard_glulx(lifter, fn_a)
                 if rg_info:
                     rg_kind, rg_vi, rg_v3 = rg_info
@@ -949,6 +1081,32 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     elif dst_o.kind == "ram":
                         temp_ram_exprs[dst_o.val] = p_val
                     continue
+                # PrintSnippet(parsed_number) -> say "[the topic understood]"
+                if len(args) == 1 and dst_o.mode == 0 and _is_print_snippet_glulx(lifter, fn_a):
+                    stmts.append('say "[the topic understood]"')
+                    continue
+                # SnippetMatches(players_command, Consult_Grammar_*) inside After reading a command
+                if "after reading a command" in heading.lower() and len(args) >= 2 and getattr(args[1], "kind", None) == "const":
+                    cg_w = _extract_consult_grammar_words_glulx(lifter, args[1].val)
+                    if cg_w:
+                        expr_cg = f'__BOOL__:the player\'s command matches "{cg_w}"'
+                        if dst_o.kind == "stack":
+                            sim_stack.append(expr_cg)
+                        elif dst_o.kind == "local":
+                            local_exprs[dst_o.val] = expr_cg
+                        continue
+                # RulebookFails() inside After reading a command followed by return 1 -> reject the player's command
+                if (
+                    "after reading a command" in heading.lower()
+                    and nm == "callf" and not args and dst_o.mode == 0
+                    and idx + 1 < n_inst
+                    and blk.insts[idx + 1].name == "return"
+                    and blk.insts[idx + 1].operands
+                    and blk.insts[idx + 1].operands[0].kind == "const"
+                    and blk.insts[idx + 1].operands[0].val == 1
+                ):
+                    stmts.append("reject the player's command")
+                    continue
                 if _is_integer_remainder_glulx(lifter, fn_a) and len(args) >= 2:
                     a_r = _fmt_op(args[0], sim_stack)
                     b_r = _fmt_op(args[1], sim_stack)
@@ -960,6 +1118,41 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     elif dst_o.kind == "ram":
                         temp_ram_exprs[dst_o.val] = rem_e
                     continue
+                # PlaceInScope(obj, 0/1) and ScopeWithin(obj)
+                if "deciding the scope" in heading.lower() and dst_o.mode == 0 and args:
+                    sc_o = _res_obj(args[0])
+                    if sc_o:
+                        if len(args) == 2 and getattr(args[1], "kind", None) == "const" and args[1].val in (0, 1):
+                            lifter.place_in_scope_addr = fn_a
+                            stmts.append(f"place {sc_o} in scope")
+                            continue
+                        if len(args) == 1:
+                            lifter.scope_within_addr = fn_a
+                            stmts.append(f"place the contents of {sc_o} in scope")
+                            continue
+                if fn_a == getattr(lifter, "place_in_scope_addr", None) and args:
+                    sc_o = _res_obj(args[0])
+                    if sc_o:
+                        stmts.append(f"place {sc_o} in scope")
+                        continue
+                if fn_a == getattr(lifter, "scope_within_addr", None) and args:
+                    sc_o = _res_obj(args[0])
+                    if sc_o:
+                        stmts.append(f"place the contents of {sc_o} in scope")
+                        continue
+                # TestVisibility(actor, obj) -> <actor> can see <obj>
+                if _is_test_visibility_glulx(lifter, fn_a) and len(args) >= 2:
+                    a_vis = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
+                    o_vis = _res_obj(args[1]) or _fmt_op(args[1], sim_stack)
+                    if a_vis and o_vis:
+                        v_expr = f"__BOOL__:{a_vis} can see {o_vis}"
+                        if dst_o.kind == "stack":
+                            sim_stack.append(v_expr)
+                        elif dst_o.kind == "local":
+                            local_exprs[dst_o.val] = v_expr
+                        elif dst_o.kind == "ram":
+                            temp_ram_exprs[dst_o.val] = v_expr
+                        continue
                 if _is_random_range_glulx(lifter, fn_a) and len(args) >= 2:
                     a_r = _fmt_op(args[0], sim_stack)
                     b_r = _fmt_op(args[1], sim_stack)
@@ -1237,7 +1430,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 elif (
                     op_r.kind == "const"
                     and op_r.val in (1, 2)
-                    and heading.strip().lower().startswith("before ")
+                    and heading.strip().lower().startswith(("before ", "check "))
                     and stmts
                     and "stop the action" not in stmts
                     and not any("end the story" in s for s in stmts)
@@ -1396,6 +1589,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     merge = stop
                 t_blk = blk.true_target
                 f_blk = blk.false_target
+                if (t_blk is None) != (f_blk is None) and merge in (t_blk, f_blk):
+                    merge = stop
 
                 def _g_bool_leaf(b_addr: Optional[int], stop_addr: Optional[int]) -> Optional[int]:
                     if b_addr is None or b_addr not in blocks:

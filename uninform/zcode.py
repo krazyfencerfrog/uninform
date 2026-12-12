@@ -571,7 +571,8 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
             any(heading.startswith(x) for x in (
                 "Instead of", "Instead", "Before", "After", "Check", "Carry out", "Report",
                 "When play begins", "Every turn", "Does the player mean", "When ",
-                "Rule for ", "For ", "At "
+                "Rule for ", "For ", "At ", "Persuasion ", "A persuasion ",
+                "Unsuccessful attempt", "An unsuccessful attempt"
             ))
             or heading.endswith(" reaction rule")
             or (
@@ -1050,6 +1051,7 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
 
                         tokens: List[str] = []
                         prev_was_alt = False
+                        cond_room: Optional[str] = None
                         while pos < len(data):
                             token_type = data[pos]
                             pos += 1
@@ -1113,6 +1115,27 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                             elif tt == 4:  # ATTR_FILTER_TT
                                 prev_was_alt = False
                                 tokens.append("[something]")
+                            elif tt == 6:  # GPR_ROUTINE (DECIMAL_TOKEN, Cond_Token_*, Mistake_Token_*)
+                                prev_was_alt = False
+                                gpr_addr = token_data * scale
+                                if parser.high_mem <= gpr_addr < len(data) - 6:
+                                    gpr_slice = data[gpr_addr : min(gpr_addr + 120, len(data))]
+                                    if data[gpr_addr] >= 8 and b"\x27\x10" in gpr_slice:
+                                        tokens.append("[number]")
+                                    elif data[gpr_addr] == 0:
+                                        # Check for Cond_Token_*: tiny routine testing real_location == room_id -> ret 0xffff
+                                        small_gpr = data[gpr_addr : min(gpr_addr + 16, len(data))]
+                                        if b"\x8b\xff\xff" in small_gpr:
+                                            room_num_map = {r.addr: r.short_name for r in room_objs}
+                                            for bi in range(1, len(small_gpr) - 3):
+                                                if small_gpr[bi] == 0x41 and small_gpr[bi + 2] in room_num_map:
+                                                    cond_room = room_num_map[small_gpr[bi + 2]]
+                                                    break
+                                                elif small_gpr[bi] == 0xc1 and bi + 5 <= len(small_gpr):
+                                                    cid = (small_gpr[bi + 3] << 8) | small_gpr[bi + 4]
+                                                    if cid in room_num_map:
+                                                        cond_room = room_num_map[cid]
+                                                        break
                             elif tt != 6 and parser.dict_addr <= token_data < parser.high_mem:
                                 try:
                                     word_s, _ = parser.decode_zstring(token_data)
@@ -1132,7 +1155,7 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                                 tok_str = " ".join(tokens)
                                 for w in words:
                                     pat = f"{w} {tok_str}".strip()
-                                    directive = (pat, f'a mistake ("{m_text}")', None)
+                                    directive = (pat, f'a mistake ("{m_text}")', cond_room)
                                     if directive not in grammar_directives:
                                         grammar_directives.append(directive)
                         else:
