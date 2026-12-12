@@ -1512,3 +1512,55 @@ Instead of jumping:
         )
         rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
         assert rep.matches, f"Compound scene-end mismatch on {fmt} ({w_name}): {rep.summary}"
+
+
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_numeric_unit_kov_assignment_and_equality_no_vph_class_differential(tmp_path, fmt):
+    """Regression test for #16: numeric-unit KOV assignments/comparisons never resolve integer literals as VPH_Class or objects."""
+    if not NI_BIN or not I6_BIN:
+        pytest.skip("ni or inform6 toolchain missing")
+    if fmt == "z8" and not DFROTZ_BIN:
+        pytest.skip("dfrotz missing")
+    if fmt == "glulx" and not GLULXE_BIN:
+        pytest.skip("glulxe missing")
+
+    source = """"Assay Scale" by "Tester"
+
+A weight-unit is a kind of value. 10 g specifies a weight-unit.
+A thing has a weight-unit called weight.
+
+The Assay Room is a room. "A brass balance sits on the bench."
+The copper ingot is in the Assay Room. "A heavy bar of copper."
+The weight of the copper ingot is 25 g.
+
+Instead of examining the copper ingot:
+	if the weight of the copper ingot is 10 g:
+		say "The ingot is trimmed to exactly [weight of the copper ingot].";
+	otherwise:
+		say "The ingot weighs [weight of the copper ingot].".
+
+Instead of taking the copper ingot:
+	if the weight of the copper ingot is greater than 15 g:
+		now the weight of the copper ingot is 10 g;
+		say "You shave the ingot down to 10 g.";
+	continue the action.
+"""
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_i16_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    assert "vph_class" not in decomp.lower(), f"Leaked VPH_Class into decompiled source on {fmt}:\n{decomp}"
+    assert "is 10 g" in decomp.lower(), f"Missing numeric-unit KOV literal '10 g' on {fmt}:\n{decomp}"
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_i16_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name="unit_kov_assign_check",
+        description="Examine ingot before and after trimming weight to 10 g",
+        goal_type="explore",
+        commands=["examine copper ingot", "take copper ingot", "examine copper ingot"],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Numeric-unit KOV mismatch on {fmt}: {rep.summary}"

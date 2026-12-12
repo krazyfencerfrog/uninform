@@ -4529,7 +4529,7 @@ class ZCodeLifter:
             name = self.story.objects_by_addr[obj_num].hardware_name
             if name:
                 c = name.strip()
-                if c in ("Class", "Object", "Routine", "String", "compass") or c.startswith("(") or re.match(r"^K\d+_", c):
+                if c in ("Class", "Object", "Routine", "String", "compass", "VPH_Class", "thedark", "InformLibrary", "InformParser") or c.endswith("_Class") or c.startswith(("(", "VPH_", "ValuePropertyHolder")) or re.match(r"^K\d+_", c):
                     return None
                 if self.model and hasattr(self.model, "custom_kinds"):
                     known_kinds = {k[0].lower() for k in self.model.custom_kinds} | {
@@ -6871,8 +6871,24 @@ class ZCodeLifter:
                     obj_w = self.resolve_object_name(ops[1])
                     prop_id_w = ops[2] if isinstance(ops[2], int) else None
                     if obj_w and prop_id_w is not None:
-                        p_nm = self.custom_text_prop_names.get(prop_id_w) or self.resolve_prop_name(prop_id_w) or f"property {prop_id_w}"
-                        val_w = self.resolve_object_name(ops[3]) if isinstance(ops[3], tuple) else (self.resolve_object_name(ops[3]) or str(ops[3]))
+                        p_nm = getattr(self, "prop_id_to_name", {}).get(prop_id_w) or self.custom_text_prop_names.get(prop_id_w) or self.resolve_prop_name(prop_id_w) or f"property {prop_id_w}"
+                        is_non_obj_prop = (
+                            prop_id_w in getattr(self, "prop_id_to_kov", {})
+                            or (
+                                self.model is not None
+                                and (
+                                    p_nm in getattr(self.model, "thing_kov_properties", {})
+                                    or p_nm in getattr(self.model, "thing_properties", ())
+                                    or p_nm in getattr(self.model, "player_properties", ())
+                                )
+                            )
+                        )
+                        if isinstance(ops[3], int) and is_non_obj_prop:
+                            from uninform.zcode_cfg import format_kov_prop_value
+                            v_int = ops[3] - 65536 if ops[3] >= 0x8000 else ops[3]
+                            val_w = format_kov_prop_value(self, prop_id_w, str(v_int))
+                        else:
+                            val_w = self.resolve_object_name(ops[3]) if isinstance(ops[3], tuple) else (self.resolve_object_name(ops[3]) or str(ops[3]))
                         emit_stmt(f"now the {p_nm} of {obj_w} is {val_w}")
                         curr = next_pc
                         continue
@@ -7488,8 +7504,25 @@ class ZCodeLifter:
                 if len(ops) >= 3:
                     obj_str = self.resolve_object_name(ops[0])
                     p_num = ops[1] if isinstance(ops[1], int) else 0
-                    p_name = self.resolve_prop_name(p_num)
-                    val_str = self.resolve_object_name(ops[2]) or (str(ops[2]) if isinstance(ops[2], int) else None)
+                    p_name = getattr(self, "prop_id_to_name", {}).get(p_num) or self.resolve_prop_name(p_num)
+                    is_non_obj_pp = (
+                        p_num in getattr(self, "prop_id_to_kov", {})
+                        or (
+                            self.model is not None
+                            and p_name is not None
+                            and (
+                                p_name in getattr(self.model, "thing_kov_properties", {})
+                                or p_name in getattr(self.model, "thing_properties", ())
+                                or p_name in getattr(self.model, "player_properties", ())
+                            )
+                        )
+                    )
+                    if isinstance(ops[2], int) and is_non_obj_pp:
+                        from uninform.zcode_cfg import format_kov_prop_value
+                        v_int = ops[2] - 65536 if ops[2] >= 0x8000 else ops[2]
+                        val_str = format_kov_prop_value(self, p_num, str(v_int))
+                    else:
+                        val_str = self.resolve_object_name(ops[2]) or (str(ops[2]) if isinstance(ops[2], int) else None)
                     INTERNAL_I6_PROPERTIES = {
                         "door_to", "door_dir", "found_in", "before", "after", "life",
                         "parse_name", "time_left", "describe", "orders", "initial", "grammar"

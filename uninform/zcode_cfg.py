@@ -954,8 +954,23 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     o_n = lifter.resolve_object_name(o_arg) if o_arg is not None else None
                     if o_n and p_id is not None:
                         p_n = getattr(lifter, "prop_id_to_name", {}).get(p_id) or lifter.custom_text_prop_names.get(p_id) or lifter.resolve_prop_name(p_id) or f"property {p_id}"
-                        v_n = _res_val(v_arg, stack) or ("0" if isinstance(v_arg, tuple) else str(v_arg))
-                        v_n = format_kov_prop_value(lifter, p_id, v_n)
+                        is_non_obj_p = (
+                            p_id in getattr(lifter, "prop_id_to_kov", {})
+                            or (
+                                lifter.model is not None
+                                and (
+                                    p_n in getattr(lifter.model, "thing_kov_properties", {})
+                                    or p_n in getattr(lifter.model, "thing_properties", ())
+                                    or p_n in getattr(lifter.model, "player_properties", ())
+                                )
+                            )
+                        )
+                        if isinstance(v_arg, int) and is_non_obj_p:
+                            v_int = v_arg - 65536 if v_arg >= 0x8000 else v_arg
+                            v_n = format_kov_prop_value(lifter, p_id, str(v_int))
+                        else:
+                            v_n = _res_val(v_arg, stack) or ("0" if isinstance(v_arg, tuple) else str(v_arg))
+                            v_n = format_kov_prop_value(lifter, p_id, v_n)
                         stmts.append(f"now the {p_n} of {o_n} is {v_n}")
                 elif getattr(lifter, "text_ty_copy_fn", None) and fn == lifter.text_ty_copy_fn and len(zi.ops) >= 3 and isinstance(zi.ops[2], int):
                     dst_v = _res_val(zi.ops[1], stack)
@@ -1383,7 +1398,13 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             elif v2 == "the player" and v1.startswith("the holder of "):
                                 cond_expr = f"the player carries {v1.removeprefix('the holder of ')}"
                             else:
-                                cond_expr = try_format_kov_comparison(lifter, v1, "is", v2) or f"{v1} is {v2}"
+                                raw_v1 = str(zi.ops[0] - 65536 if zi.ops[0] >= 0x8000 else zi.ops[0]) if isinstance(zi.ops[0], int) else v1
+                                raw_v2 = str(zi.ops[1] - 65536 if zi.ops[1] >= 0x8000 else zi.ops[1]) if isinstance(zi.ops[1], int) else v2
+                                cond_expr = (
+                                    try_format_kov_comparison(lifter, raw_v1, "is", raw_v2)
+                                    or try_format_kov_comparison(lifter, v1, "is", v2)
+                                    or f"{v1} is {v2}"
+                                )
                 elif op in ("jl", "jg") and len(zi.ops) == 2:
                     dbg_v = getattr(lifter, "debug_rules_var", None)
                     if dbg_v is not None and isinstance(zi.ops[0], tuple) and zi.ops[0] == ("var", dbg_v):

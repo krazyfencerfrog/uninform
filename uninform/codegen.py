@@ -170,6 +170,8 @@ class Inform7CodeGenerator:
             self.model.has_rating_property or self.model.player_properties or
             self.model.thing_properties or self.model.either_or_properties or
             self.model.kind_either_or_properties or
+            self.model.kinds_of_value or self.model.thing_kov_properties or
+            self.model.thing_object_properties or
             self.model.variables or self.model.active_flags or
             self.model.scenes or self.model.custom_quips or self.model.directions or
             self.model.custom_say_phrases or self.model.has_exact_verb
