@@ -2559,3 +2559,266 @@ Carry out scoring once:
         ]:
             assert expected in o_out, f"Missing in orig ({tag}/{fmt}): {expected}"
             assert expected in r_out, f"Missing in recomp ({tag}/{fmt}): {expected}"
+
+
+@pytest.mark.skipif(
+    not (I6_BIN and DFROTZ_BIN),
+    reason="Inform 6 compiler or dfrotz not available",
+)
+def test_batch12_real_compiled_z3_and_z5_with_custom_alphabet_and_abbreviations(tmp_path):
+    """Batch 12: real compiled Z-machine v3 (scale=2, 9-byte objects) and v5 (scale=4, custom alphabet, @sound_effect)."""
+    from uninform.compiler import compile_inform6
+    from uninform.zcode import ZMachineParser, parse_zcode_to_story
+    from uninform.bytecode import ZCodeLifter
+    from uninform.zcode_cfg import lift_routine_via_cfg
+    from uninform.audit import audit_story
+
+    i6_v3 = """
+Constant Story "Classic V3 Story";
+Abbreviate "the " "and " "brass " "lantern " "corridor ";
+
+Property short_name;
+Property description;
+Property initial;
+Property n_to;
+Property s_to;
+Attribute light;
+
+Object Study "Study"
+  with description "A cozy caf@'e with na@:ive r@'esum@'e notes and @:uber-bright lamps.",
+       n_to Hallway
+  has light;
+
+Object Hallway "Grand Hallway"
+  with description "A long stone corridor leading south to the Study.",
+       s_to Study
+  has light;
+
+Object Lantern "brass lantern" Study
+  with description "A gleaming brass lantern.",
+       initial "A gleaming brass lantern rests on the table."
+  has light;
+
+[ CheckLantern x flag;
+    if (x has light) {
+        print "The brass lantern glows brightly!^";
+        rtrue;
+    }
+    print "It is dark.^";
+    rfalse;
+];
+
+[ Main;
+    print "Welcome to the Study.^";
+    CheckLantern(Lantern, 1);
+    @quit;
+];
+"""
+
+    i6_v5 = """
+Constant Story "Classic V5 Story";
+Zcharacter "abcdefghijklmnopqrstuvwxyz"
+           "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+           "0123456789.,!?_#-:()@'e@:u@:i";
+Abbreviate "the " "and " "brass " "lantern " "corridor " "glimmering ";
+
+Property short_name;
+Property description;
+Property initial;
+Property n_to;
+Property s_to;
+Attribute light;
+
+Object Study "Study"
+  with description "A glimmering caf@'e with na@:ive r@'esum@'e notes and @:uber-bright lamps.",
+       n_to Hallway
+  has light;
+
+Object Hallway "Grand Hallway"
+  with description "A long stone corridor leading south to the Study.",
+       s_to Study
+  has light;
+
+Object Lantern "brass lantern" Study
+  with description "A gleaming brass lantern.",
+       initial "A gleaming brass lantern rests on the table."
+  has light;
+
+[ MediaEffect;
+    @sound_effect 4 2 255;
+    print "A chime rings out.^";
+    rtrue;
+];
+
+[ Main;
+    print "Welcome to V5 Study.^";
+    MediaEffect();
+    @quit;
+];
+"""
+
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+
+    # Z3: scale=2, 4-byte attributes, 9-byte objects, abbreviations, accented ZSCII, dfrotz parity
+    z3_path = compile_inform6(i6_v3, target_format="z3", build_dir=tmp_path / "v3", abbreviations=True)
+    z3_data = z3_path.read_bytes()
+    p3 = ZMachineParser(z3_data)
+    assert p3.version == 3
+    objs3 = p3.parse_objects()
+    assert any(o.name == "Study" and len(o.attributes) == 4 for o in objs3)
+    assert any(o.name == "brass lantern" for o in objs3)
+    story3 = parse_zcode_to_story(z3_data)
+    assert any("cozy café with naïve résumé notes and über-bright lamps." in s for s in story3.all_strings.values())
+    assert audit_story(z3_data).story_format == "Z-Machine v3"
+    tr3 = runner.run(z3_path, [])
+    assert "The brass lantern glows brightly!" in tr3.raw_output
+
+    # Z5: scale=4, custom alphabet table, abbreviations, accented ZSCII, @sound_effect lifting, dfrotz parity
+    z5_path = compile_inform6(i6_v5, target_format="z5", build_dir=tmp_path / "v5", abbreviations=True)
+    z5_data = z5_path.read_bytes()
+    p5 = ZMachineParser(z5_data)
+    assert p5.version == 5
+    assert p5.alphabet_table_addr > 0
+    assert "é" in p5.alphabets[2] and "ü" in p5.alphabets[2] and "ï" in p5.alphabets[2]
+    story5 = parse_zcode_to_story(z5_data)
+    assert any("glimmering café with naïve résumé notes and über-bright lamps." in s for s in story5.all_strings.values())
+    lifter5 = ZCodeLifter(story5, StoryAnalyzer(story5).analyze())
+    assert lifter5.scale == 4
+    snd_pos = z5_data.find(bytes([0xF5]), p5.high_mem)
+    assert snd_pos != -1
+    lifted_media = lift_routine_via_cfg(lifter5, "MediaEffect", snd_pos, min(snd_pos + 40, len(z5_data)))
+    assert "play the sound of Sound 4" in lifted_media
+    assert any("A chime rings out." in ln for ln in lifted_media)
+    tr5 = runner.run(z5_path, [])
+    assert "Welcome to V5 Study." in tr5.raw_output
+    assert "A chime rings out." in tr5.raw_output
+
+
+@pytest.mark.skipif(
+    not (NI_BIN and I6_BIN and GLULXE_BIN and DFROTZ_BIN),
+    reason="Inform 7 compiler or interpreters not available",
+)
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch12_zscii_abbreviations_and_dynamic_0x61_text_props_differential(tmp_path, fmt):
+    """Batch 12: ZSCII accented text, inform6 -e abbreviations, and dynamic 0x61 description/initial/printed name."""
+    source = '''"Accent Archive" by "Tester".
+
+Use American dialect.
+
+The lamp-level is a number that varies. The lamp-level is 3.
+
+The Café Lobby is a room. "A warm café with naïve résumé notes, über-bright lamps, and a façade of stone."
+
+The brass lantern is in the Café Lobby. It is unlit.
+The printed name of the brass lantern is "[if the brass lantern is lit]glowing[otherwise]unlit[end if] brass lantern".
+The initial appearance of the brass lantern is "An [if the brass lantern is lit]illuminated[otherwise]idle[end if] brass lantern sits here."
+The description of the brass lantern is "A sturdy lantern at level [lamp-level]. It is [if the brass lantern is lit]shining brightly[otherwise]currently dark[end if]."
+
+Instead of switching on the brass lantern:
+	now the brass lantern is lit;
+	now the lamp-level is 5;
+	say "You light the lantern (level [lamp-level])."
+'''
+
+    orig_story = compile_source(
+        source,
+        target_format=fmt,
+        build_dir=tmp_path / f"orig_b12_{fmt}",
+        abbreviations=(fmt == "z8"),
+    )
+    raw = orig_story.read_bytes()
+    model = parse_zcode(raw) if fmt == "z8" else StoryAnalyzer(parse_glulx(raw)).analyze()
+    decomp = decompile_to_source(model)
+
+    assert "café" in decomp and "naïve" in decomp and "résumé" in decomp and "über-bright" in decomp and "façade" in decomp
+    assert "[if" in decomp and "glowing" in decomp and "unlit" in decomp
+    assert "illuminated" in decomp and "idle" in decomp
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_b12_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name=f"batch12_text_{fmt}",
+        description="Verify accented ZSCII, abbreviations, and dynamic 0x61 text props",
+        goal_type="explore",
+        commands=["look", "x lantern", "switch on lantern", "look", "x lantern"],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Batch 12 differential mismatch ({fmt}): {rep.summary}"
+
+
+@pytest.mark.skipif(
+    not (NI_BIN and I6_BIN and (I6_BIN.parent / "inblorb").is_file()),
+    reason="Inform 7 compiler or inblorb not available",
+)
+def test_batch12_real_inblorb_gblorb_media_decompilation(tmp_path):
+    """Batch 12: real Inform 7 + inblorb .gblorb compilation and decompilation of Cover Art, Figure, Sound, and DisplayFigure."""
+    import struct, subprocess, zlib
+    from uninform.blorb import parse_blorb
+
+    def _png(w: int = 120, h: int = 120) -> bytes:
+        def ch(ctype: bytes, data: bytes) -> bytes:
+            c = ctype + data
+            return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        idat = zlib.compress((b"\x00" + b"\x20\x40\x60" * w) * h)
+        return b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", ihdr) + ch(b"IDAT", idat) + ch(b"IEND", b"")
+
+    def _aiff() -> bytes:
+        comm = b"COMM" + struct.pack(">I", 18) + struct.pack(">hIh10s", 1, 0, 8, b"\x40\x0e\xac\x44\x00\x00\x00\x00\x00\x00")
+        ssnd = b"SSND" + struct.pack(">III", 8, 0, 0)
+        body = b"AIFF" + comm + ssnd
+        return b"FORM" + struct.pack(">I", len(body)) + body
+
+    proj = tmp_path / "Story.inform"
+    mats = tmp_path / "Story.materials"
+    (proj / "Source").mkdir(parents=True)
+    (proj / "Build").mkdir(parents=True)
+    (mats / "Figures").mkdir(parents=True)
+    (mats / "Sounds").mkdir(parents=True)
+    (tmp_path / "External").mkdir()
+    (tmp_path / "Transient").mkdir()
+
+    (mats / "Cover.png").write_bytes(_png())
+    (mats / "Figures" / "castle.png").write_bytes(_png())
+    (mats / "Sounds" / "chime.aiff").write_bytes(_aiff())
+
+    src = '''"Media Gallery" by "Tester".
+
+Release along with cover art.
+
+Figure of the Castle is the file "castle.png".
+Sound of the Chime is the file "chime.aiff".
+
+The Gallery is a room. "A quiet gallery with a painting on the wall."
+The painting is scenery in the Gallery.
+
+Instead of examining the painting:
+	display the Figure of the Castle;
+	say "You admire the castle painting."
+'''
+    (proj / "Source" / "story.ni").write_text(src, encoding="utf-8")
+    subprocess.run(
+        [str(NI_BIN), "-release", "-internal", str(resolve_toolchain_paths()[1]), "-external", str(tmp_path / "External"), "-transient", str(tmp_path / "Transient"), "-project", str(proj)],
+        check=True,
+        capture_output=True,
+    )
+    ulx = proj / "Build" / "output.ulx"
+    subprocess.run([str(I6_BIN), "-G", "-w", "-~D", str(proj / "Build" / "auto.inf"), str(ulx)], check=True, capture_output=True)
+    gblorb = tmp_path / "Story.gblorb"
+    subprocess.run([str(I6_BIN.parent / "inblorb"), str(proj / "Release.blurb"), str(gblorb)], check=True, capture_output=True)
+
+    pkg = parse_blorb(gblorb.read_bytes())
+    assert pkg.story_format == "glulx"
+    assert pkg.cover_image is not None and pkg.frontispiece_num == 1
+    assert any(r.is_picture and r.number == 3 for r in pkg.resources)
+    assert any(r.is_sound and r.number == 4 for r in pkg.resources)
+
+    story = parse_glulx(pkg.story_data)
+    model = StoryAnalyzer(story, blorb=pkg).analyze()
+    decomp = decompile_to_source(model)
+    assert "Release along with cover art." in decomp
+    assert 'Figure of Figure 1 is the file' not in decomp
+    assert 'Figure of Figure 3 is the file "Figure 3.png".' in decomp
+    assert 'Sound of Sound 4 is the file "Sound 4.aiff".' in decomp
+    assert "display the Figure of Figure 3;" in decomp
+    assert "phrase_" not in decomp

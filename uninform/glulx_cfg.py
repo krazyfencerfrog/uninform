@@ -9,6 +9,7 @@ Mirrors uninform/zcode_cfg.py for Glulx routines:
 
 from dataclasses import dataclass, field
 import re
+import struct
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
@@ -765,7 +766,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 else:
                     args = inst.operands[1:-1] if len(inst.operands) >= 2 else []
                 dst_o = inst.operands[-1]
-                if nm == "callf" and len(inst.operands) == 2 and dst_o.mode == 0 and heading.endswith(("_p10", "_p14", "_p21")):
+                if nm == "callf" and len(inst.operands) == 2 and dst_o.mode == 0 and (heading.endswith(("_p10", "_p14", "_p21")) or (getattr(lifter, "model", None) and any(r.heading == f"To say say_fn_{fn_a:x}" for r in lifter.model.rules))):
                     ram_s = getattr(lifter, "ramstart", 0)
                     if 0x100 <= fn_a < ram_s and hasattr(lifter, "disassemble_routine"):
                         sub_i = lifter.disassemble_routine(fn_a, max_instructions=60)
@@ -1363,6 +1364,36 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 if hasattr(lifter, "is_wait_for_any_key_fn") and lifter.is_wait_for_any_key_fn(fn_a):
                     stmts.append("wait for any key")
                     continue
+                if (
+                    hasattr(lifter, "is_array_load_veneer_fn")
+                    and lifter.is_array_load_veneer_fn(fn_a)
+                    and len(args) >= 2
+                    and args[0].kind == "const"
+                    and args[1].kind == "const"
+                    and dst_o.kind == "stack"
+                    and 0 <= args[1].val <= 1024
+                    and 0x100 <= args[0].val + 4 * args[1].val <= len(lifter.data) - 4
+                ):
+                    st_v = struct.unpack(">I", lifter.data[args[0].val + 4 * args[1].val : args[0].val + 4 * args[1].val + 4])[0]
+                    if 1 <= st_v <= 1000:
+                        sim_stack.append(f"__STATIC_VAL__:{st_v}")
+                        continue
+                if hasattr(lifter, "is_display_figure_fn") and lifter.is_display_figure_fn(fn_a) and args:
+                    a0_v = _fmt_op(args[0], sim_stack)
+                    if a0_v.startswith("__STATIC_VAL__:"):
+                        a0_v = a0_v.split(":", 1)[1]
+                    if a0_v.isdigit():
+                        one_time = (len(args) >= 2 and args[1].kind == "const" and args[1].val == 1)
+                        suffix = " one time only" if one_time else ""
+                        stmts.append(f"display the Figure of Figure {a0_v}{suffix}")
+                        continue
+                if hasattr(lifter, "is_vm_sound_effect_fn") and lifter.is_vm_sound_effect_fn(fn_a) and args:
+                    a0_v = _fmt_op(args[0], sim_stack)
+                    if a0_v.startswith("__STATIC_VAL__:"):
+                        a0_v = a0_v.split(":", 1)[1]
+                    if a0_v.isdigit():
+                        stmts.append(f"play the sound of Sound {a0_v}")
+                        continue
                 # TEXT_TY_Subst(frame_buf, src_blk) -> push __TXT_BLK__:<addr> for downstream BlkValueCopy
                 if nm == "callfii" and len(args) == 2 and args[1].kind == "const" and dst_o.kind == "stack":
                     _rd_s = getattr(lifter, "data", b"")
@@ -1713,9 +1744,9 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 n_args = inst.operands[1].val if inst.operands[1].kind == "const" else 0
                 glk_args = [sim_stack.pop() for _ in range(min(n_args, len(sim_stack)))]
                 if sel in (0x00E1, 0x00E2) and len(glk_args) >= 2:
-                    stmts.append(f"display the Figure of Figure {glk_args[1].val}")
+                    stmts.append(f"display the Figure of Figure {glk_args[1].val if hasattr(glk_args[1], 'val') else glk_args[1]}")
                 elif sel == 0x00F8 and len(glk_args) >= 2:
-                    stmts.append(f"play the sound of Sound {glk_args[1].val}")
+                    stmts.append(f"play the sound of Sound {glk_args[1].val if hasattr(glk_args[1], 'val') else glk_args[1]}")
                 elif sel == 0x00F9 and len(glk_args) >= 2:
                     rep = glk_args[2].val if len(glk_args) >= 3 and glk_args[2].kind == "const" else 1
                     if rep == 0xFFFFFFFF:
@@ -1723,7 +1754,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     elif rep > 1:
                         stmts.append(f"play the sound of Sound {glk_args[1].val} repeating {rep} times")
                     else:
-                        stmts.append(f"play the sound of Sound {glk_args[1].val}")
+                        stmts.append(f"play the sound of Sound {glk_args[1].val if hasattr(glk_args[1], 'val') else glk_args[1]}")
                 elif sel == 0x00FA:
                     stmts.append("stop sound playback")
                 elif sel == 0x002A:

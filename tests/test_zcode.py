@@ -1,3 +1,4 @@
+from uninform.zcode import ZMachineParser, parse_zcode_to_story
 """
 Tests for Z-Machine parser, topology extraction, and roundtrip recompilation.
 """
@@ -444,3 +445,170 @@ Instead of sleeping when the copper key is powered and the relay console is the 
         assert recomp_tr.turns[12].story_ended == orig_tr.turns[12].story_ended is True
 
 
+def _encode_zword_triplet(z0: int, z1: int, z2: int, end: bool = False) -> bytes:
+    w = ((1 if end else 0) << 15) | ((z0 & 0x1F) << 10) | ((z1 & 0x1F) << 5) | (z2 & 0x1F)
+    return struct.pack(">H", w)
+
+
+def test_batch12_zscii_unicode_custom_alphabet_and_abbreviations():
+    """Verify ZSCII 10-bit escapes, custom v5 alphabet table, custom Unicode table, and abbreviations."""
+    buf = bytearray(0x400)
+    buf[0] = 5  # Z-machine v5
+    struct.pack_into(">H", buf, 4, 0x200)   # high_mem
+    struct.pack_into(">H", buf, 14, 0x200)  # static_mem
+    struct.pack_into(">H", buf, 24, 0x060)  # abbrev_addr
+    struct.pack_into(">H", buf, 0x34, 0x100)  # custom alphabet table
+    struct.pack_into(">H", buf, 0x36, 0x160)  # header extension table
+
+    # Header extension table: 3 words, word 3 -> custom Unicode table at 0x170
+    struct.pack_into(">H", buf, 0x160, 3)
+    struct.pack_into(">H", buf, 0x166, 0x170)
+    # Custom Unicode table: 2 entries -> ZSCII 155 = U+00E9 ('é'), ZSCII 156 = U+2014 ('—')
+    buf[0x170] = 2
+    struct.pack_into(">H", buf, 0x171, 0x00E9)
+    struct.pack_into(">H", buf, 0x173, 0x2014)
+
+    # Custom alphabet table at 0x100 (78 bytes): put ZSCII 155 ('é') at A2 slot 2 (zchar 8)
+    a0 = b"abcdefghijklmnopqrstuvwxyz"
+    a1 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    a2 = bytearray(b" \n0123456789.,!?_#'\"/\\-:()")
+    a2[2] = 155  # custom A2 zchar 8 -> 'é'
+    buf[0x100:0x11A] = a0
+    buf[0x11A:0x134] = a1
+    buf[0x134:0x14E] = a2
+
+    # Abbreviation #0 at byte address 0x080 (word addr 0x040): "caf" + A2[2]('é')
+    struct.pack_into(">H", buf, 0x060, 0x080 // 2)
+    # 'c'=8, 'a'=6, 'f'=11; shift-A2=5, zchar=8 ('é'), pad=5
+    abbrev_bytes = _encode_zword_triplet(8, 6, 11, end=False) + _encode_zword_triplet(5, 8, 5, end=True)
+    buf[0x080:0x080 + len(abbrev_bytes)] = abbrev_bytes
+
+    # Main string at 0x220: abbrev 0 ("café") + 10-bit ZSCII 156 ('—') + "ok"
+    # abbrev 1, idx 0, shift-A2(5) | 6 (10-bit escape), 156>>5=4, 156&31=28 | 'o'=20, 'k'=16, pad=5
+    str_bytes = (
+        _encode_zword_triplet(1, 0, 5, end=False)
+        + _encode_zword_triplet(6, 156 >> 5, 156 & 31, end=False)
+        + _encode_zword_triplet(20, 16, 5, end=True)
+    )
+    buf[0x220:0x220 + len(str_bytes)] = str_bytes
+
+    parser = ZMachineParser(bytes(buf))
+    decoded, _ = parser.decode_zstring(0x220)
+    assert decoded == "café—ok"
+
+    # Also verify default ZSCII table (without custom Unicode table) decodes standard accented chars
+    buf2 = bytearray(0x300)
+    buf2[0] = 8
+    struct.pack_into(">H", buf2, 4, 0x100)
+    # 10-bit ZSCII 170 ('é') + 165 ('ï') + 157 ('ü') + 213 ('ç')
+    s2 = (
+        _encode_zword_triplet(5, 6, 170 >> 5, end=False)
+        + _encode_zword_triplet(170 & 31, 5, 6, end=False)
+        + _encode_zword_triplet(165 >> 5, 165 & 31, 5, end=False)
+        + _encode_zword_triplet(6, 157 >> 5, 157 & 31, end=False)
+        + _encode_zword_triplet(5, 6, 213 >> 5, end=False)
+        + _encode_zword_triplet(213 & 31, 5, 5, end=True)
+    )
+    buf2[0x120:0x120 + len(s2)] = s2
+    p_std = ZMachineParser(bytes(buf2))
+    assert p_std.decode_zstring(0x120)[0] == "éïüç"
+
+
+def test_batch12_v3_object_table_and_opcode_decoding():
+    """Verify v3 4-byte attr / 9-byte object layout, scale=2, short properties, and v3 opcode decoding."""
+    from uninform.bytecode import ZCodeLifter
+    from uninform.zcode_cfg import decode_z_inst, lift_routine_via_cfg
+    from uninform.model import WorldModel
+    from uninform.audit import audit_story
+
+    buf = bytearray(0x300)
+    buf[0] = 3  # Z-machine v3
+    struct.pack_into(">H", buf, 2, 2)       # release 2
+    struct.pack_into(">H", buf, 4, 0x180)   # high_mem
+    struct.pack_into(">H", buf, 6, 0x180)   # init_pc
+    struct.pack_into(">H", buf, 8, 0x160)   # dict_addr
+    struct.pack_into(">H", buf, 10, 0x060)  # obj_table_addr
+    struct.pack_into(">H", buf, 12, 0x140)  # globals_addr
+    struct.pack_into(">H", buf, 14, 0x160)  # static_mem
+
+    # v3 object table: 31 defaults (62 bytes: 0x060..0x09E), then 9-byte object entries
+    obj_start = 0x060 + 62
+    prop_addr = obj_start + 9
+    # Object 1: attr bit 0 set (0x80000000), parent=0, sib=0, child=0, prop_addr=0x0C0
+    buf[obj_start:obj_start + 4] = b"\x80\x00\x00\x00"
+    struct.pack_into(">BBBH", buf, obj_start + 4, 0, 0, 0, prop_addr)
+
+    # Property table at 0x0C0: name "hi" (1 word) + prop #5 len 2 (b0 = (1<<5)|5 = 0x25) + 0x00 terminator
+    name_w = _encode_zword_triplet(13, 14, 5, end=True)  # 'h'=13, 'i'=14
+    buf[prop_addr] = 1
+    buf[prop_addr + 1:prop_addr + 3] = name_w
+    buf[prop_addr + 3] = 0x25  # prop 5, length 2
+    struct.pack_into(">H", buf, prop_addr + 4, 0x1234)
+    buf[prop_addr + 6] = 0x00
+
+    # v3 routine at 0x180: 2 locals (initial values 0x0001, 0x0002), then:
+    # 0xb9 (pop in v3), 0x9f 0x05 0x01 (not 5 -> local1 in v3), 0xb3 <"ok"> (print_ret)
+    r_addr = 0x180
+    buf[r_addr] = 2
+    struct.pack_into(">HH", buf, r_addr + 1, 1, 2)
+    pc0 = r_addr + 5
+    buf[pc0] = 0xB9  # pop (v1-v4, no store byte)
+    buf[pc0 + 1:pc0 + 4] = bytes([0x9F, 0x05, 0x01])  # 1OP:15 not 5 -> local1
+    ok_w = _encode_zword_triplet(20, 16, 5, end=True)  # "ok"
+    buf[pc0 + 4] = 0xB3  # print_ret
+    buf[pc0 + 5:pc0 + 7] = ok_w
+
+    raw = bytes(buf)
+    parser = ZMachineParser(raw)
+    objs = parser.parse_objects()
+    assert len(objs) == 1
+    assert objs[0].name == "hi"
+    assert objs[0].attributes == b"\x80\x00\x00\x00"
+    assert objs[0].properties[5] == b"\x12\x34"
+
+    story = parse_zcode_to_story(raw)
+    lifter = ZCodeLifter(story, WorldModel())
+    assert lifter.scale == 2
+    zi_pop = decode_z_inst(lifter, pc0)
+    assert zi_pop is not None and zi_pop.op == "pop" and zi_pop.next_pc == pc0 + 1
+    zi_not = decode_z_inst(lifter, pc0 + 1)
+    assert zi_not is not None and zi_not.op == "not" and zi_not.store == 1 and zi_not.next_pc == pc0 + 4
+
+    lifted = lift_routine_via_cfg(lifter, "v3_test", pc0, pc0 + 7)
+    assert any('say "ok"' in ln for ln in lifted)
+
+    rep = audit_story(raw)
+    assert rep.story_format == "Z-Machine v3"
+
+
+def test_batch12_zcode_media_opcodes_lifting():
+    """Verify Z-code @sound_effect, @draw_picture, and @erase_picture CFG lifting."""
+    from uninform.bytecode import ZCodeLifter
+    from uninform.zcode_cfg import lift_routine_via_cfg
+    from uninform.model import WorldModel
+
+    buf = bytearray(0x300)
+    buf[0] = 8
+    struct.pack_into(">H", buf, 4, 0x100)
+    struct.pack_into(">H", buf, 14, 0x100)
+    pc = 0x120
+    # sound_effect 4 2 255: 0xF5, types=01_01_01_11 (0x57), ops=4, 2, 255
+    # sound_effect 4 3:     0xF5, types=01_01_11_11 (0x5F), ops=4, 3
+    # EXT draw_picture 3 1 1: 0xBE, 0x05, types=01_01_01_11 (0x57), ops=3, 1, 1
+    # EXT erase_picture 3:    0xBE, 0x07, types=01_11_11_11 (0x7F), ops=3
+    # rtrue: 0xB0
+    code = bytes([
+        0xF5, 0x57, 4, 2, 255,
+        0xF5, 0x5F, 4, 3,
+        0xBE, 0x05, 0x57, 3, 1, 1,
+        0xBE, 0x07, 0x7F, 3,
+        0xB0,
+    ])
+    buf[pc:pc + len(code)] = code
+    story = parse_zcode_to_story(bytes(buf))
+    lifter = ZCodeLifter(story, WorldModel())
+    lines = lift_routine_via_cfg(lifter, "media_test", pc, pc + len(code))
+    assert "play the sound of Sound 4" in lines
+    assert "stop the sound of Sound 4" in lines
+    assert "display the Figure of Figure 3" in lines
+    assert "clear the Figure of Figure 3" in lines

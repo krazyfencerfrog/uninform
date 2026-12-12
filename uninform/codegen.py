@@ -238,6 +238,31 @@ class Inform7CodeGenerator:
             self._generate_things()
 
         # 5. Rules
+        # Deduplicate To say say_fn_<hex> helpers against To run phrase_<hex> stubs
+        say_fn_hexes = {
+            r.heading[len("To say say_fn_"):].strip().lower()
+            for r in self.model.rules
+            if r.heading and r.heading.startswith("To say say_fn_")
+        }
+        if say_fn_hexes:
+            filtered_rules = []
+            for r in self.model.rules:
+                if r.heading and r.heading.startswith("To run phrase_"):
+                    hx = r.heading[len("To run phrase_"):].split()[0].rstrip(":").lower()
+                    if hx in say_fn_hexes:
+                        continue
+                if r.multiline_body:
+                    new_body = []
+                    for ln in r.multiline_body:
+                        m_rp = re.match(r'^(\t*)run phrase_([0-9a-fA-F]+)([;.]?)$', ln)
+                        if m_rp and m_rp.group(2).lower() in say_fn_hexes:
+                            new_body.append(f'{m_rp.group(1)}say "[say_fn_{m_rp.group(2).lower()}]"{m_rp.group(3)}')
+                        else:
+                            new_body.append(ln)
+                    r.multiline_body = new_body
+                filtered_rules.append(r)
+            self.model.rules = filtered_rules
+
         if self.model.rules:
             self._emit_chapter("Story Rules")
             self._generate_rules()

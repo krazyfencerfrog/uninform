@@ -71,15 +71,63 @@ class ZMachineParser:
         self.static_mem = struct.unpack(">H", data[14:16])[0]
         self.serial = data[18:24].decode("latin1", errors="ignore")
         self.abbrev_addr = struct.unpack(">H", data[24:26])[0]
+        self.alphabet_table_addr = struct.unpack(">H", data[0x34:0x36])[0] if self.version >= 5 else 0
+        self.header_ext_addr = struct.unpack(">H", data[0x36:0x38])[0] if self.version >= 5 else 0
 
-        # Standard alphabets
+        # Standard ZSCII 155..223 Unicode translation table (Z-Machine Standard Section 3.8.5.3)
+        self.unicode_table: Dict[int, str] = {
+            155 + i: ch for i, ch in enumerate(
+                "äöüÄÖÜß»«ëïÿËÏáéíóúýÁÉÍÓÚÝàèìòùÀÈÌÒÙâêîôûÂÊÎÔÛåÅøØãñõÃÑÕæÆçÇþðÞÐ£œŒ¡¿"
+            )
+        }
+        # Custom Unicode translation table from v5+ header extension table word 3
+        if self.header_ext_addr and self.header_ext_addr + 8 <= len(data):
+            ext_words = struct.unpack(">H", data[self.header_ext_addr:self.header_ext_addr + 2])[0]
+            if ext_words >= 3:
+                uni_addr = struct.unpack(">H", data[self.header_ext_addr + 6:self.header_ext_addr + 8])[0]
+                if uni_addr and uni_addr < len(data):
+                    n_uni = data[uni_addr]
+                    if uni_addr + 1 + n_uni * 2 <= len(data):
+                        custom_uni: Dict[int, str] = {}
+                        for ui in range(n_uni):
+                            cp = struct.unpack(">H", data[uni_addr + 1 + ui * 2 : uni_addr + 3 + ui * 2])[0]
+                            if cp:
+                                custom_uni[155 + ui] = chr(cp)
+                        if custom_uni:
+                            self.unicode_table = custom_uni
+
+        # Standard alphabets (or v5+ custom alphabet table at header 0x34)
         self.alphabets = [
             "abcdefghijklmnopqrstuvwxyz",
             "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
             " \n0123456789.,!?_#'\"/\\-:()"
         ]
+        if self.alphabet_table_addr and self.alphabet_table_addr + 78 <= len(data):
+            custom_alphs: List[str] = []
+            for row in range(3):
+                row_chars: List[str] = []
+                for col in range(26):
+                    b_ch = data[self.alphabet_table_addr + row * 26 + col]
+                    if row == 2 and col == 1:
+                        row_chars.append("\n")
+                    else:
+                        row_chars.append(self.zscii_to_char(b_ch))
+                custom_alphs.append("".join(row_chars))
+            self.alphabets = custom_alphs
 
-    def decode_zstring(self, addr: int) -> Tuple[str, int]:
+    def zscii_to_char(self, zscii_val: int) -> str:
+        """Convert a ZSCII character code to its Unicode string representation."""
+        if zscii_val == 13:
+            return "\n"
+        if 32 <= zscii_val <= 126:
+            return chr(zscii_val)
+        if 155 <= zscii_val <= 251:
+            return self.unicode_table.get(zscii_val, chr(zscii_val))
+        if zscii_val > 251:
+            return chr(zscii_val)
+        return " "
+
+    def decode_zstring(self, addr: int, _in_abbrev: bool = False) -> Tuple[str, int]:
         """Decode a Z-machine encoded string starting at byte address addr."""
         chars: List[str] = []
         pos = addr
@@ -106,28 +154,27 @@ class ZMachineParser:
                     continue
                 elif zscii_mode == 2:
                     zscii_val |= zchar
-                    if zscii_val == 13:
-                        chars.append("\n")
-                    elif zscii_val >= 32:
-                        chars.append(chr(zscii_val))
-                    else:
-                        chars.append(" ")
+                    chars.append(self.zscii_to_char(zscii_val))
                     zscii_mode = 0
                     current_alphabet = 0
                     continue
 
                 if abbrev_mode > 0:
                     abbrev_idx = 32 * (abbrev_mode - 1) + zchar
-                    if self.abbrev_addr:
-                        word_addr = struct.unpack(">H", self.data[self.abbrev_addr + abbrev_idx*2 : self.abbrev_addr + (abbrev_idx+1)*2])[0]
+                    ab_entry = self.abbrev_addr + abbrev_idx * 2
+                    if self.abbrev_addr and not _in_abbrev and ab_entry + 2 <= len(self.data):
+                        word_addr = struct.unpack(">H", self.data[ab_entry : ab_entry + 2])[0]
                         byte_addr = word_addr * 2
-                        abbrev_str, _ = self.decode_zstring(byte_addr)
-                        chars.append(abbrev_str)
+                        if 0 < byte_addr < len(self.data):
+                            abbrev_str, _ = self.decode_zstring(byte_addr, _in_abbrev=True)
+                            chars.append(abbrev_str)
                     abbrev_mode = 0
+                    current_alphabet = 0
                     continue
 
                 if zchar == 0:
                     chars.append(" ")
+                    current_alphabet = 0
                 elif 1 <= zchar <= 3:
                     abbrev_mode = zchar
                 elif zchar == 4:
@@ -1378,7 +1425,7 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
         ram_min, ram_max = 0x40, parser.static_mem
         known_table_positions = []
         for a_k in known_addrs:
-            pat_k = struct.pack(">H", a_k // (8 if parser.version == 8 else 4))
+            pat_k = struct.pack(">H", a_k // scale)
             p_k = data.find(pat_k, 0x40, parser.static_mem)
             if p_k != -1:
                 known_table_positions.append(p_k)
@@ -1392,7 +1439,7 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
         while pos_rb < ram_max - 4 and harvested < 80:
             w = struct.unpack(">H", data[pos_rb:pos_rb+2])[0]
             if w != 0xffff and w != 0x0000:
-                addr_c = w * (8 if parser.version == 8 else 4)
+                addr_c = w * scale
                 if (
                     addr_c not in known_addrs
                     and max(parser.high_mem, min_code) <= addr_c < min(len(data) - 8, max_code)

@@ -202,21 +202,37 @@ def decode_z_inst(lifter: Any, pc: int) -> Optional[ZInst]:
     if next_pc <= pc or next_pc > len(data):
         return None
 
+    version = getattr(getattr(lifter, "parser", None), "version", 8)
     # 0OP
     if b0 == 0xb0:
         return ZInst(pc, next_pc, b0, "rtrue")
     if b0 == 0xb1:
         return ZInst(pc, next_pc, b0, "rfalse")
+    if b0 in (0xb5, 0xb6):  # save / restore (v1-v3 branch, v4 store)
+        op_nm = "save" if b0 == 0xb5 else "restore"
+        if version <= 3:
+            bt, tgt, _ = lifter.decode_branch(pc + 1)
+            return ZInst(pc, next_pc, b0, op_nm, branch_on_true=bt, branch_target=tgt)
+        if version == 4:
+            return ZInst(pc, next_pc, b0, op_nm, store=data[pc + 1])
+        return ZInst(pc, next_pc, b0, op_nm)
     if b0 == 0xb7:
         return ZInst(pc, next_pc, b0, "restart")
     if b0 == 0xb8:
         return ZInst(pc, next_pc, b0, "ret_popped")
+    if b0 == 0xb9:  # pop (v1-v4) / catch (v5+ store)
+        if version <= 4:
+            return ZInst(pc, next_pc, b0, "pop")
+        return ZInst(pc, next_pc, b0, "catch", store=data[pc + 1])
     if b0 == 0xba:
         return ZInst(pc, next_pc, b0, "quit")
     if b0 == 0xbb:
         return ZInst(pc, next_pc, b0, "new_line")
     if b0 == 0xbc:
         return ZInst(pc, next_pc, b0, "show_status")
+    if b0 in (0xbd, 0xbf):  # verify / piracy (branch)
+        bt, tgt, _ = lifter.decode_branch(pc + 1)
+        return ZInst(pc, next_pc, b0, "verify" if b0 == 0xbd else "piracy", branch_on_true=bt, branch_target=tgt)
     if b0 in (0xb2, 0xb3):
         s, _ = lifter.parser.decode_zstring(pc + 1)
         return ZInst(pc, next_pc, b0, "print" if b0 == 0xb2 else "print_ret", text=s)
@@ -263,7 +279,9 @@ def decode_z_inst(lifter: Any, pc: int) -> Optional[ZInst]:
             return ZInst(pc, next_pc, b0, "print_obj", ops=[op1])
         if op_code == 0x0d:  # print_paddr
             return ZInst(pc, next_pc, b0, "print_paddr", ops=[op1])
-        if op_code == 0x0f:  # call_1n
+        if op_code == 0x0f:  # not (v1-v4 store) / call_1n (v5+)
+            if version <= 4:
+                return ZInst(pc, next_pc, b0, "not", ops=[op1], store=data[p_after])
             return ZInst(pc, next_pc, b0, "call_1n", ops=[op1])
         return ZInst(pc, next_pc, b0, f"1op_{op_code}", ops=[op1])
 
@@ -360,6 +378,14 @@ def decode_z_inst(lifter: Any, pc: int) -> Optional[ZInst]:
                 21: "sound_effect", 22: "read_char",
                 25: "call_vn", 26: "call_vn2", 30: "print_table",
             }
+            if op_code == 4:
+                if version <= 4:
+                    return ZInst(pc, next_pc, b0, "sread", ops=ops)
+                return ZInst(pc, next_pc, b0, "aread", ops=ops, store=data[p_ops])
+            if op_code == 23:  # scan_table (store + branch)
+                st_v = data[p_ops]
+                bt, tgt, _ = lifter.decode_branch(p_ops + 1)
+                return ZInst(pc, next_pc, b0, "scan_table", ops=ops, store=st_v, branch_on_true=bt, branch_target=tgt)
             name = var_map.get(op_code, f"var_{op_code}")
             if op_code in (0, 7, 12, 22, 24):
                 return ZInst(pc, next_pc, b0, name, ops=ops, store=data[p_ops])
@@ -1277,10 +1303,16 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     stmts.append(f"place {sc_o} in scope")
                 elif fn != getattr(lifter, "db_rule_fn", None) and lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     inlined_say = False
-                    if heading.endswith(("_p10", "_p14", "_p21")) and _text_depth < 2:
-                        sub_addr = fn * scale
+                    sub_addr = fn * scale
+                    say_heading = f"To say say_fn_{fn:x}"
+                    already_say = bool(getattr(lifter, "model", None) and any(r.heading == say_heading for r in lifter.model.rules))
+                    if already_say:
+                        stmts.append(f'say "[say_fn_{fn:x}]"')
+                        inlined_say = True
+                    elif heading.endswith(("_p10", "_p14", "_p21")) and _text_depth < 2:
                         if lifter.data[sub_addr] <= 6:
-                            sub_lines = lift_routine_via_cfg(lifter, heading, sub_addr + 1, min(sub_addr + 220, len(lifter.data)), _text_depth=_text_depth + 1)
+                            r_hdr_sub = sub_addr + 1 + (2 * lifter.data[sub_addr] if getattr(lifter.parser, "version", 8) <= 4 else 0)
+                            sub_lines = lift_routine_via_cfg(lifter, heading, r_hdr_sub, min(sub_addr + 220, len(lifter.data)), _text_depth=_text_depth + 1)
                             folded = fold_inline_say(sub_lines)
                             if folded:
                                 stmts.append(f'say "{folded}"')

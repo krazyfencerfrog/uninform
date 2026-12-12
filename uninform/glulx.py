@@ -439,7 +439,7 @@ class GlulxParser:
                         str_ptr = struct.unpack(">I", self.data[words[0]+4:words[0]+8])[0]
                         text = self.decode_string(str_ptr)
                         setattr(prop_obj, "decoded_text", text)
-                    elif block_head == 0x61:
+                    elif block_head == 0x61 and pid != 21:
                         rout_ptr = struct.unpack(">I", self.data[words[0]+4:words[0]+8])[0]
                         if 0 < rout_ptr < len(self.data) - 4 and self.data[rout_ptr] in (0xc0, 0xc1):
                             for rp in range(rout_ptr, min(rout_ptr + 120, len(self.data) - 4)):

@@ -96,7 +96,7 @@ class StoryAnalyzer:
             seen_figs, seen_snds = set(), set()
             for res in self.blorb.resources:
                 if res.is_picture and res.number not in seen_figs:
-                    if self.blorb.frontispiece_num is not None and res.number == self.blorb.frontispiece_num and len([r for r in self.blorb.resources if r.is_picture]) == 1:
+                    if self.blorb.frontispiece_num is not None and res.number == self.blorb.frontispiece_num:
                         continue
                     seen_figs.add(res.number)
                     model.figures.append((res.number, f"Figure {res.number}{res.extension}", res.description))
@@ -224,7 +224,7 @@ class StoryAnalyzer:
             return c_list, c_state
 
         is_zcode_early = self.story.inform_version.startswith("Z-code")
-        scale_early = 8 if getattr(self.story, "version", 0) in (6, 7, 8) else 4
+        scale_early = 8 if getattr(self.story, "version", 0) in (6, 7, 8) else (2 if getattr(self.story, "version", 0) <= 3 else 4)
         early_cond_owners: Dict[str, str] = {}
         for attr_idx_e, cond_name_e in self.story.custom_attributes.items():
             for sa_e in [a for a, s in self.story.all_strings.items() if s == cond_name_e]:
@@ -446,7 +446,7 @@ class StoryAnalyzer:
         # Find owners of custom conditions
         cond_owners: Dict[str, str] = {}
         is_zcode = self.story.inform_version.startswith("Z-code")
-        scale = 8 if getattr(self.story, "version", 0) in (6, 7, 8) else 4
+        scale = 8 if getattr(self.story, "version", 0) in (6, 7, 8) else (2 if getattr(self.story, "version", 0) <= 3 else 4)
         for attr_idx, cond_name in self.story.custom_attributes.items():
             s_addrs = [a for a, s in self.story.all_strings.items() if s == cond_name]
             for sa in s_addrs:
@@ -3500,7 +3500,7 @@ class StoryAnalyzer:
 
         # Z-machine routine string extraction
         if self.story.inform_version.startswith("Z-code"):
-            scale = 8 if self.story.version in (6, 7, 8) else 4
+            scale = 8 if self.story.version in (6, 7, 8) else (2 if self.story.version <= 3 else 4)
             rw = self.story.rule_routines.get(heading)
             if rw:
                 for cp in range(rw, min(rw + 120, len(raw) - 4)):

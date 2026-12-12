@@ -2172,6 +2172,9 @@ class GlulxLifter:
         self._glk_dispatch_cache: Dict[int, bool] = {}
         self._vm_clear_cache: Dict[int, bool] = {}
         self._wait_key_cache: Dict[int, bool] = {}
+        self._vm_picture_cache: Dict[int, bool] = {}
+        self._display_figure_cache: Dict[int, bool] = {}
+        self._vm_sound_cache: Dict[int, bool] = {}
 
         # 1. Status line & location RAM globals (fixed 6M62 layout relative to deadflag_addr)
         df = getattr(self, "deadflag_addr", None)
@@ -2242,6 +2245,86 @@ class GlulxLifter:
             ):
                 ok = True
         self._wait_key_cache[addr] = ok
+        return ok
+
+    def is_vm_picture_fn(self, addr: int) -> bool:
+        if addr in self._vm_picture_cache:
+            return self._vm_picture_cache[addr]
+        ok = False
+        if 0x100 <= addr < self.ramstart:
+            ins = self.disassemble_routine(addr, max_instructions=60, strict_return=False)
+            for i in ins:
+                if i.name == "glk" and i.operands and i.operands[0].kind == "const" and i.operands[0].val in (0x00E1, 0x00E2):
+                    ok = True
+                    break
+                if i.name == "copy" and len(i.operands) >= 2 and i.operands[0].kind == "const" and i.operands[0].val in (0x00E1, 0x00E2):
+                    ok = True
+                    break
+                if i.name == "streamstr" and i.operands and i.operands[0].kind == "const":
+                    if "[Picture number " in self.story.all_strings.get(i.operands[0].val, ""):
+                        ok = True
+                        break
+                if i.name in ("callfii", "callfiii", "callfi", "call") and i.operands and i.operands[0].kind == "const":
+                    if self.is_glk_dispatch_fn(i.operands[0].val) and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val in (0x00E1, 0x00E2):
+                        ok = True
+                        break
+        self._vm_picture_cache[addr] = ok
+        return ok
+
+    def is_display_figure_fn(self, addr: int) -> bool:
+        if addr in self._display_figure_cache:
+            return self._display_figure_cache[addr]
+        ok = False
+        if 0x100 <= addr < self.ramstart:
+            if self.is_vm_picture_fn(addr):
+                ok = True
+            else:
+                ins = self.disassemble_routine(addr, max_instructions=100, strict_return=False)
+                for i in ins:
+                    if i.name in ("callfi", "callfii", "call") and i.operands and i.operands[0].kind == "const":
+                        if self.is_vm_picture_fn(i.operands[0].val):
+                            ok = True
+                            break
+        self._display_figure_cache[addr] = ok
+        return ok
+
+    def is_array_load_veneer_fn(self, addr: int) -> bool:
+        cache = getattr(self, "_arr_load_veneer_cache", None)
+        if cache is None:
+            cache = {}
+            self._arr_load_veneer_cache = cache
+        if addr in cache:
+            return cache[addr]
+        ok = False
+        if 0x100 <= addr < self.ramstart:
+            ins = self.disassemble_routine(addr, max_instructions=18)
+            if ins and any(i.name == "aload" for i in ins) and not any(i.name in ("astore", "streamstr") for i in ins):
+                ok = True
+        cache[addr] = ok
+        return ok
+
+    def is_vm_sound_effect_fn(self, addr: int) -> bool:
+        if addr in self._vm_sound_cache:
+            return self._vm_sound_cache[addr]
+        ok = False
+        if 0x100 <= addr < self.ramstart:
+            ins = self.disassemble_routine(addr, max_instructions=60, strict_return=False)
+            for i in ins:
+                if i.name == "glk" and i.operands and i.operands[0].kind == "const" and i.operands[0].val in (0x00F8, 0x00F9):
+                    ok = True
+                    break
+                if i.name == "copy" and len(i.operands) >= 2 and i.operands[0].kind == "const" and i.operands[0].val in (0x00F8, 0x00F9):
+                    ok = True
+                    break
+                if i.name == "streamstr" and i.operands and i.operands[0].kind == "const":
+                    if "[Sound effect number " in self.story.all_strings.get(i.operands[0].val, ""):
+                        ok = True
+                        break
+                if i.name in ("callfii", "callfiii", "callfi", "call") and i.operands and i.operands[0].kind == "const":
+                    if self.is_glk_dispatch_fn(i.operands[0].val) and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val in (0x00F8, 0x00F9):
+                        ok = True
+                        break
+        self._vm_sound_cache[addr] = ok
         return ok
 
     def _discover_activity_rulebook_prose_routines(self) -> None:
@@ -3198,7 +3281,7 @@ class GlulxLifter:
                         "sort ", "choose ", "blank out", "repeat through", "add ", "remove ", "replace ", "cut ",
                         "matches the ", "includes ", "[the player's command]", "text matching ", "in upper case", "in lower case",
                         "number of characters", "number of words", "word number ", "there is a", "there is an",
-                        "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ",
+                        "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ", "display the Figure of ", "play the sound of ",
                         "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails",
                     )
                 )
@@ -9029,13 +9112,14 @@ class ZCodeLifter:
             or getattr(self, "story_viewpoint_var", 0)
             or getattr(self, "particular_possession_var", 0)
         )
-        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or has_route_fn or has_dark_check or has_batch6_op or has_batch7_op or has_batch8_op or has_batch10_op or (not statements and not cond_rule):
+        r_hdr_end = rw + 1 + (2 * self.data[rw] if self.parser.version <= 4 else 0)
+        if (self.player_var == 0x31 or self.scale in (2, 4)) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or has_route_fn or has_dark_check or has_batch6_op or has_batch7_op or has_batch8_op or has_batch10_op or (not statements and not cond_rule):
             try:
                 from uninform.zcode_cfg import lift_routine_via_cfg
-                cfg_start = (rw + 1) if body_start_pc <= rw else body_start_pc
+                cfg_start = r_hdr_end if body_start_pc <= rw else body_start_pc
                 cfg_lines = lift_routine_via_cfg(self, heading, cfg_start, r_end)
-                if not cfg_lines and cfg_start != rw + 1:
-                    cfg_lines = lift_routine_via_cfg(self, heading, rw + 1, r_end)
+                if not cfg_lines and cfg_start != r_hdr_end:
+                    cfg_lines = lift_routine_via_cfg(self, heading, r_hdr_end, r_end)
                 if cfg_lines:
                     cfg_ow = sum(1 for l in cfg_lines if l.lstrip().startswith("otherwise:"))
                     lin_ow = sum(1 for l in statements if "otherwise:" in l)
@@ -9044,7 +9128,7 @@ class ZCodeLifter:
                     has_richer_cfg = any(
                         tok in lc
                         for lc in cfg_lines
-                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "stop the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ", "persuasion succeeds", "persuasion fails", "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely", "reject the player's command", "place ", "try silently ", "[the number understood]", "[the topic understood]", "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ", "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails")
+                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "stop the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ", "persuasion succeeds", "persuasion fails", "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely", "reject the player's command", "place ", "try silently ", "[the number understood]", "[the topic understood]", "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ", "display the Figure of ", "play the sound of ", "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails")
                     )
                     if (
                         (self.scale == 4)

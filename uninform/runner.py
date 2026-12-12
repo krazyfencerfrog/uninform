@@ -110,7 +110,7 @@ class GameRunner:
                 error=f"Story file not found: {story_path}"
             )
 
-        is_zcode = story_path.suffix.lower() in (".z5", ".z8", ".zblorb")
+        is_zcode = story_path.suffix.lower() in (".z3", ".z4", ".z5", ".z6", ".z7", ".z8", ".zblorb")
         interpreter = self.dfrotz if is_zcode else self.glulxe
 
         if not interpreter.is_file():

@@ -139,19 +139,37 @@ def parse_blorb(data: bytes) -> BlorbPackage:
         xml_data = chunks["IFmd"][0][1].decode("utf-8", errors="replace")
         try:
             root = ET.fromstring(xml_data)
-            # Find bibliographic info (handling XML namespaces)
+            # Find bibliographic & identification info (handling XML namespaces; avoid <cover><description> clobbering)
             for elem in root.iter():
                 tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-                if tag in ("title", "author", "headline", "genre", "description", "ifid", "firstpublished"):
-                    if elem.text and elem.text.strip():
-                        metadata[tag] = elem.text.strip()
+                if tag == "bibliographic":
+                    for child in elem:
+                        ctag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+                        if ctag in ("title", "author", "headline", "genre", "description", "firstpublished"):
+                            if child.text and child.text.strip():
+                                metadata[ctag] = child.text.strip()
+                elif tag == "identification":
+                    for child in elem:
+                        ctag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+                        if ctag == "ifid" and child.text and child.text.strip():
+                            metadata["ifid"] = child.text.strip()
+                elif tag == "release":
+                    for child in elem:
+                        ctag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+                        if ctag == "version" and child.text and child.text.strip() and "release" not in metadata:
+                            metadata["release"] = child.text.strip()
+            # Fallback if non-standard XML lacks wrapper tags
+            if not metadata:
+                for elem in root.iter():
+                    tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+                    if tag in ("title", "author", "headline", "genre", "description", "ifid", "firstpublished", "release"):
+                        if elem.text and elem.text.strip():
+                            metadata[tag] = elem.text.strip()
         except ET.ParseError:
             pass
 
     # Frontispiece (Fspc) chunk - designates cover picture resource number
     frontispiece_num: Optional[int] = None
-    resource_descriptions: Dict[Tuple[str, int], str] = field(default_factory=dict)
-    resolution_info: Dict[str, Any] = field(default_factory=dict)
     if "Fspc" in chunks and chunks["Fspc"]:
         fspc_data = chunks["Fspc"][0][1]
         if len(fspc_data) >= 4:
