@@ -1327,8 +1327,40 @@ Every turn when the time of day is after 8:59 AM:
         assert expected in r_out, f"Missing in recomp edge ({fmt}): {expected}"
 
 
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_inline_carried_and_worn_by_conditionals_differential(tmp_path, fmt):
+    """Regression test for #12: inline carried-by and worn-by checks in text properties."""
+    if not NI_BIN or not I6_BIN:
+        pytest.skip("ni or inform6 toolchain missing")
+    if fmt == "z8" and not DFROTZ_BIN:
+        pytest.skip("dfrotz missing")
+    if fmt == "glulx" and not GLULXE_BIN:
+        pytest.skip("glulxe missing")
 
+    source = """"Carrier Check" by "Tester"
 
+The Hall is a room. "The paneling [if the silver signet is carried by the player]gleams warmly[otherwise]waits in shadow[end if]. Your coat [if the velvet cloak is worn by the player]feels snug[otherwise]hangs unworn[end if]. The steward [if the brass key is carried by the steward]holds the key[otherwise]has empty hands[end if]."
 
+The silver signet is in the Hall.
+The velvet cloak is wearable in the Hall.
+The steward is a man in the Hall.
+The brass key is carried by the steward.
+"""
 
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_i12_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    assert "player is it" not in decomp.lower()
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_i12_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name="carrier_wearer_check",
+        description="Verify carried-by and worn-by inline description conditionals",
+        goal_type="explore",
+        commands=["look", "take silver signet", "look", "wear velvet cloak", "look"],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Carrier/wearer walkthrough mismatch on {fmt}: {rep.summary}"
 

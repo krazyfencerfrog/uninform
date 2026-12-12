@@ -179,6 +179,60 @@ def _safe_str(s: str) -> str:
     return s.replace('"', "'")
 
 
+
+def _classify_containment_helper(lifter: Any, fn_addr: int) -> Optional[str]:
+    """Identify Inform 7 WorldModel.i6t CarrierOf / WearerOf helpers in Glulx."""
+    cache = getattr(lifter, "_containment_helper_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._containment_helper_cache = cache
+    if fn_addr in cache:
+        return cache[fn_addr]
+
+    ramstart = getattr(lifter, "ramstart", 0)
+    of_class_addr = getattr(lifter, "of_class_addr", None)
+    if not of_class_addr or fn_addr <= 0 or (ramstart and fn_addr >= ramstart):
+        cache[fn_addr] = None
+        return None
+
+    story = getattr(lifter, "story", None)
+    person_class_addrs = {
+        o.addr for o in getattr(story, "objects", [])
+        if getattr(o, "short_name", "") == "K8_person"
+    }
+    if not person_class_addrs:
+        cache[fn_addr] = None
+        return None
+
+    insts = lifter.disassemble_routine(fn_addr, max_instructions=35)
+    has_parent_aload = False
+    has_person_check = False
+    worn_branch: Optional[str] = None
+    for i, ins in enumerate(insts):
+        if ins.name == "aload" and len(ins.operands) >= 2 and ins.operands[1].kind == "const" and ins.operands[1].val == 5:
+            has_parent_aload = True
+        elif (
+            ins.name == "callfii"
+            and len(ins.operands) >= 3
+            and ins.operands[0].kind == "const"
+            and ins.operands[0].val == of_class_addr
+            and ins.operands[2].kind == "const"
+            and ins.operands[2].val in person_class_addrs
+        ):
+            has_person_check = True
+        elif ins.name == "aloadbit" and i + 1 < len(insts) and insts[i + 1].name in ("jnz", "jz"):
+            worn_branch = insts[i + 1].name
+
+    if has_parent_aload and has_person_check and worn_branch == "jnz":
+        res = "__CARRIER__"
+    elif has_parent_aload and has_person_check and worn_branch == "jz":
+        res = "__WEARER__"
+    else:
+        res = None
+    cache[fn_addr] = res
+    return res
+
+
 def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any]) -> List[str]:
     """Lift a Glulx routine instruction sequence using basic-block CFG, post-dominators, and natural loops."""
     blocks, order = build_glulx_cfg(instructions)
@@ -358,6 +412,13 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     if o_n and dst_o.kind == "stack":
                         sim_stack.append(f"__HOLDER__:{o_n}")
                     continue
+                if len(args) == 1 and dst_o.kind == "stack":
+                    c_tag = _classify_containment_helper(lifter, fn_a)
+                    if c_tag:
+                        o_n = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
+                        if o_n:
+                            sim_stack.append(f"{c_tag}:{o_n}")
+                        continue
                 read_gprops = getattr(lifter, "read_gproperty_addrs", None) or (
                     {lifter.read_gproperty_addr} if getattr(lifter, "read_gproperty_addr", None) else set()
                 )
@@ -753,6 +814,23 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         if rhs == "the player" and lhs.startswith("__HOLDER__:"):
                             held_o = lhs.split(":", 1)[1]
                             cond = f"the player {'carries' if nm == 'jeq' else 'does not carry'} {held_o}"
+                            continue
+                        matched_containment = False
+                        for c_pref, pos_v, neg_v in (
+                            ("__CARRIER__:", "carries", "does not carry"),
+                            ("__WEARER__:", "wears", "does not wear"),
+                        ):
+                            if rhs.startswith(c_pref) and lhs not in ("0", "nothing"):
+                                held_o = rhs.split(":", 1)[1]
+                                cond = f"{lhs} {pos_v if nm == 'jeq' else neg_v} {held_o}"
+                                matched_containment = True
+                                break
+                            if lhs.startswith(c_pref) and rhs not in ("0", "nothing"):
+                                held_o = lhs.split(":", 1)[1]
+                                cond = f"{rhs} {pos_v if nm == 'jeq' else neg_v} {held_o}"
+                                matched_containment = True
+                                break
+                        if matched_containment:
                             continue
                     if sym in ("<", ">") and (" of " in lhs or " of " in rhs):
                         sym = "is less than" if sym == "<" else "is greater than"
