@@ -2109,3 +2109,196 @@ Check pushing the red button:
         "warping to the vault.",
     ]:
         assert expected in r_out, f"Missing expected output {expected!r} on {fmt}:\n{r_out}"
+
+
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch9_tables_lists_indexed_text_regex_and_command_rewriting_differential(tmp_path, fmt):
+    """Batch 9: table mutations, dynamic lists, indexed text, regex matching, and command rewriting."""
+    source = """"Batch Nine Lab" by "Tester"
+
+The Lab is a room. "A gleaming laboratory."
+
+Table of Scores
+item\tpts
+"beta"\t20
+"alpha"\t10
+with 2 blank rows
+
+The bag is a list of numbers that varies. The bag is {30, 10, 20}.
+
+The label is a text that varies. The label is "alpha beta gamma".
+
+Checking scores is an action applying to nothing.
+Understand "scores" as checking scores.
+Carry out checking scores:
+\tsort the Table of Scores in pts order;
+\trepeat through the Table of Scores:
+\t\tsay "[item entry]=[pts entry].";
+\tsay line break.
+
+Pruning scores is an action applying to nothing.
+Understand "prunescore" as pruning scores.
+Carry out pruning scores:
+\tchoose row 1 in the Table of Scores;
+\tblank out the whole row;
+\tsay "Pruned.".
+
+Adding score is an action applying to nothing.
+Understand "addscore" as adding score.
+Carry out adding score:
+\tchoose a blank row in the Table of Scores;
+\tnow the item entry is "delta";
+\tnow the pts entry is 5;
+\tsay "Added.".
+
+Finding score is an action applying to nothing.
+Understand "findscore" as finding score.
+Carry out finding score:
+\tif there is a pts of 10 in the Table of Scores:
+\t\tsay "Found 10.";
+\totherwise:
+\t\tsay "No 10.".
+
+Showing bag is an action applying to nothing.
+Understand "bag" as showing bag.
+Carry out showing bag:
+\tsort the bag;
+\tsay "Count=[number of entries in the bag]: ";
+\trepeat with x running through the bag:
+\t\tsay "[x].";
+\tsay line break.
+
+Editing bag is an action applying to nothing.
+Understand "editbag" as editing bag.
+Carry out editing bag:
+\tadd 5 to the bag;
+\tremove 20 from the bag;
+\tsay "Edited.".
+
+Inspecting label is an action applying to nothing.
+Understand "inspect" as inspecting label.
+Carry out inspecting label:
+\tsay "Chars=[number of characters in the label] Words=[number of words in the label] W2=[word number 2 in the label].";
+\tsay "Up=[label in upper case] Lo=[label in lower case].".
+
+Mutating label is an action applying to nothing.
+Understand "mutate" as mutating label.
+Carry out mutating label:
+\treplace the text "beta" in the label with "omega";
+\tsay "Label=[label].".
+
+Matching label is an action applying to nothing.
+Understand "match" as matching label.
+Carry out matching label:
+\tif the label matches the text "ALPHA", case insensitively:
+\t\tsay "CI=yes.";
+\tif the label matches the text "ALPHA":
+\t\tsay "CS=yes.";
+\totherwise:
+\t\tsay "CS=no.";
+\tif the label matches the regular expression "alpha (\\w+)":
+\t\tsay "Sub1=[text matching subexpression 1].".
+
+After reading a command:
+\tif the player's command includes "please":
+\t\tcut the matched text;
+\t\tsay "(Polite) ";
+\tif the player's command matches "echo":
+\t\treplace the player's command with "look";
+\tif the player's command includes "parrot":
+\t\tsay "Heard=[the player's command].";
+\t\treject the player's command.
+"""
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_b9_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    # Structural source fidelity checks for all 5 Batch 9 elements
+    for expected_src in [
+        "list of numbers that varies",
+        "{30, 10, 20}",
+        "text that varies",
+        '"alpha beta gamma"',
+        "sort the Table of Scores in ",
+        "repeat through the Table of Scores:",
+        "choose row 1 in the Table of Scores",
+        "blank out the whole row",
+        "choose a blank row in the Table of Scores",
+        "in the Table of Scores",
+        "sort gvar_",
+        "number of entries in gvar_",
+        "running through gvar_",
+        "add 5 to gvar_",
+        "remove 20 from gvar_",
+        "number of characters in gvar_",
+        "number of words in gvar_",
+        "word number 2 in gvar_",
+        "in upper case",
+        "in lower case",
+        'replace the text "beta" in gvar_',
+        'with "omega"',
+        'matches the text "ALPHA", case insensitively',
+        r'matches the regular expression "alpha (\w+)"',
+        "text matching subexpression 1",
+        'if the player\'s command includes "please":',
+        "cut the matched text",
+        'replace the player\'s command with "look"',
+        "[the player's command]",
+        "reject the player's command",
+    ]:
+        assert expected_src in decomp, f"Missing {expected_src!r} in decompiled {fmt} source:\n{decomp}"
+
+    assert "phrase_" not in decomp, f"Unexpected fallback phrase_ stub in {fmt} source:\n{decomp}"
+    assert "fn_" not in decomp, f"Unexpected fallback fn_ stub in {fmt} source:\n{decomp}"
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_b9_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    tester = DifferentialTester(runner)
+
+    wt = Walkthrough(
+        name="batch9_full",
+        description="Exercise table mutations, dynamic lists, indexed text, regex matching, and command rewriting",
+        goal_type="exploration",
+        commands=[
+            "scores",
+            "findscore",
+            "prunescore",
+            "findscore",
+            "addscore",
+            "scores",
+            "bag",
+            "editbag",
+            "bag",
+            "inspect",
+            "match",
+            "mutate",
+            "match",
+            "please scores",
+            "echo",
+            "parrot hello",
+        ],
+    )
+    rep = tester.compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Batch 9 walkthrough mismatch on {fmt}: {rep.summary}\nDECOMP:\n{decomp}"
+
+    r_out = runner.run(recomp_story, wt.commands).raw_output.lower()
+    for expected in [
+        "found 10.",
+        "pruned.",
+        "no 10.",
+        "added.",
+        "delta",
+        "edited.",
+        "chars=16 words=3 w2=beta.",
+        "up=alpha beta gamma lo=alpha beta gamma.",
+        "ci=yes.",
+        "cs=no.",
+        "sub1=beta.",
+        "label=alpha omega gamma.",
+        "sub1=omega.",
+        "(polite)",
+        "a gleaming laboratory.",
+        "heard=parrot hello.",
+    ]:
+        assert expected in r_out, f"Missing expected output {expected!r} on {fmt}:\n{r_out}"

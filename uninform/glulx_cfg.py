@@ -546,6 +546,9 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
     route_counter = [0]
     loop_counter = [0]
     active_loop_locals: Set[int] = set()
+    list_item_locals: Dict[str, int] = {}
+    chosen_table_rows: Dict[int, Any] = {}
+    in_table_repeat = [False]
     m_called_hdr = re.search(r"\(\s*called\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)\s*\)", heading, re.I)
     called_var_name = f"the {m_called_hdr.group(1).strip()}" if m_called_hdr else None
     param_names: Dict[int, str] = {}
@@ -634,6 +637,9 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     if dst.kind == "stack":
                         sim_stack.append(f"__TBL__:{src.val}")
                         continue
+                elif src.kind == "local" and src.val in local_tables and dst.kind == "local":
+                    local_tables[dst.val] = local_tables[src.val]
+                    continue
                 elif src.kind == "local" and src.val in local_tables and dst.kind == "stack":
                     sim_stack.append(f"__TBL__:{local_tables[src.val].ram_address}")
                     continue
@@ -694,6 +700,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 snum_v = _fmt_op(inst.operands[0], sim_stack)
                 if snum_v.startswith("ram_"):
                     snum_v = "the number understood"
+                if snum_v.startswith("[") and snum_v.endswith("]"):
+                    snum_v = snum_v[1:-1]
                 stmts.append(f'say "[{format_say_var_token(snum_v)}]"')
                 continue
 
@@ -972,27 +980,268 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         elif dst_o.kind == "local":
                             local_exprs[dst_o.val] = res_s
                     continue
-                if fn_a == getattr(lifter, "table_lookup_addr", None) and len(args) >= 3:
-                    ram_tbls = getattr(lifter, "ram_to_table", {})
-                    t_arg = args[0]
-                    tbl_obj = None
-                    if t_arg.kind == "const":
-                        tbl_obj = ram_tbls.get(t_arg.val)
-                    elif t_arg.kind == "local" and t_arg.val in local_tables:
-                        tbl_obj = local_tables[t_arg.val]
-                    elif t_arg.kind == "stack" and sim_stack:
+                def _g_int(a: Any) -> Optional[int]:
+                    if isinstance(a, int):
+                        return a
+                    if getattr(a, "kind", None) == "const":
+                        return a.val
+                    if isinstance(a, str) and a.lstrip("-").isdigit():
+                        return int(a)
+                    return None
+
+                def _g_str(a: Any) -> str:
+                    if isinstance(a, str):
+                        return a
+                    return _fmt_op(a, sim_stack)
+
+                def _g_tbl(a: Any) -> Any:
+                    ram_tbls_l = getattr(lifter, "ram_to_table", {})
+                    if isinstance(a, str):
+                        if a.startswith("__TBL__:"):
+                            return ram_tbls_l.get(int(a.split(":", 1)[1]))
+                        if a.isdigit():
+                            return ram_tbls_l.get(int(a))
+                        return None
+                    k_a = getattr(a, "kind", None)
+                    if k_a == "const":
+                        return ram_tbls_l.get(a.val)
+                    if k_a == "local" and a.val in local_tables:
+                        return local_tables[a.val]
+                    if k_a == "stack" and sim_stack:
                         top_t = sim_stack.pop()
                         if isinstance(top_t, str) and top_t.startswith("__TBL__:"):
-                            tbl_obj = ram_tbls.get(int(top_t.split(":", 1)[1]))
-                    if tbl_obj and args[1].kind == "const":
+                            return ram_tbls_l.get(int(top_t.split(":", 1)[1]))
+                    return None
+
+                def _g_put(val_s: str) -> None:
+                    if dst_o.kind == "stack":
+                        sim_stack.append(val_s)
+                    elif dst_o.kind == "local" and dst_o.val not in active_loop_locals:
+                        local_exprs[dst_o.val] = val_s
+                    elif dst_o.kind == "ram":
+                        temp_ram_exprs[dst_o.val] = val_s
+
+                if fn_a == getattr(lifter, "table_lookup_addr", None) and len(args) >= 3:
+                    tbl_obj = _g_tbl(args[0])
+                    col_id_g = _g_int(args[1])
+                    mode_g = _g_int(args[3]) if len(args) >= 4 else 0
+                    if tbl_obj and col_id_g is not None:
                         from uninform.tables import get_table_col_ids
-                        col_m = get_table_col_ids(lifter.story, tbl_obj).get(args[1].val)
+                        col_m = get_table_col_ids(lifter.story, tbl_obj).get(col_id_g)
                         if col_m:
-                            res_e = f"[{col_m.name} entry]"
-                            if dst_o.kind == "stack":
-                                sim_stack.append(res_e)
-                            elif dst_o.kind == "local":
-                                local_exprs[dst_o.val] = res_e
+                            if len(args) >= 5 and mode_g == 1:
+                                v_w = _g_str(args[4])
+                                v_wi = _g_int(args[4])
+                                if col_m.col_type == "text" and v_wi is not None:
+                                    s_w = lifter.resolve_string_block(v_wi)
+                                    if s_w is not None:
+                                        v_w = f'"{_safe_str(s_w)}"'
+                                stmts.append(f"now the {col_m.name} entry is {v_w}")
+                            elif len(args) >= 4 and mode_g == 5:
+                                _g_put(f"__TBL_ENTRY_PTR__:{col_m.name}")
+                            else:
+                                _g_put(f"[{col_m.name} entry]")
+                    continue
+                if fn_a == getattr(lifter, "table_sort_addr", None) and len(args) >= 3:
+                    tbl_s = _g_tbl(args[0])
+                    col_id_s = _g_int(args[1])
+                    dir_s = _g_int(args[2]) or 1
+                    if tbl_s:
+                        from uninform.tables import get_table_col_ids
+                        col_m = get_table_col_ids(lifter.story, tbl_s).get(col_id_s) if col_id_s is not None else None
+                        if dir_s == 2:
+                            stmts.append(f"sort the {tbl_s.name} in random order")
+                        elif col_m:
+                            rev_s = "reverse " if dir_s in (-1, 0xFFFFFFFF) else ""
+                            stmts.append(f"sort the {tbl_s.name} in {rev_s}{col_m.name} order")
+                    continue
+                if fn_a == getattr(lifter, "table_rows_addr", None) and len(args) >= 1:
+                    tbl_r = _g_tbl(args[0])
+                    _g_put(f"__TABLE_ROWS__:{tbl_r.name}" if tbl_r else "number of rows")
+                    continue
+                if fn_a == getattr(lifter, "table_row_is_blank_addr", None) and len(args) >= 2:
+                    _g_put("__TABLE_ROW_IS_BLANK__")
+                    continue
+                if fn_a == getattr(lifter, "table_blank_row_addr", None) and len(args) >= 1:
+                    tbl_br = _g_tbl(args[0])
+                    if tbl_br:
+                        stmts.append(f"choose a blank row in the {tbl_br.name}")
+                        if dst_o.kind == "local":
+                            chosen_table_rows[dst_o.val] = tbl_br
+                        _g_put("__BLANK_ROW__")
+                    continue
+                if fn_a == getattr(lifter, "table_blank_out_row_addr", None) and len(args) >= 2:
+                    tbl_bo = _g_tbl(args[0])
+                    row_bo = _g_str(args[1])
+                    row_l = args[1].val if getattr(args[1], "kind", None) == "local" else None
+                    if tbl_bo and not in_table_repeat[0] and row_l not in chosen_table_rows:
+                        stmts.append(f"choose row {row_bo} in the {tbl_bo.name}")
+                    stmts.append("blank out the whole row")
+                    continue
+                if fn_a == getattr(lifter, "exists_table_lookup_corr_addr", None) and len(args) >= 4:
+                    tbl_ex = _g_tbl(args[0])
+                    c1_id = _g_int(args[1])
+                    c2_id = _g_int(args[2])
+                    val_ex = _g_str(args[3])
+                    val_ex_i = _g_int(args[3])
+                    if tbl_ex and c1_id is not None and c2_id is not None:
+                        from uninform.tables import get_table_col_ids
+                        cmap = get_table_col_ids(lifter.story, tbl_ex)
+                        c1_m, c2_m = cmap.get(c1_id), cmap.get(c2_id)
+                        if c1_m and c2_m:
+                            if c2_m.col_type == "text" and val_ex_i is not None:
+                                s_ex = lifter.resolve_string_block(val_ex_i)
+                                if s_ex is not None:
+                                    val_ex = f'"{_safe_str(s_ex)}"'
+                            art1 = "an" if c1_m.name[0].lower() in "aeiou" else "a"
+                            if c1_m.name == c2_m.name:
+                                _g_put(f"__BOOL__:there is {art1} {c1_m.name} of {val_ex} in the {tbl_ex.name}")
+                            else:
+                                art2 = "an" if c2_m.name[0].lower() in "aeiou" else "a"
+                                _g_put(f"__BOOL__:there is {art1} {c1_m.name} corresponding to {art2} {c2_m.name} of {val_ex} in the {tbl_ex.name}")
+                    continue
+                if fn_a == getattr(lifter, "blk_value_copy_addr", None) and len(args) >= 2:
+                    dst_c = _g_str(args[0])
+                    src_ci = _g_int(args[1])
+                    src_c = None
+                    if src_ci is not None:
+                        s_bc = lifter.resolve_string_block(src_ci)
+                        if s_bc is not None:
+                            src_c = f'"{_safe_str(s_bc)}"'
+                    if src_c is None:
+                        src_c = _g_str(args[1])
+                    if dst_c.startswith("__TBL_ENTRY_PTR__:"):
+                        stmts.append(f"now the {dst_c.split(':', 1)[1]} entry is {src_c}")
+                    elif dst_c:
+                        stmts.append(f"now {dst_c} is {src_c}")
+                    continue
+                if fn_a == getattr(lifter, "list_sort_addr", None) and len(args) >= 2:
+                    lst_s = _g_str(args[0])
+                    dir_l = _g_int(args[1]) or 1
+                    if lst_s:
+                        if dir_l == 2:
+                            stmts.append(f"sort {lst_s} in random order")
+                        elif dir_l in (-1, 0xFFFFFFFF):
+                            stmts.append(f"sort {lst_s} in reverse order")
+                        else:
+                            stmts.append(f"sort {lst_s}")
+                    continue
+                if fn_a == getattr(lifter, "list_insert_addr", None) and len(args) >= 2:
+                    lst_i = _g_str(args[0])
+                    val_i = _g_str(args[1])
+                    val_ii = _g_int(args[1])
+                    if val_ii is not None:
+                        s_li = lifter.resolve_string_block(val_ii)
+                        if s_li is not None:
+                            val_i = f'"{_safe_str(s_li)}"'
+                    is_at = (_g_int(args[2]) or 0) if len(args) > 2 else 0
+                    pos_i = (_g_int(args[3]) or 0) if len(args) > 3 else 0
+                    is_abs = (_g_int(args[4]) or 0) if len(args) > 4 else 0
+                    if lst_i:
+                        if is_at:
+                            stmts.append(f"add {val_i} at entry {pos_i} in {lst_i}")
+                        elif is_abs:
+                            stmts.append(f"add {val_i} to {lst_i}, if absent")
+                        else:
+                            stmts.append(f"add {val_i} to {lst_i}")
+                    continue
+                if fn_a == getattr(lifter, "list_remove_value_addr", None) and len(args) >= 2:
+                    lst_r = _g_str(args[0])
+                    val_r = _g_str(args[1])
+                    val_ri = _g_int(args[1])
+                    if val_ri is not None:
+                        s_lr = lifter.resolve_string_block(val_ri)
+                        if s_lr is not None:
+                            val_r = f'"{_safe_str(s_lr)}"'
+                    is_pres = (_g_int(args[2]) or 0) if len(args) > 2 else 0
+                    if lst_r:
+                        stmts.append(f"remove {val_r} from {lst_r}, if present" if is_pres else f"remove {val_r} from {lst_r}")
+                    continue
+                if fn_a == getattr(lifter, "list_get_length_addr", None) and len(args) >= 1:
+                    lst_l = _g_str(args[0])
+                    if lst_l:
+                        _g_put(f"number of entries in {lst_l}")
+                    continue
+                if fn_a == getattr(lifter, "list_get_item_addr", None) and len(args) >= 2:
+                    lst_gi = _g_str(args[0])
+                    idx_gi = _g_str(args[1])
+                    if lst_gi:
+                        if dst_o.kind == "local" and dst_o.val not in active_loop_locals:
+                            list_item_locals[lst_gi] = dst_o.val
+                        _g_put(f"entry {idx_gi} in {lst_gi}")
+                    continue
+                if fn_a == getattr(lifter, "text_blob_access_addr", None) and len(args) >= 2:
+                    txt_ba = _g_str(args[0])
+                    bt = _g_int(args[1]) or 1
+                    _blob_names = {1: "characters", 2: "words", 3: "punctuated words", 4: "unpunctuated words", 5: "lines", 6: "paragraphs"}
+                    if txt_ba:
+                        _g_put(f"number of {_blob_names.get(bt, 'characters')} in {txt_ba}")
+                    continue
+                if fn_a == getattr(lifter, "text_get_blob_addr", None) and len(args) >= 4:
+                    _g_str(args[0])
+                    txt_gb = _g_str(args[1])
+                    idx_gb = _g_str(args[2])
+                    bt = _g_int(args[3]) or 2
+                    _blob_sg = {1: "character", 2: "word", 3: "punctuated word", 4: "unpunctuated word", 5: "line", 6: "paragraph"}
+                    if txt_gb:
+                        _g_put(f"{_blob_sg.get(bt, 'word')} number {idx_gb} in {txt_gb}")
+                    continue
+                if fn_a == getattr(lifter, "text_to_case_addr", None) and len(args) >= 3:
+                    _g_str(args[0])
+                    txt_tc = _g_str(args[1])
+                    cf = _g_int(args[2]) or 0
+                    _case_nm = {0: "in lower case", 1: "in upper case", 2: "in title case", 3: "in sentence case"}
+                    if txt_tc:
+                        _g_put(f"{txt_tc} {_case_nm.get(cf, 'in lower case')}")
+                    continue
+                if fn_a == getattr(lifter, "text_replace_re_addr", None) and len(args) >= 4:
+                    ftx_t = _g_int(args[0]) or 1
+                    txt_re = _g_str(args[1])
+                    f_i = _g_int(args[2])
+                    f_s = lifter.resolve_string_block(f_i) if f_i is not None else None
+                    r_i = _g_int(args[3])
+                    ci_f = (_g_int(args[4]) or 0) if len(args) > 4 else 0
+                    if txt_re and f_s is not None:
+                        kind_kw = "regular expression" if ftx_t == 7 else "text"
+                        ci_sfx = ", case insensitively" if ci_f else ""
+                        if r_i == 0:
+                            _g_put(f'__BOOL__:{txt_re} matches the {kind_kw} "{_safe_str(f_s)}"{ci_sfx}')
+                        elif r_i is not None:
+                            r_s = lifter.resolve_string_block(r_i)
+                            if r_s is not None:
+                                stmts.append(f'replace the {kind_kw} "{_safe_str(f_s)}" in {txt_re} with "{_safe_str(r_s)}"{ci_sfx}')
+                                if dst_o.mode != 0:
+                                    _g_put("1")
+                    continue
+                if fn_a == getattr(lifter, "text_re_get_match_var_addr", None) and len(args) >= 1:
+                    vn_m = _g_int(args[0]) or 0
+                    _g_put("text matching regular expression" if vn_m == 0 else f"text matching subexpression {vn_m}")
+                    continue
+                if fn_a == getattr(lifter, "snippet_includes_addr", None) and len(args) >= 2:
+                    cg_a = _g_int(args[0])
+                    if dst_o.kind == "ram":
+                        lifter.matched_text_ram = dst_o.val
+                    cg_w = _extract_consult_grammar_words_glulx(lifter, cg_a) if cg_a is not None else None
+                    if cg_w:
+                        _g_put(f"__BOOL__:the player's command includes \"{cg_w}\"")
+                    continue
+                if fn_a == getattr(lifter, "snippet_matches_addr", None) and len(args) >= 2:
+                    cg_a = _g_int(args[1])
+                    cg_w = _extract_consult_grammar_words_glulx(lifter, cg_a) if cg_a is not None else None
+                    if cg_w:
+                        _g_put(f"__BOOL__:the player's command matches \"{cg_w}\"")
+                    continue
+                if fn_a == getattr(lifter, "splice_snippet_addr", None) and len(args) >= 2:
+                    pc_r = getattr(lifter, "players_command_ram", None)
+                    is_pc = (pc_r is not None and getattr(args[0], "kind", None) == "ram" and args[0].val == pc_r)
+                    r_i = _g_int(args[1])
+                    if r_i == 0:
+                        stmts.append("cut the player's command" if is_pc else "cut the matched text")
+                    elif r_i is not None:
+                        r_sp = lifter.resolve_string_block(r_i)
+                        if r_sp is not None:
+                            tgt_sp = "the player's command" if is_pc else "the matched text"
+                            stmts.append(f'replace {tgt_sp} with "{_safe_str(r_sp)}"')
                     continue
                 if fn_a == getattr(lifter, "of_class_addr", None) and len(args) >= 2 and args[1].kind == "const" and args[1].val in getattr(lifter.story, "objects_by_addr", {}):
                     cls_obj = lifter.story.objects_by_addr[args[1].val]
@@ -1065,7 +1314,14 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     if txt_v:
                         if txt_v.startswith('"') and txt_v.endswith('"'):
                             stmts.append(f"say {txt_v}")
-                        elif txt_v in getattr(lifter, "table_to_var", {}).values() or txt_v in getattr(lifter, "ram_to_var", {}).values() or txt_v.startswith(("gvar_", "local_")):
+                        elif txt_v.startswith("[") and txt_v.endswith("]"):
+                            stmts.append(f'say "{txt_v}"')
+                        elif (
+                            txt_v in getattr(lifter, "table_to_var", {}).values()
+                            or txt_v in getattr(lifter, "ram_to_var", {}).values()
+                            or txt_v.startswith(("gvar_", "local_", "word number ", "character number ", "text matching ", "number of "))
+                            or txt_v.endswith((" in upper case", " in lower case", " in title case", " in sentence case", " entry"))
+                        ):
                             stmts.append(f'say "[{txt_v}]"')
                         else:
                             stmts.append(f'say "{txt_v}"')
@@ -1081,9 +1337,17 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     elif dst_o.kind == "ram":
                         temp_ram_exprs[dst_o.val] = p_val
                     continue
-                # PrintSnippet(parsed_number) -> say "[the topic understood]"
+                # PrintSnippet(arg) -> players_command / matched_text / topic understood
                 if len(args) == 1 and dst_o.mode == 0 and _is_print_snippet_glulx(lifter, fn_a):
-                    stmts.append('say "[the topic understood]"')
+                    pc_r = getattr(lifter, "players_command_ram", None)
+                    mt_r = getattr(lifter, "matched_text_ram", None)
+                    a0_p = args[0]
+                    if pc_r is not None and getattr(a0_p, "kind", None) == "ram" and a0_p.val == pc_r:
+                        stmts.append('say "[the player\'s command]"')
+                    elif mt_r is not None and getattr(a0_p, "kind", None) == "ram" and a0_p.val == mt_r:
+                        stmts.append('say "[the matched text]"')
+                    else:
+                        stmts.append('say "[the topic understood]"')
                     continue
                 # SnippetMatches(players_command, Consult_Grammar_*) inside After reading a command
                 if "after reading a command" in heading.lower() and len(args) >= 2 and getattr(args[1], "kind", None) == "const":
@@ -1529,14 +1793,39 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         for ik in blocks[ln_a].insts
                     )
                     if has_inc_lv:
-                        a_init = local_exprs.get(lv, "1")
-                        b_end = str(last_hg.operands[1].val) if last_hg.operands[1].kind == "const" else _fmt_op(last_hg.operands[1], [])
-                        loop_counter[0] += 1
-                        v_nm = f"n_{loop_counter[0]}"
-                        bound_loc_g = lv
-                        local_exprs[lv] = v_nm
-                        active_loop_locals.add(lv)
-                        counted_hdr_g = f"repeat with {v_nm} running from {a_init} to {b_end}:"
+                        tbl_loop_obj_g = None
+                        list_loop_var_g = None
+                        for ih_g in hblk.insts[:-1]:
+                            if ih_g.name in ("callfi", "call") and ih_g.operands and ih_g.operands[0].kind == "const":
+                                if getattr(lifter, "table_rows_addr", None) and ih_g.operands[0].val == lifter.table_rows_addr and len(ih_g.operands) >= 2:
+                                    op_t = ih_g.operands[1]
+                                    if op_t.kind == "const":
+                                        tbl_loop_obj_g = getattr(lifter, "ram_to_table", {}).get(op_t.val)
+                                    elif op_t.kind == "local" and op_t.val in local_tables:
+                                        tbl_loop_obj_g = local_tables[op_t.val]
+                                elif getattr(lifter, "list_get_length_addr", None) and ih_g.operands[0].val == lifter.list_get_length_addr and len(ih_g.operands) >= 2:
+                                    list_loop_var_g = _fmt_op(ih_g.operands[1], [])
+                        if tbl_loop_obj_g is not None:
+                            counted_hdr_g = f"repeat through the {tbl_loop_obj_g.name}:"
+                            in_table_repeat[0] = True
+                        elif list_loop_var_g is not None:
+                            loop_counter[0] += 1
+                            v_nm = f"n_{loop_counter[0]}"
+                            item_lv = list_item_locals.get(list_loop_var_g)
+                            if item_lv is not None:
+                                bound_loc_g = item_lv
+                                local_exprs[item_lv] = v_nm
+                                active_loop_locals.add(item_lv)
+                            counted_hdr_g = f"repeat with {v_nm} running through {list_loop_var_g}:"
+                        else:
+                            a_init = local_exprs.get(lv, "1")
+                            b_end = str(last_hg.operands[1].val) if last_hg.operands[1].kind == "const" else _fmt_op(last_hg.operands[1], [])
+                            loop_counter[0] += 1
+                            v_nm = f"n_{loop_counter[0]}"
+                            bound_loc_g = lv
+                            local_exprs[lv] = v_nm
+                            active_loop_locals.add(lv)
+                            counted_hdr_g = f"repeat with {v_nm} running from {a_init} to {b_end}:"
                 elif (
                     last_hg is not None
                     and last_hg.name == "jz"
@@ -1561,6 +1850,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 if bound_loc_g is not None:
                     active_loop_locals.discard(bound_loc_g)
                     local_exprs.pop(bound_loc_g, None)
+                in_table_repeat[0] = False
 
                 if blines:
                     if counted_hdr_g:
@@ -1632,7 +1922,9 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 visited.update(saved_vis)
                 f_lines = _lift_region(f_blk, merge if merge is not None else stop, depth + 1) if f_blk not in (None, merge, stop) else []
                 visited.update(visited_after_t)
-                if cond and (t_lines or f_lines):
+                if cond and "__TABLE_ROW_IS_BLANK__" in cond:
+                    out.extend(t_lines if t_lines else f_lines)
+                elif cond and (t_lines or f_lines):
                     if t_lines and f_lines:
                         out.append(f"if {cond}:")
                         out.extend("\t" + l for l in t_lines)

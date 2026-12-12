@@ -941,6 +941,9 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
     route_counter = [0]
     loop_counter = [0]
     active_loop_locals: Set[int] = set()
+    list_item_locals: Dict[str, int] = {}
+    chosen_table_rows: Dict[int, Any] = {}
+    in_table_repeat = [False]
 
     def _res_val(op: Any, stack: List[str]) -> Optional[str]:
         if isinstance(op, tuple) and op[0] == "var":
@@ -977,6 +980,18 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     return f'"{_safe_i7_str(s_val)}"'
                 return str(op - 65536)
             return str(op)
+        return None
+
+    def _resolve_tbl_arg(t_arg: Any, cur_stack: Optional[List[str]] = None) -> Any:
+        ram_map = getattr(lifter, "ram_to_table", {})
+        if isinstance(t_arg, int) and t_arg in ram_map:
+            return ram_map[t_arg]
+        if t_arg == ("var", 0) and cur_stack is not None:
+            s_t = cur_stack.pop() if cur_stack else ""
+            if s_t.startswith("__TBL__:"):
+                return ram_map.get(int(s_t.split(":", 1)[1]))
+        if isinstance(t_arg, tuple) and t_arg[0] == "var" and t_arg[1] in local_tables:
+            return local_tables[t_arg[1]]
         return None
 
     def _lift_block_insts(blk: BasicBlock, init_stack: Optional[List[str]] = None) -> Tuple[List[str], Optional[str], List[str]]:
@@ -1108,6 +1123,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
 
             if op == "print_num" and zi.ops:
                 v_s = str(zi.ops[0]) if isinstance(zi.ops[0], int) else (_res_val(zi.ops[0], stack) or str(zi.ops[0]))
+                if v_s.startswith("[") and v_s.endswith("]"):
+                    v_s = v_s[1:-1]
                 stmts.append(f'say "[{format_say_var_token(v_s)}]"')
                 continue
 
@@ -1245,7 +1262,14 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     if txt_arg:
                         if txt_arg.startswith('"') and txt_arg.endswith('"'):
                             stmts.append(f"say {txt_arg}")
-                        elif txt_arg in getattr(lifter, "gv_slot_names", {}).values() or txt_arg.startswith(("gvar_", "local_", "global_")) or (lifter.model and any(v[0] == txt_arg for v in getattr(lifter.model, "variables", []))):
+                        elif txt_arg.startswith("[") and txt_arg.endswith("]"):
+                            stmts.append(f'say "{txt_arg}"')
+                        elif (
+                            txt_arg in getattr(lifter, "gv_slot_names", {}).values()
+                            or txt_arg.startswith(("gvar_", "local_", "global_", "word number ", "character number ", "text matching ", "number of "))
+                            or txt_arg.endswith((" in upper case", " in lower case", " in title case", " in sentence case", " entry"))
+                            or (lifter.model and any(v[0] == txt_arg for v in getattr(lifter.model, "variables", [])))
+                        ):
                             stmts.append(f'say "[{txt_arg}]"')
                         else:
                             stmts.append(f'say "{txt_arg}"')
@@ -1292,7 +1316,14 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
                     stmts.append(f"place {sc_o} in scope")
                 elif _is_print_snippet_z(lifter, fn):
-                    stmts.append('say "[the topic understood]"')
+                    pc_v = getattr(lifter, "players_command_var", None)
+                    mt_v = getattr(lifter, "matched_text_var", None)
+                    if pc_v is not None and zi.ops[1] == ("var", pc_v):
+                        stmts.append('say "[the player\'s command]"')
+                    elif mt_v is not None and zi.ops[1] == ("var", mt_v):
+                        stmts.append('say "[the matched text]"')
+                    else:
+                        stmts.append('say "[the topic understood]"')
                 elif getattr(lifter, "print_time_of_day_fn", None) and fn == lifter.print_time_of_day_fn:
                     t_arg = _res_val(zi.ops[1], stack) or "the time of day"
                     stmts.append(f'say "[{format_say_var_token(t_arg)}]"')
@@ -1428,6 +1459,108 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     a2 = _res_val(zi.ops[2], stack)
                     if a1 and a2:
                         stmts.append(f"now {a1} does not {lifter.rel_deassert_fns[fn]} {a2}")
+                elif getattr(lifter, "table_sort_fn", None) and fn == lifter.table_sort_fn and len(zi.ops) >= 4:
+                    tbl_s = _resolve_tbl_arg(zi.ops[1], stack)
+                    if tbl_s:
+                        from uninform.tables import get_table_col_ids
+                        col_m = get_table_col_ids(lifter.story, tbl_s).get(zi.ops[2]) if isinstance(zi.ops[2], int) else None
+                        dir_v = zi.ops[3] if isinstance(zi.ops[3], int) else 1
+                        if dir_v == 2:
+                            stmts.append(f"sort the {tbl_s.name} in random order")
+                        elif col_m:
+                            rev_s = "reverse " if dir_v in (-1, 0xFFFF) else ""
+                            stmts.append(f"sort the {tbl_s.name} in {rev_s}{col_m.name} order")
+                elif getattr(lifter, "table_blank_out_row_fn", None) and fn == lifter.table_blank_out_row_fn and len(zi.ops) >= 3:
+                    tbl_b = _resolve_tbl_arg(zi.ops[1], stack)
+                    row_b = str(zi.ops[2]) if isinstance(zi.ops[2], int) else (_res_val(zi.ops[2], stack) or "1")
+                    row_lnum = zi.ops[2][1] if (isinstance(zi.ops[2], tuple) and zi.ops[2][0] == "var") else None
+                    if tbl_b and not in_table_repeat[0] and row_lnum not in chosen_table_rows:
+                        stmts.append(f"choose row {row_b} in the {tbl_b.name}")
+                    stmts.append("blank out the whole row")
+                elif getattr(lifter, "table_lookup_fn", None) and fn == lifter.table_lookup_fn and len(zi.ops) >= 6 and zi.ops[4] == 1:
+                    tbl_w = _resolve_tbl_arg(zi.ops[1], stack)
+                    val_w = str(zi.ops[5]) if isinstance(zi.ops[5], int) else (_res_val(zi.ops[5], stack) or str(zi.ops[5]))
+                    if tbl_w and isinstance(zi.ops[2], int):
+                        from uninform.tables import get_table_col_ids
+                        col_m = get_table_col_ids(lifter.story, tbl_w).get(zi.ops[2])
+                        if col_m:
+                            if col_m.col_type == "text" and isinstance(zi.ops[5], int):
+                                s_w = lifter.resolve_string_block(zi.ops[5])
+                                if s_w is not None:
+                                    val_w = f'"{_safe_i7_str(s_w)}"'
+                            stmts.append(f"now the {col_m.name} entry is {val_w}")
+                elif getattr(lifter, "blk_value_copy_fn", None) and fn == lifter.blk_value_copy_fn and len(zi.ops) >= 3:
+                    dst_c = _res_val(zi.ops[1], stack)
+                    src_c = None
+                    if isinstance(zi.ops[2], int):
+                        s_bc = lifter.resolve_string_block(zi.ops[2])
+                        if s_bc is not None:
+                            src_c = f'"{_safe_i7_str(s_bc)}"'
+                    if src_c is None:
+                        src_c = _res_val(zi.ops[2], stack) or str(zi.ops[2])
+                    if dst_c and dst_c.startswith("__TBL_ENTRY_PTR__:"):
+                        stmts.append(f"now the {dst_c.split(':', 1)[1]} entry is {src_c}")
+                    elif dst_c:
+                        stmts.append(f"now {dst_c} is {src_c}")
+                elif getattr(lifter, "list_sort_fn", None) and fn == lifter.list_sort_fn and len(zi.ops) >= 3:
+                    lst_s = _res_val(zi.ops[1], stack)
+                    dir_l = zi.ops[2] if isinstance(zi.ops[2], int) else 1
+                    if lst_s:
+                        if dir_l == 2:
+                            stmts.append(f"sort {lst_s} in random order")
+                        elif dir_l in (-1, 0xFFFF):
+                            stmts.append(f"sort {lst_s} in reverse order")
+                        else:
+                            stmts.append(f"sort {lst_s}")
+                elif getattr(lifter, "list_insert_fn", None) and fn == lifter.list_insert_fn and len(zi.ops) >= 3:
+                    lst_i = _res_val(zi.ops[1], stack)
+                    val_i = str(zi.ops[2]) if isinstance(zi.ops[2], int) else (_res_val(zi.ops[2], stack) or str(zi.ops[2]))
+                    if isinstance(zi.ops[2], int):
+                        s_li = lifter.resolve_string_block(zi.ops[2])
+                        if s_li is not None:
+                            val_i = f'"{_safe_i7_str(s_li)}"'
+                    is_at = zi.ops[3] if len(zi.ops) > 3 and isinstance(zi.ops[3], int) else 0
+                    pos_i = zi.ops[4] if len(zi.ops) > 4 and isinstance(zi.ops[4], int) else 0
+                    is_abs = zi.ops[5] if len(zi.ops) > 5 and isinstance(zi.ops[5], int) else 0
+                    if lst_i:
+                        if is_at:
+                            stmts.append(f"add {val_i} at entry {pos_i} in {lst_i}")
+                        elif is_abs:
+                            stmts.append(f"add {val_i} to {lst_i}, if absent")
+                        else:
+                            stmts.append(f"add {val_i} to {lst_i}")
+                elif getattr(lifter, "list_remove_value_fn", None) and fn == lifter.list_remove_value_fn and len(zi.ops) >= 3:
+                    lst_r = _res_val(zi.ops[1], stack)
+                    val_r = str(zi.ops[2]) if isinstance(zi.ops[2], int) else (_res_val(zi.ops[2], stack) or str(zi.ops[2]))
+                    if isinstance(zi.ops[2], int):
+                        s_lr = lifter.resolve_string_block(zi.ops[2])
+                        if s_lr is not None:
+                            val_r = f'"{_safe_i7_str(s_lr)}"'
+                    is_pres = zi.ops[3] if len(zi.ops) > 3 and isinstance(zi.ops[3], int) else 0
+                    if lst_r:
+                        stmts.append(f"remove {val_r} from {lst_r}, if present" if is_pres else f"remove {val_r} from {lst_r}")
+                elif getattr(lifter, "text_replace_re_fn", None) and fn == lifter.text_replace_re_fn and len(zi.ops) >= 5:
+                    ftx_t = zi.ops[1] if isinstance(zi.ops[1], int) else 1
+                    txt_v = _res_val(zi.ops[2], stack)
+                    f_s = lifter.resolve_string_block(zi.ops[3]) if isinstance(zi.ops[3], int) else None
+                    r_s = lifter.resolve_string_block(zi.ops[4]) if (isinstance(zi.ops[4], int) and zi.ops[4] != 0) else None
+                    ci_f = zi.ops[5] if len(zi.ops) > 5 and isinstance(zi.ops[5], int) else 0
+                    if txt_v and f_s is not None and r_s is not None:
+                        kind_kw = "regular expression" if ftx_t == 7 else "text"
+                        ci_sfx = ", case insensitively" if ci_f else ""
+                        stmts.append(f'replace the {kind_kw} "{_safe_i7_str(f_s)}" in {txt_v} with "{_safe_i7_str(r_s)}"{ci_sfx}')
+                elif getattr(lifter, "splice_snippet_fn", None) and fn == lifter.splice_snippet_fn and len(zi.ops) >= 3:
+                    pc_v = getattr(lifter, "players_command_var", None)
+                    snip_op = zi.ops[1]
+                    repl_op = zi.ops[2]
+                    is_pc = (pc_v is not None and snip_op == ("var", pc_v))
+                    if repl_op == 0:
+                        stmts.append("cut the player's command" if is_pc else "cut the matched text")
+                    elif isinstance(repl_op, int):
+                        r_sp = lifter.resolve_string_block(repl_op)
+                        if r_sp is not None:
+                            tgt_sp = "the player's command" if is_pc else "the matched text"
+                            stmts.append(f'replace {tgt_sp} with "{_safe_i7_str(r_sp)}"')
                 elif lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     arg_strs = [_res_val(a, stack) or ("0" if isinstance(a, tuple) else str(a)) for a in zi.ops[1:]]
                     if not any("__" in a_s for a_s in arg_strs):
@@ -1451,18 +1584,6 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     if store_t not in reserved:
                         local_exprs[store_t] = val_s
 
-            def _resolve_tbl_arg(t_arg: Any) -> Any:
-                ram_map = getattr(lifter, "ram_to_table", {})
-                if isinstance(t_arg, int) and t_arg in ram_map:
-                    return ram_map[t_arg]
-                if t_arg == ("var", 0):
-                    s_t = stack.pop() if stack else ""
-                    if s_t.startswith("__TBL__:"):
-                        return ram_map.get(int(s_t.split(":", 1)[1]))
-                if isinstance(t_arg, tuple) and t_arg[0] == "var" and t_arg[1] in local_tables:
-                    return local_tables[t_arg[1]]
-                return None
-
             def _handle_value_call(fn: int, c_args: List[Any], store_t: Optional[int]) -> None:
                 if not c_args:
                     return
@@ -1475,7 +1596,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     if o_n:
                         _store_val(store_t, f"{o_n} is {lifter.test_attr_setters[fn]}")
                 elif getattr(lifter, "table_row_corr_fn", None) and fn == lifter.table_row_corr_fn and len(c_args) >= 3:
-                    tbl_obj = _resolve_tbl_arg(c_args[0])
+                    tbl_obj = _resolve_tbl_arg(c_args[0], stack)
                     val_s = _res_val(c_args[2], stack) or "the topic understood"
                     if tbl_obj:
                         from uninform.tables import get_table_col_ids
@@ -1484,17 +1605,120 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         ctype = col_m.col_type if col_m else "topic"
                         _store_val(store_t, f"__TBL_LISTED__:{tbl_obj.name}:{ctype}:{val_s}")
                 elif getattr(lifter, "table_lookup_fn", None) and fn == lifter.table_lookup_fn and len(c_args) >= 3:
-                    tbl_obj = _resolve_tbl_arg(c_args[0])
+                    tbl_obj = _resolve_tbl_arg(c_args[0], stack)
                     col_s = str(c_args[1]) if isinstance(c_args[1], int) else (_res_val(c_args[1], stack) or str(c_args[1]))
                     row_s = str(c_args[2]) if isinstance(c_args[2], int) else (_res_val(c_args[2], stack) or str(c_args[2]))
                     if tbl_obj and isinstance(c_args[1], int):
                         from uninform.tables import get_table_col_ids
                         col_m = get_table_col_ids(lifter.story, tbl_obj).get(c_args[1])
                         if col_m:
+                            if len(c_args) >= 4 and c_args[3] == 5:
+                                _store_val(store_t, f"__TBL_ENTRY_PTR__:{col_m.name}")
+                                return
                             _store_val(store_t, f"[{col_m.name} entry]")
                             return
                     t_name = tbl_obj.name if tbl_obj else (f"Table_{c_args[0]:x}" if isinstance(c_args[0], int) else "the table")
                     _store_val(store_t, f"entry {col_s} of row {row_s} of {t_name}")
+                elif getattr(lifter, "table_rows_fn", None) and fn == lifter.table_rows_fn and len(c_args) >= 1:
+                    tbl_r = _resolve_tbl_arg(c_args[0], stack)
+                    if tbl_r:
+                        _store_val(store_t, f"__TABLE_ROWS__:{tbl_r.name}")
+                    else:
+                        _store_val(store_t, "number of rows")
+                elif getattr(lifter, "table_row_is_blank_fn", None) and fn == lifter.table_row_is_blank_fn and len(c_args) >= 2:
+                    _store_val(store_t, "__TABLE_ROW_IS_BLANK__")
+                elif getattr(lifter, "table_blank_row_fn", None) and fn == lifter.table_blank_row_fn and len(c_args) >= 1:
+                    tbl_br = _resolve_tbl_arg(c_args[0], stack)
+                    if tbl_br:
+                        stmts.append(f"choose a blank row in the {tbl_br.name}")
+                        if store_t is not None and 1 <= store_t <= 15:
+                            chosen_table_rows[store_t] = tbl_br
+                        _store_val(store_t, "__BLANK_ROW__")
+                elif getattr(lifter, "exists_table_lookup_corr_fn", None) and fn == lifter.exists_table_lookup_corr_fn and len(c_args) >= 4:
+                    tbl_ex = _resolve_tbl_arg(c_args[0], stack)
+                    val_ex = str(c_args[3]) if isinstance(c_args[3], int) else (_res_val(c_args[3], stack) or str(c_args[3]))
+                    if tbl_ex and isinstance(c_args[1], int) and isinstance(c_args[2], int):
+                        from uninform.tables import get_table_col_ids
+                        cmap = get_table_col_ids(lifter.story, tbl_ex)
+                        c1_m = cmap.get(c_args[1])
+                        c2_m = cmap.get(c_args[2])
+                        if c1_m and c2_m:
+                            if c2_m.col_type == "text" and isinstance(c_args[3], int):
+                                s_ex = lifter.resolve_string_block(c_args[3])
+                                if s_ex is not None:
+                                    val_ex = f'"{_safe_i7_str(s_ex)}"'
+                            art1 = "an" if c1_m.name[0].lower() in "aeiou" else "a"
+                            if c1_m.name == c2_m.name:
+                                _store_val(store_t, f"__BOOL__:there is {art1} {c1_m.name} of {val_ex} in the {tbl_ex.name}")
+                            else:
+                                art2 = "an" if c2_m.name[0].lower() in "aeiou" else "a"
+                                _store_val(store_t, f"__BOOL__:there is {art1} {c1_m.name} corresponding to {art2} {c2_m.name} of {val_ex} in the {tbl_ex.name}")
+                elif getattr(lifter, "list_get_length_fn", None) and fn == lifter.list_get_length_fn and len(c_args) >= 1:
+                    lst_l = _res_val(c_args[0], stack)
+                    if lst_l:
+                        _store_val(store_t, f"number of entries in {lst_l}")
+                elif getattr(lifter, "list_get_item_fn", None) and fn == lifter.list_get_item_fn and len(c_args) >= 2:
+                    lst_gi = _res_val(c_args[0], stack)
+                    idx_gi = str(c_args[1]) if isinstance(c_args[1], int) else (_res_val(c_args[1], stack) or "1")
+                    if lst_gi:
+                        if store_t is not None and 1 <= store_t <= 15 and store_t not in active_loop_locals:
+                            list_item_locals[lst_gi] = store_t
+                            _store_val(store_t, f"entry {idx_gi} in {lst_gi}")
+                        elif store_t == 0:
+                            _store_val(store_t, f"entry {idx_gi} in {lst_gi}")
+                elif getattr(lifter, "text_blob_access_fn", None) and fn == lifter.text_blob_access_fn and len(c_args) >= 2:
+                    txt_ba = _res_val(c_args[0], stack)
+                    bt = c_args[1] if isinstance(c_args[1], int) else 1
+                    _blob_names = {1: "characters", 2: "words", 3: "punctuated words", 4: "unpunctuated words", 5: "lines", 6: "paragraphs"}
+                    if txt_ba:
+                        _store_val(store_t, f"number of {_blob_names.get(bt, 'characters')} in {txt_ba}")
+                elif getattr(lifter, "text_get_blob_fn", None) and fn == lifter.text_get_blob_fn and len(c_args) >= 4:
+                    _res_val(c_args[0], stack)
+                    txt_gb = _res_val(c_args[1], stack)
+                    idx_gb = str(c_args[2]) if isinstance(c_args[2], int) else (_res_val(c_args[2], stack) or "1")
+                    bt = c_args[3] if isinstance(c_args[3], int) else 2
+                    _blob_sg = {1: "character", 2: "word", 3: "punctuated word", 4: "unpunctuated word", 5: "line", 6: "paragraph"}
+                    if txt_gb:
+                        _store_val(store_t, f"{_blob_sg.get(bt, 'word')} number {idx_gb} in {txt_gb}")
+                elif getattr(lifter, "text_to_case_fn", None) and fn == lifter.text_to_case_fn and len(c_args) >= 3:
+                    _res_val(c_args[0], stack)
+                    txt_tc = _res_val(c_args[1], stack)
+                    cf = c_args[2] if isinstance(c_args[2], int) else 0
+                    _case_nm = {0: "in lower case", 1: "in upper case", 2: "in title case", 3: "in sentence case"}
+                    if txt_tc:
+                        _store_val(store_t, f"{txt_tc} {_case_nm.get(cf, 'in lower case')}")
+                elif getattr(lifter, "text_replace_re_fn", None) and fn == lifter.text_replace_re_fn and len(c_args) >= 4:
+                    ftx_t = c_args[0] if isinstance(c_args[0], int) else 1
+                    txt_re = _res_val(c_args[1], stack)
+                    f_s = lifter.resolve_string_block(c_args[2]) if isinstance(c_args[2], int) else None
+                    r_arg = c_args[3]
+                    ci_f = c_args[4] if len(c_args) > 4 and isinstance(c_args[4], int) else 0
+                    if txt_re and f_s is not None:
+                        kind_kw = "regular expression" if ftx_t == 7 else "text"
+                        ci_sfx = ", case insensitively" if ci_f else ""
+                        if r_arg == 0:
+                            _store_val(store_t, f'__BOOL__:{txt_re} matches the {kind_kw} "{_safe_i7_str(f_s)}"{ci_sfx}')
+                        elif isinstance(r_arg, int):
+                            r_s = lifter.resolve_string_block(r_arg)
+                            if r_s is not None:
+                                stmts.append(f'replace the {kind_kw} "{_safe_i7_str(f_s)}" in {txt_re} with "{_safe_i7_str(r_s)}"{ci_sfx}')
+                                _store_val(store_t, "1")
+                elif getattr(lifter, "text_re_get_match_var_fn", None) and fn == lifter.text_re_get_match_var_fn and len(c_args) >= 1:
+                    vn_m = c_args[0] if isinstance(c_args[0], int) else 0
+                    if vn_m == 0:
+                        _store_val(store_t, "text matching regular expression")
+                    else:
+                        _store_val(store_t, f"text matching subexpression {vn_m}")
+                elif getattr(lifter, "snippet_includes_fn", None) and fn == lifter.snippet_includes_fn and len(c_args) >= 2 and isinstance(c_args[0], int):
+                    cg_w = _extract_consult_grammar_words_z(lifter, c_args[0])
+                    if store_t is not None and store_t >= 16:
+                        lifter.matched_text_var = store_t
+                    if cg_w:
+                        _store_val(store_t, f"__BOOL__:the player's command includes \"{cg_w}\"")
+                elif getattr(lifter, "snippet_matches_fn", None) and fn == lifter.snippet_matches_fn and len(c_args) >= 2 and isinstance(c_args[1], int):
+                    cg_w = _extract_consult_grammar_words_z(lifter, c_args[1])
+                    if cg_w:
+                        _store_val(store_t, f"__BOOL__:the player's command matches \"{cg_w}\"")
                 elif fn == getattr(lifter, "of_class_fn", None) and len(c_args) >= 2 and isinstance(c_args[1], int) and c_args[1] in getattr(lifter, "kind_id_to_name", {}):
                     o1 = _res_val(c_args[0], stack)
                     kn = lifter.kind_id_to_name[c_args[1]]
@@ -1685,6 +1909,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 val_op = zi.ops[1]
                 if isinstance(v_num, int) and 1 <= v_num <= 15 and isinstance(val_op, int) and val_op in getattr(lifter, "ram_to_table", {}):
                     local_tables[v_num] = lifter.ram_to_table[val_op]
+                elif isinstance(v_num, int) and 1 <= v_num <= 15 and isinstance(val_op, tuple) and val_op[0] == "var" and val_op[1] in local_tables:
+                    local_tables[v_num] = local_tables[val_op[1]]
                     continue
                 if isinstance(v_num, int) and (v_num - 1) in getattr(lifter, "deadflag_vars", set()):
                     continue
@@ -2066,14 +2292,35 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         for zi in blocks[ln_pc].insts
                     )
                     if has_inc_lv:
-                        a_init = local_exprs.get(lv, "1")
-                        b_end = str(last_h.ops[1]) if isinstance(last_h.ops[1], int) else (_res_val(last_h.ops[1], []) or str(last_h.ops[1]))
-                        loop_counter[0] += 1
-                        v_nm = f"n_{loop_counter[0]}"
-                        bound_local = lv
-                        local_exprs[lv] = v_nm
-                        active_loop_locals.add(lv)
-                        counted_hdr = f"repeat with {v_nm} running from {a_init} to {b_end}:"
+                        tbl_loop_obj = None
+                        list_loop_var = None
+                        for zi_h in hdr_blk.insts[:-1]:
+                            if zi_h.op in ("call_2s", "call_vs") and len(zi_h.ops) >= 2 and isinstance(zi_h.ops[0], int):
+                                if getattr(lifter, "table_rows_fn", None) and zi_h.ops[0] == lifter.table_rows_fn:
+                                    tbl_loop_obj = _resolve_tbl_arg(zi_h.ops[1])
+                                elif getattr(lifter, "list_get_length_fn", None) and zi_h.ops[0] == lifter.list_get_length_fn:
+                                    list_loop_var = _res_val(zi_h.ops[1], [])
+                        if tbl_loop_obj is not None:
+                            counted_hdr = f"repeat through the {tbl_loop_obj.name}:"
+                            in_table_repeat[0] = True
+                        elif list_loop_var is not None:
+                            loop_counter[0] += 1
+                            v_nm = f"n_{loop_counter[0]}"
+                            item_lv = list_item_locals.get(list_loop_var)
+                            if item_lv is not None:
+                                bound_local = item_lv
+                                local_exprs[item_lv] = v_nm
+                                active_loop_locals.add(item_lv)
+                            counted_hdr = f"repeat with {v_nm} running through {list_loop_var}:"
+                        else:
+                            a_init = local_exprs.get(lv, "1")
+                            b_end = str(last_h.ops[1]) if isinstance(last_h.ops[1], int) else (_res_val(last_h.ops[1], []) or str(last_h.ops[1]))
+                            loop_counter[0] += 1
+                            v_nm = f"n_{loop_counter[0]}"
+                            bound_local = lv
+                            local_exprs[lv] = v_nm
+                            active_loop_locals.add(lv)
+                            counted_hdr = f"repeat with {v_nm} running from {a_init} to {b_end}:"
                 elif (
                     last_h is not None
                     and last_h.op == "jz"
@@ -2100,6 +2347,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 if bound_local is not None:
                     active_loop_locals.discard(bound_local)
                     local_exprs.pop(bound_local, None)
+                in_table_repeat[0] = False
 
                 has_tree_iter = any(
                     zi.op in ("get_child", "get_sibling")
@@ -2196,7 +2444,9 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 else_lines = _lift_region(f_blk, merge if merge is not None else stop, depth + 1) if (f_blk is not None and f_blk != merge and f_blk != stop) else []
                 visited_region.update(visited_after_then)
 
-                if cond and (then_lines or else_lines):
+                if cond and "__TABLE_ROW_IS_BLANK__" in cond:
+                    lines.extend(then_lines if then_lines else else_lines)
+                elif cond and (then_lines or else_lines):
                     if then_lines and else_lines:
                         lines.append(f"if {cond}:")
                         for tl in then_lines:

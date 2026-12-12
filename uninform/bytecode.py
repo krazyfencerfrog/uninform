@@ -358,6 +358,29 @@ class GlulxLifter:
         self.def_art_addrs: Set[int] = set()
         self.table_row_corr_addr: Optional[int] = None
         self.table_lookup_addr: Optional[int] = None
+        self.table_sort_addr: Optional[int] = None
+        self.table_rows_addr: Optional[int] = None
+        self.table_row_is_blank_addr: Optional[int] = None
+        self.table_blank_row_addr: Optional[int] = None
+        self.table_blank_out_row_addr: Optional[int] = None
+        self.exists_table_lookup_corr_addr: Optional[int] = None
+        self.blk_value_copy_addr: Optional[int] = None
+        self.list_insert_addr: Optional[int] = None
+        self.list_remove_value_addr: Optional[int] = None
+        self.list_get_item_addr: Optional[int] = None
+        self.list_get_length_addr: Optional[int] = None
+        self.list_sort_addr: Optional[int] = None
+        self.text_blob_access_addr: Optional[int] = None
+        self.text_get_blob_addr: Optional[int] = None
+        self.text_to_case_addr: Optional[int] = None
+        self.text_replace_re_addr: Optional[int] = None
+        self.text_re_get_match_var_addr: Optional[int] = None
+        self.snippet_includes_addr: Optional[int] = None
+        self.snippet_matches_addr: Optional[int] = None
+        self.splice_snippet_addr: Optional[int] = None
+        self.players_command_ram: Optional[int] = None
+        self.matched_text_ram: Optional[int] = None
+        self.i7sframe_ram: Optional[int] = None
         self.text_ty_say_addr: Optional[int] = None
         self.set_timed_event_addr: Optional[int] = None
         self.map_route_to_addr: Optional[int] = None
@@ -1015,7 +1038,7 @@ class GlulxLifter:
         truth_slots_g: Set[int] = set()
         math_slots_g: Set[int] = set()
         time_slots_g: Set[int] = set()
-        scan_routines_g = list(getattr(self.story, "rule_routines", {}).values())
+        scan_routines_g = [self._unwrap_kernel_routine(a) for a in getattr(self.story, "rule_routines", {}).values()]
         seen_scan_g = set(scan_routines_g)
         for obj_g in getattr(self.story, "objects", []):
             for pr_g in getattr(obj_g, "properties", {}).values():
@@ -1079,7 +1102,7 @@ class GlulxLifter:
                                         time_slots_g.add(s_op.val)
                                     elif any(si.name == "streamnum" for si in sub_s):
                                         math_slots_g.add(s_op.val)
-                                    elif any(si.name in ("streamstr", "streamchar", "glk", "call", "callf", "callfi", "callfii", "callfiii") for si in sub_s):
+                                    elif ni_g.operands[2].mode == 0 and any(si.name in ("streamstr", "streamchar", "glk", "call", "callf", "callfi", "callfii", "callfiii") for si in sub_s):
                                         say_glx[fn_s] = say_glx.get(fn_s, 0) + 1
                                         text_slots_g.add(s_op.val)
                                     elif any(si.name in ("add", "sub", "mul", "div", "mod", "jgt", "jlt", "jge", "jle") for si in sub_s):
@@ -1114,13 +1137,38 @@ class GlulxLifter:
                 vname_g = self.table_to_var.setdefault((self.gv_base, sl_g), f"gvar_{sl_g}")
                 wv_g = struct.unpack(">I", self.data[self.gv_base + sl_g*4 : self.gv_base + sl_g*4 + 4])[0]
                 is_text_init = False
+                is_list_init = False
+                list_decl_g = ""
                 init_str = ""
                 if self.ramstart <= wv_g < len(self.data) - 8:
                     t_blk, sp_blk = struct.unpack(">II", self.data[wv_g:wv_g+8])
                     if t_blk in (0x23, 0x24, 0x60, 0x61) and sp_blk in self.story.all_strings:
                         is_text_init = True
                         init_str = f'"{_safe_i7_string(self.story.all_strings[sp_blk])}"'
-                if sl_g in time_slots_g:
+                    elif sp_blk == 0 and self.ramstart <= t_blk < len(self.data) - 20:
+                        _lhdr, _lkind, _lmax, _lelem, _llen = struct.unpack(">5I", self.data[t_blk:t_blk+20])
+                        if _lkind == 34 and _lmax == 0x7FFFFFFF and 0 <= _llen <= 200 and t_blk + 20 + _llen * 4 <= len(self.data):
+                            is_list_init = True
+                            _vals_g = []
+                            for _li in range(_llen):
+                                _lv = struct.unpack(">I", self.data[t_blk + 20 + _li * 4 : t_blk + 24 + _li * 4])[0]
+                                if _lelem == 11:
+                                    _vals_g.append(str(_lv - 0x100000000 if (_lv & 0x80000000) else _lv))
+                                elif _lelem == 13:
+                                    _vals_g.append("true" if _lv else "false")
+                                elif _lelem == 14:
+                                    _ls = self.resolve_string_block(_lv)
+                                    _vals_g.append(f'"{_safe_i7_string(_ls or "")}"')
+                                elif _lelem == 10 and _lv in self.story.objects_by_addr:
+                                    _vals_g.append(self.resolve_object_name(_lv) or "nothing")
+                                else:
+                                    _vals_g.append(str(_lv))
+                            _ek_map = {11: "numbers", 14: "texts", 10: "objects", 13: "truth states"}
+                            list_decl_g = f"list of {_ek_map.get(_lelem, 'numbers')} that varies"
+                            init_str = "{" + ", ".join(_vals_g) + "}"
+                if is_list_init:
+                    self.gv_var_info[vname_g] = (list_decl_g, init_str)
+                elif sl_g in time_slots_g:
                     self.gv_var_info[vname_g] = ("time that varies", format_minutes_as_time(wv_g))
                 elif is_text_init or (sl_g in text_slots_g and sl_g not in math_slots_g):
                     self.gv_var_info[vname_g] = ("text that varies", init_str or '""')
@@ -1770,21 +1818,176 @@ class GlulxLifter:
                                             self.action_arities[act_id] = matched_arity
                                     break
 
+        # 3b. Discover heap/table/list/text/snippet runtime routines from user rule callees
+        self._discover_heap_table_text_routines()
+
         # 4. Discover TryAction routine by finding the most frequently called 5-arg routine across rules
+        _non_try_g = {
+            a for a in (
+                self.text_replace_re_addr, self.list_insert_addr, self.table_lookup_addr,
+                self.exists_table_lookup_corr_addr, self.text_blob_access_addr,
+            ) if a
+        }
         call5_counts: Dict[int, int] = {}
         for pos, heading in getattr(self.story, "rule_strings", []):
             addr = self._find_rule_routine_by_name(heading)
             if addr:
+                addr = self._unwrap_kernel_routine(addr)
                 insts = self.disassemble_routine(addr, max_instructions=50)
                 for inst in insts:
                     if inst.name == "call" and len(inst.operands) >= 2 and inst.operands[1].val == 5:
                         fn = inst.operands[0].val
-                        call5_counts[fn] = call5_counts.get(fn, 0) + 1
+                        if fn not in _non_try_g:
+                            call5_counts[fn] = call5_counts.get(fn, 0) + 1
 
         if call5_counts:
             top_fn, count = max(call5_counts.items(), key=lambda x: x[1])
             if count >= 1:
                 self.try_action_addr = top_fn
+
+    def resolve_string_block(self, addr: int) -> Optional[str]:
+        """Resolve an Inform 7 Glulx TEXT_TY string block in RAM to its underlying string."""
+        if self.ramstart <= addr < len(self.data) - 8:
+            tag, sp = struct.unpack(">II", self.data[addr:addr+8])
+            if tag in (0x23, 0x24, 0x60, 0x61) and sp in self.story.all_strings:
+                return self.story.all_strings[sp]
+        return None
+
+    def _unwrap_kernel_routine(self, addr: int) -> int:
+        """Unwrap Inform 7 StackFrameCreate / BlkValueCreateOnStack / KERNEL_k wrapper routines."""
+        ins = self.disassemble_routine(addr, max_instructions=25)
+        if len(ins) >= 4 and ins[0].name == "copy" and ins[-2].name == "copy" and ins[-1].name == "return":
+            if ins[0].operands and ins[0].operands[0].kind == "ram":
+                for i in ins:
+                    if i.name == "callf" and len(i.operands) >= 2 and i.operands[0].kind == "const" and i.operands[1].kind == "local":
+                        if 0x24 <= i.operands[0].val < self.ramstart:
+                            self.i7sframe_ram = ins[0].operands[0].val
+                            return i.operands[0].val
+        return addr
+
+    def _discover_heap_table_text_routines(self) -> None:
+        """Discover standard I7 table, list, text/regex, and snippet routines on Glulx via structural fingerprints."""
+        callees: Set[int] = set()
+        for a in getattr(self.story, "rule_routines", {}).values():
+            ua = self._unwrap_kernel_routine(a)
+            for ins in self.disassemble_routine(ua, max_instructions=150, strict_return=False):
+                if ins.name in ("call", "callf", "callfi", "callfii", "callfiii") and ins.operands and ins.operands[0].kind == "const":
+                    t = ins.operands[0].val
+                    if 0x24 <= t < self.ramstart:
+                        callees.add(t)
+
+        # Pass 1: string-anchored and primary structural routines
+        ins_cache: Dict[int, List[Any]] = {}
+        for addr in sorted(callees):
+            ins = self.disassemble_routine(addr, max_instructions=65, strict_return=False)
+            ins_cache[addr] = ins
+            strs = [
+                self.story.all_strings[o.val]
+                for i in ins for o in i.operands
+                if o.kind == "const" and o.val in self.story.all_strings
+            ]
+            if any("After moving blanks to back:" in s or "Final state:" in s for s in strs):
+                self.table_sort_addr = addr
+            elif any("copy to null value" in s for s in strs):
+                self.blk_value_copy_addr = addr
+            elif any("Couldn't add at entry " in s for s in strs):
+                self.list_insert_addr = addr
+            elif any("Couldn't remove: the value " in s for s in strs):
+                self.list_remove_value_addr = addr
+            elif any("Couldn't read from entry " in s for s in strs):
+                self.list_get_item_addr = addr
+            elif any(" unallocated! ***" in s for s in strs):
+                self.text_re_get_match_var_addr = addr
+
+        # Pass 2: structural fingerprints for non-string routines
+        for addr, ins in ins_cache.items():
+            if addr in (
+                self.table_sort_addr, self.blk_value_copy_addr,
+                self.list_insert_addr, self.list_remove_value_addr,
+                self.list_get_item_addr, self.text_re_get_match_var_addr,
+            ):
+                continue
+            names = [i.name for i in ins]
+            has_div100_l0 = any(
+                i.name == "div" and len(i.operands) >= 2 and i.operands[0].kind == "local" and i.operands[0].val == 0
+                and i.operands[1].kind == "const" and i.operands[1].val == 100
+                for i in ins[:10]
+            )
+            has_div100_l1 = any(
+                i.name == "div" and len(i.operands) >= 2 and i.operands[0].kind == "local" and i.operands[0].val == 4
+                and i.operands[1].kind == "const" and i.operands[1].val == 100
+                for i in ins[:10]
+            )
+            has_rtp_40 = any(i.name == "callfiii" and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val == 40 for i in ins[:25])
+            has_rtp_41 = any(i.name == "callfiii" and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val == 41 for i in ins[:25])
+            has_rtp_24 = any(i.name == "callfi" and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val == 24 for i in ins[:10])
+            has_rtp_25 = any(i.name == "callfii" and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val == 25 for i in ins[:20])
+            has_rtp_65 = any(i.name == "callfi" and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val == 65 for i in ins[:10])
+            has_const_120 = any(o.kind == "const" and o.val == 120 for i in ins for o in i.operands)
+
+            # Snippets
+            if has_div100_l1 and (has_rtp_41 or len(ins) >= 15):
+                self.snippet_includes_addr = addr
+                continue
+            if has_div100_l0 and (has_rtp_40 or has_const_120):
+                self.splice_snippet_addr = addr
+                # Extract players_command_ram from the final add 100, ... -> ram store
+                full_sp = self.disassemble_routine(addr, max_instructions=120, strict_return=False)
+                for k_i in range(len(full_sp) - 1, -1, -1):
+                    ik = full_sp[k_i]
+                    if ik.name == "add" and len(ik.operands) >= 3 and ik.operands[0].kind == "const" and ik.operands[0].val == 100 and ik.operands[2].kind == "ram":
+                        self.players_command_ram = ik.operands[2].val
+                        break
+                    if ik.name == "add" and len(ik.operands) >= 3 and ik.operands[1].kind == "const" and ik.operands[1].val == 100 and ik.operands[2].kind == "ram":
+                        self.players_command_ram = ik.operands[2].val
+                        break
+                continue
+            if has_div100_l0 and len(ins) <= 16 and any(i.name == "callfii" and i.operands and i.operands[0].kind == "local" for i in ins):
+                self.snippet_matches_addr = addr
+                continue
+
+            # Table routines
+            if len(ins) <= 8 and any(i.name == "sub" and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val == 2 for i in ins) and any(i.name in ("aload", "callfii") and len(i.operands) >= 3 and i.operands[-2].kind == "const" and i.operands[-2].val == 1 for i in ins[:2]):
+                self.table_rows_addr = addr
+                continue
+            if has_rtp_65 and any(i.name == "jlt" and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val == 100 for i in ins[:12]):
+                if not self.table_lookup_addr:
+                    self.table_lookup_addr = addr
+                continue
+            if any(i.name == "jlt" and len(i.operands) >= 2 and i.operands[0].kind == "local" and i.operands[0].val == 4 and i.operands[1].kind == "const" and i.operands[1].val == 100 for i in ins[:6]) and any(i.name == "jlt" and len(i.operands) >= 2 and i.operands[0].kind == "local" and i.operands[0].val == 8 and i.operands[1].kind == "const" and i.operands[1].val == 100 for i in ins[:10]) and any(i.name == "mul" for i in ins[:12]):
+                self.exists_table_lookup_corr_addr = addr
+                continue
+            if len(ins) <= 16 and any(o.kind == "const" and o.val in (-0x215231ef, 0xdeadce11) for i in ins for o in i.operands) and any(i.name == "return" and i.operands and i.operands[0].val == 1 for i in ins[-3:]):
+                self.table_row_is_blank_addr = addr
+                continue
+            if has_rtp_24 and len(ins) <= 16:
+                self.table_blank_out_row_addr = addr
+                continue
+            if has_rtp_25 and len(ins) <= 16 and "random" not in names:
+                self.table_blank_row_addr = addr
+                continue
+
+            # List routines
+            if len(ins) <= 10 and any(i.name in ("jeq", "jne") and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val == 34 for i in ins):
+                self.list_get_length_addr = addr
+                continue
+            if "random" in names and any(i.name in ("jeq", "jne") and len(i.operands) >= 2 and i.operands[0].kind == "local" and i.operands[0].val == 4 and i.operands[1].kind == "const" and i.operands[1].val == 2 for i in ins[:10]):
+                self.list_sort_addr = addr
+                continue
+
+            # Text / Regex routines
+            if any(i.name == "call" and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val == 6 for i in ins) and any(i.name in ("jeq", "jne") and len(i.operands) >= 2 and i.operands[0].kind == "local" and i.operands[0].val == 12 and i.operands[1].kind == "const" and i.operands[1].val in (0, 1) for i in ins[:6]):
+                self.text_replace_re_addr = addr
+                continue
+            if any(i.name == "call" and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val == 5 for i in ins) and any(i.name in ("jeq", "jne") and len(i.operands) >= 2 and i.operands[0].kind == "local" and i.operands[0].val == 4 and i.operands[1].kind == "const" and i.operands[1].val == 1 for i in ins[:8]):
+                self.text_blob_access_addr = addr
+                continue
+            if len(ins) <= 15 and any(i.name in ("jeq", "jne") and len(i.operands) >= 2 and i.operands[0].kind == "local" and i.operands[0].val == 12 and i.operands[1].kind == "const" and i.operands[1].val == 1 for i in ins[:8]) and any(i.name == "return" and i.operands and i.operands[0].kind == "local" and i.operands[0].val == 0 for i in ins[-3:]):
+                self.text_get_blob_addr = addr
+                continue
+            if any(i.name in ("jlt", "jge") and len(i.operands) >= 2 and i.operands[0].kind == "local" and i.operands[0].val == 8 and i.operands[1].kind == "const" and i.operands[1].val == 2 for i in ins) and any(i.name == "jeq" and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val in (46, 33, 63, 32) for i in ins):
+                self.text_to_case_addr = addr
+                continue
 
     def _get_action_preposition(self, act_name: str) -> str:
         act = act_name.lower().split()[0]
@@ -2589,6 +2792,7 @@ class GlulxLifter:
 
     def lift_rule(self, heading: str, routine_addr: int, visited: Optional[Set[int]] = None) -> LiftedRule:
         """Lift a Glulx rule routine into high-level Inform 7 statements."""
+        routine_addr = self._unwrap_kernel_routine(routine_addr)
         instructions = self.disassemble_routine(routine_addr)
         if not instructions:
             return LiftedRule(heading=heading)
@@ -2630,6 +2834,9 @@ class GlulxLifter:
                         "persuasion succeeds", "persuasion fails",
                         "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely",
                         "reject the player's command", "place ", "try ", "can see ", "[the number understood]", "[the topic understood]",
+                        "sort ", "choose ", "blank out", "repeat through", "add ", "remove ", "replace ", "cut ",
+                        "matches the ", "includes ", "[the player's command]", "text matching ", "in upper case", "in lower case",
+                        "number of characters", "number of words", "word number ", "there is a", "there is an",
                     )
                 )
             )
@@ -2639,7 +2846,8 @@ class GlulxLifter:
             )
             if (has_ctrl or has_gv_op or has_route_op or has_batch6_op or has_phrase_or_math) and not has_unresolved:
                 is_pure_say = all(l.lstrip().startswith(('say "', "if ", "otherwise:")) for l in g_cfg)
-                if is_text_prop or (is_pure_say and not any(" and " in l for l in g_cfg) and not any(re.search(r"\d+:\d+", l) for l in g_cfg)):
+                has_quoted_if = any(l.lstrip().startswith("if ") and ('"' in l or ", case insensitively" in l) for l in g_cfg)
+                if is_text_prop or (is_pure_say and not has_quoted_if and not any(" and " in l for l in g_cfg) and not any(re.search(r"\d+:\d+", l) for l in g_cfg)):
                     folded = fold_inline_say(g_cfg)
                     if folded:
                         return LiftedRule(heading=heading, body_text=folded)
@@ -3147,6 +3355,29 @@ class ZCodeLifter:
         self.rulebook_fails_fn: Optional[int] = None
         self.rulebook_succeeds_fn: Optional[int] = None
         self.table_lookup_fn: Optional[int] = None
+        self.table_sort_fn: Optional[int] = None
+        self.table_rows_fn: Optional[int] = None
+        self.table_row_is_blank_fn: Optional[int] = None
+        self.table_blank_row_fn: Optional[int] = None
+        self.table_blank_out_row_fn: Optional[int] = None
+        self.exists_table_lookup_corr_fn: Optional[int] = None
+        self.blk_value_copy_fn: Optional[int] = None
+        self.list_insert_fn: Optional[int] = None
+        self.list_remove_value_fn: Optional[int] = None
+        self.list_get_item_fn: Optional[int] = None
+        self.list_get_length_fn: Optional[int] = None
+        self.list_sort_fn: Optional[int] = None
+        self.text_blob_access_fn: Optional[int] = None
+        self.text_get_blob_fn: Optional[int] = None
+        self.text_to_case_fn: Optional[int] = None
+        self.text_replace_re_fn: Optional[int] = None
+        self.text_re_get_match_var_fn: Optional[int] = None
+        self.snippet_includes_fn: Optional[int] = None
+        self.snippet_matches_fn: Optional[int] = None
+        self.splice_snippet_fn: Optional[int] = None
+        self.players_command_var: Optional[int] = None
+        self.matched_text_var: Optional[int] = None
+        self.i7sframe_var: Optional[int] = None
         self.table_row_corr_fn: Optional[int] = None
         self.text_print_fn: Optional[int] = None
         self.topic_var: Optional[int] = None
@@ -3879,10 +4110,38 @@ class ZCodeLifter:
                 if 10 <= sl_z < 80 and self.gv_base + sl_z * 2 + 2 <= len(self.data):
                     vname_z = self.gv_slot_names.setdefault(sl_z, f"gvar_{sl_z}")
                     wv_z = struct.unpack(">H", self.data[self.gv_base + sl_z * 2 : self.gv_base + sl_z * 2 + 2])[0]
-                    s_init_z = self.resolve_string_block(wv_z) if wv_z >= 0x100 else None
-                    if sl_z in z_time_slots:
+                    is_list_z = False
+                    list_decl_z = ""
+                    list_init_z = ""
+                    if 0x100 <= wv_z < self.parser.high_mem - 4:
+                        _lp_z, _w1_z = struct.unpack(">HH", self.data[wv_z:wv_z+4])
+                        if _w1_z == 0 and 0x100 <= _lp_z < self.parser.high_mem - 10:
+                            _lhdr, _lkind, _lmax, _lelem, _llen = struct.unpack(">5H", self.data[_lp_z:_lp_z+10])
+                            if _lkind == 34 and _lmax == 0x7FFF and 0 <= _llen <= 200 and _lp_z + 10 + _llen * 2 <= self.parser.high_mem:
+                                is_list_z = True
+                                _vals_z = []
+                                for _li in range(_llen):
+                                    _lv = struct.unpack(">H", self.data[_lp_z + 10 + _li * 2 : _lp_z + 12 + _li * 2])[0]
+                                    if _lelem == 11:
+                                        _vals_z.append(str(_lv - 65536 if _lv > 32767 else _lv))
+                                    elif _lelem == 13:
+                                        _vals_z.append("true" if _lv else "false")
+                                    elif _lelem == 14:
+                                        _ls = self.resolve_string_block(_lv)
+                                        _vals_z.append(f'"{_safe_i7_string(_ls or "")}"')
+                                    elif _lelem == 10 and _lv in self.obj_names:
+                                        _vals_z.append(self.resolve_object_name(_lv) or "nothing")
+                                    else:
+                                        _vals_z.append(str(_lv))
+                                _ek_map_z = {11: "numbers", 14: "texts", 10: "objects", 13: "truth states"}
+                                list_decl_z = f"list of {_ek_map_z.get(_lelem, 'numbers')} that varies"
+                                list_init_z = "{" + ", ".join(_vals_z) + "}"
+                    s_init_z = self.resolve_string_block(wv_z) if (not is_list_z and wv_z >= 0x100) else None
+                    if is_list_z:
+                        self.gv_var_info[vname_z] = (list_decl_z, list_init_z)
+                    elif sl_z in z_time_slots:
                         self.gv_var_info[vname_z] = ("time that varies", format_minutes_as_time(wv_z))
-                    elif (s_init_z is not None or sl_z in z_text_slots) and sl_z not in z_math_slots:
+                    elif s_init_z is not None or (sl_z in z_text_slots and sl_z not in z_math_slots):
                         init_z = f'"{_safe_i7_string(s_init_z)}"' if s_init_z is not None else '""'
                         self.gv_var_info[vname_z] = ("text that varies", init_z)
                     elif sl_z in z_truth_slots and sl_z not in z_math_slots:
@@ -3890,6 +4149,9 @@ class ZCodeLifter:
                     else:
                         s_num_z = wv_z - 65536 if wv_z > 32767 else wv_z
                         self.gv_var_info[vname_z] = ("number that varies", str(s_num_z))
+
+        # 1f. Discover heap/table/list/text/snippet runtime routines from user rule callees
+        self._discover_heap_table_text_routines()
 
         # 2. TryAction discovery (5-argument call_vn2 passing dynamic player/actor global)
         try_counts: Dict[int, int] = {}
@@ -4851,6 +5113,168 @@ class ZCodeLifter:
                         pass
         return None
 
+    def _unwrap_kernel_routine(self, addr: int) -> int:
+        """Unwrap Inform 7 StackFrameCreate / BlkValueCreateOnStack / KERNEL_k wrapper routines on Z-code."""
+        from uninform.zcode_cfg import decode_z_inst
+        if not (self.parser.high_mem <= addr < len(self.data) - 4):
+            return addr
+        pc = addr + 1
+        ins = []
+        for _ in range(25):
+            zi = decode_z_inst(self, pc)
+            if not zi:
+                break
+            ins.append(zi)
+            if zi.op in ("ret", "rtrue", "rfalse"):
+                break
+            pc = zi.next_pc
+        if len(ins) >= 4 and ins[0].op == "push" and ins[-2].op == "pull" and ins[-1].op == "ret":
+            for zi in ins:
+                if zi.op == "call_1s" and zi.ops and isinstance(zi.ops[0], int) and zi.store == 1:
+                    t_addr = zi.ops[0] * self.scale
+                    if self.parser.high_mem <= t_addr < len(self.data) - 4:
+                        if ins[0].ops and isinstance(ins[0].ops[0], tuple) and ins[0].ops[0][0] == "var":
+                            self.i7sframe_var = ins[0].ops[0][1]
+                        return t_addr
+        return addr
+
+    def _discover_heap_table_text_routines(self) -> None:
+        """Discover standard I7 table, list, text/regex, and snippet routines on Z-code via structural fingerprints."""
+        from uninform.zcode_cfg import decode_z_inst
+        high_mem = self.parser.high_mem
+
+        def _dec_routine(r_addr: int, max_ins: int = 85) -> List[Any]:
+            out = []
+            pc = r_addr + 1
+            for _ in range(max_ins):
+                if pc >= len(self.data):
+                    break
+                zi = decode_z_inst(self, pc)
+                if not zi:
+                    break
+                out.append(zi)
+                pc = zi.next_pc
+                if zi.op in ("ret", "rtrue", "rfalse", "ret_popped", "quit") and not any(
+                    (x.branch_target or 0) > zi.pc for x in out
+                ):
+                    break
+            return out
+
+        callees: Set[int] = set()
+        for a in getattr(self.story, "rule_routines", {}).values():
+            ua = self._unwrap_kernel_routine(a)
+            for zi in _dec_routine(ua, 150):
+                if zi.op.startswith("call_") and zi.ops and isinstance(zi.ops[0], int):
+                    p = zi.ops[0]
+                    if high_mem <= p * self.scale < len(self.data) - 4:
+                        callees.add(p)
+
+        ins_cache: Dict[int, List[Any]] = {}
+        for p in sorted(callees):
+            addr = p * self.scale
+            ins = _dec_routine(addr, 85)
+            ins_cache[p] = ins
+            strs = []
+            for zi in ins:
+                if zi.text:
+                    strs.append(zi.text)
+                elif zi.op == "print_paddr" and zi.ops and isinstance(zi.ops[0], int):
+                    s = self.story.all_strings.get(zi.ops[0] * self.scale)
+                    if s:
+                        strs.append(s)
+                else:
+                    for o in zi.ops:
+                        if isinstance(o, int) and (o * self.scale) in self.story.all_strings:
+                            strs.append(self.story.all_strings[o * self.scale])
+            if any("After moving blanks to back:" in s or "Final state:" in s for s in strs):
+                self.table_sort_fn = p
+            elif any("copy to null value" in s for s in strs):
+                self.blk_value_copy_fn = p
+            elif any("Couldn't add at entry " in s for s in strs):
+                self.list_insert_fn = p
+            elif any("Couldn't remove: the value " in s for s in strs):
+                self.list_remove_value_fn = p
+            elif any("Couldn't read from entry " in s for s in strs):
+                self.list_get_item_fn = p
+            elif any(" unallocated! ***" in s for s in strs):
+                self.text_re_get_match_var_fn = p
+
+        for p, ins in ins_cache.items():
+            if p in (
+                self.table_sort_fn, self.blk_value_copy_fn,
+                self.list_insert_fn, self.list_remove_value_fn,
+                self.list_get_item_fn, self.text_re_get_match_var_fn,
+            ):
+                continue
+            nloc = self.data[p * self.scale]
+            ops = [zi.op for zi in ins]
+            has_div100_l1 = any(zi.op == "div" and len(zi.ops) >= 2 and zi.ops[0] == ("var", 1) and zi.ops[1] == 100 for zi in ins[:10])
+            has_div100_l2 = any(zi.op == "div" and len(zi.ops) >= 2 and zi.ops[0] == ("var", 2) and zi.ops[1] == 100 for zi in ins[:10])
+            has_rtp_40 = any(zi.op == "call_vs" and len(zi.ops) >= 2 and zi.ops[1] == 40 for zi in ins[:15])
+            has_rtp_41 = any(zi.op == "call_vs" and len(zi.ops) >= 2 and zi.ops[1] == 41 for zi in ins[:15])
+            has_rtp_24 = any(zi.op == "call_2s" and len(zi.ops) >= 2 and zi.ops[1] == 24 for zi in ins[:8])
+            has_rtp_25 = any(zi.op == "call_vn" and len(zi.ops) >= 2 and zi.ops[1] == 25 for zi in ins[:15])
+            has_rtp_65 = any(zi.op == "call_2s" and len(zi.ops) >= 2 and zi.ops[1] == 65 for zi in ins[:8])
+
+            # Snippets
+            if has_div100_l2 and (has_rtp_41 or nloc == 7):
+                self.snippet_includes_fn = p
+                continue
+            if has_div100_l1 and (has_rtp_40 or (nloc >= 8 and "push" in ops)):
+                self.splice_snippet_fn = p
+                # Extract players_command_var from final `add 100, sp -> global`
+                for zi in reversed(ins):
+                    if zi.op == "add" and len(zi.ops) >= 2 and 100 in zi.ops and zi.store is not None and zi.store >= 16:
+                        self.players_command_var = zi.store
+                        break
+                continue
+            if has_div100_l1 and nloc == 3 and any(zi.op == "call_vs" and zi.ops and zi.ops[0] == ("var", 2) for zi in ins):
+                self.snippet_matches_fn = p
+                continue
+
+            # Tables
+            if nloc == 2 and any(zi.op == "sub" and len(zi.ops) >= 2 and zi.ops[1] == 2 for zi in ins[:8]) and any(zi.op == "ret_popped" for zi in ins[:8]):
+                self.table_rows_fn = p
+                continue
+            if has_rtp_65 and any(zi.op == "jl" and len(zi.ops) >= 2 and zi.ops[1] == 100 for zi in ins[:10]):
+                if not self.table_lookup_fn:
+                    self.table_lookup_fn = p
+                continue
+            if any(zi.op == "jl" and len(zi.ops) >= 2 and zi.ops[0] == ("var", 2) and zi.ops[1] == 100 for zi in ins[:6]) and any(zi.op == "jl" and len(zi.ops) >= 2 and zi.ops[0] == ("var", 3) and zi.ops[1] == 100 for zi in ins[:8]) and any(zi.op == "mul" for zi in ins[:10]):
+                self.exists_table_lookup_corr_fn = p
+                continue
+            if nloc == 3 and any(zi.op == "je" and len(zi.ops) >= 2 and zi.ops[1] == 32739 for zi in ins[:12]):
+                self.table_row_is_blank_fn = p
+                continue
+            if nloc == 3 and has_rtp_24:
+                self.table_blank_out_row_fn = p
+                continue
+            if nloc == 3 and has_rtp_25 and "random" not in ops:
+                self.table_blank_row_fn = p
+                continue
+
+            # Lists
+            if nloc == 1 and any(zi.op == "je" and len(zi.ops) >= 2 and zi.ops[1] == 34 for zi in ins[:6]):
+                self.list_get_length_fn = p
+                continue
+            if "random" in ops and any(zi.op == "je" and len(zi.ops) >= 2 and zi.ops[0] == ("var", 2) and zi.ops[1] == 2 for zi in ins[:8]):
+                self.list_sort_fn = p
+                continue
+
+            # Text / Regex
+            if nloc >= 10 and any(zi.op == "je" and len(zi.ops) >= 3 and zi.ops[0] == ("var", 4) and 0 in zi.ops[1:] and 1 in zi.ops[1:] for zi in ins[:4]) and any(zi.op == "call_vs2" and len(zi.ops) >= 7 for zi in ins):
+                self.text_replace_re_fn = p
+                continue
+            if nloc >= 8 and any(zi.op == "je" and len(zi.ops) >= 2 and zi.ops[0] == ("var", 2) and zi.ops[1] == 1 for zi in ins[:6]) and any(zi.op == "call_vs2" and len(zi.ops) == 6 for zi in ins):
+                self.text_blob_access_fn = p
+                continue
+            if nloc == 4 and any(zi.op == "je" and len(zi.ops) >= 2 and zi.ops[0] == ("var", 4) and zi.ops[1] == 1 for zi in ins[:6]) and any(zi.op == "ret" and zi.ops == [("var", 1)] for zi in ins[-3:]):
+                self.text_get_blob_fn = p
+                continue
+            if nloc >= 8 and any(zi.op == "jl" and len(zi.ops) >= 2 and zi.ops[0] == ("var", 3) and zi.ops[1] == 2 for zi in ins[:20]) and any(zi.op == "je" and any(c in zi.ops[1:] for c in (46, 33, 63)) for zi in ins):
+                self.text_to_case_fn = p
+                continue
+
     def resolve_string_block(self, addr: int) -> Optional[str]:
         """Resolve an Inform 7 string block in RAM (constant or routine-backed) to its underlying text."""
         data = self.data
@@ -5702,9 +6126,12 @@ class ZCodeLifter:
         if self.model and getattr(self.model, "tables", None):
             tbl_by_ram = {t.ram_address: t for t in self.model.tables if t.ram_address}
             r_slice = data[rw : r_end]
+            _has_tbl_sort = bool(self.table_sort_fn and struct.pack(">H", self.table_sort_fn) in r_slice)
+            _has_rb_succ = bool(getattr(self, "rulebook_succeeds_fn", None) and struct.pack(">H", self.rulebook_succeeds_fn) in r_slice)
+            _has_blk_out = bool(self.table_blank_out_row_fn and struct.pack(">H", self.table_blank_out_row_fn) in r_slice)
             for m_loop in re.finditer(b"\xcd\x4f\x01([\x00-\xff]{2})\x0d\x02\x01", r_slice):
                 tbl_cand = struct.unpack(">H", m_loop.group(1))[0]
-                if tbl_cand in tbl_by_ram:
+                if tbl_cand in tbl_by_ram and not _has_tbl_sort and _has_blk_out and _has_rb_succ and len(tbl_by_ram[tbl_cand].columns) == 1:
                     t_obj = tbl_by_ram[tbl_cand]
                     col_name = t_obj.columns[0].name if t_obj.columns else "col_1"
                     extra_loop_stmts = []
@@ -5732,7 +6159,8 @@ class ZCodeLifter:
             # Check for TableRandomRow pattern (Instead of waiting: choose a random row in the Table of Waiting; say "[col entry][paragraph break]")
             for m_rand in re.finditer(b"\xcd\x4f\x01([\x00-\xff]{2})\xd9\x2f([\x00-\xff]{2})\x01\x02", r_slice):
                 tbl_cand = struct.unpack(">H", m_rand.group(1))[0]
-                if tbl_cand in tbl_by_ram:
+                fn_rand_c = struct.unpack(">H", m_rand.group(2))[0]
+                if tbl_cand in tbl_by_ram and fn_rand_c != self.table_blank_row_fn:
                     t_obj = tbl_by_ram[tbl_cand]
                     col_name = t_obj.columns[0].name if t_obj.columns else "col_1"
                     lines = [
@@ -7874,7 +8302,17 @@ class ZCodeLifter:
                 | ({self.holder_of_fn} if getattr(self, "holder_of_fn", None) else set())
                 | getattr(self, "read_gprop_fns", set())
                 | getattr(self, "remove_from_play_fns", set())
-                | ({self.table_lookup_fn} if getattr(self, "table_lookup_fn", None) else set())
+                | {
+                    f for f in (
+                        self.table_lookup_fn, self.table_sort_fn, self.table_rows_fn,
+                        self.table_blank_row_fn, self.table_blank_out_row_fn, self.exists_table_lookup_corr_fn,
+                        self.blk_value_copy_fn, self.list_insert_fn, self.list_remove_value_fn,
+                        self.list_get_item_fn, self.list_get_length_fn, self.list_sort_fn,
+                        self.text_blob_access_fn, self.text_get_blob_fn, self.text_to_case_fn,
+                        self.text_replace_re_fn, self.text_re_get_match_var_fn,
+                        self.snippet_includes_fn, self.snippet_matches_fn, self.splice_snippet_fn,
+                    ) if f
+                }
                 | ({self.table_row_corr_fn} if getattr(self, "table_row_corr_fn", None) else set())
             )
         )
@@ -7930,7 +8368,8 @@ class ZCodeLifter:
                         or (is_text_prop and len(cfg_lines) > len(statements))
                     ):
                         is_pure_say_cfg = all(l.lstrip().startswith(('say "', "if ", "otherwise:")) for l in cfg_lines)
-                        if is_text_prop or (is_pure_say_cfg and any(l.lstrip().startswith("if ") for l in cfg_lines) and not any(re.search(r"\d+:\d+", l) for l in cfg_lines)):
+                        has_quoted_if_cfg = any(l.lstrip().startswith("if ") and ('"' in l or ", case insensitively" in l) for l in cfg_lines)
+                        if is_text_prop or (is_pure_say_cfg and not has_quoted_if_cfg and any(l.lstrip().startswith("if ") for l in cfg_lines) and not any(re.search(r"\d+:\d+", l) for l in cfg_lines)):
                             from uninform.zcode_cfg import fold_inline_say
                             folded_txt = fold_inline_say(cfg_lines)
                             if folded_txt:
