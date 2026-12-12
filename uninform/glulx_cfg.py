@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 BRANCH_OPS = {"jz", "jnz", "jeq", "jne", "jlt", "jgt", "jle", "jge"}
-TERM_OPS = {"return", "tailcall", "quit", "restart"}
+TERM_OPS = {"return", "tailcall", "quit", "restart", "throw"}
 
 
 @dataclass
@@ -757,6 +757,68 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 elif 32 <= ch <= 126:
                     stmts.append(f'say "{chr(ch) if ch != 34 else chr(39)}"')
                 continue
+
+            if nm in ("setiosys", "mcopy", "mzero", "linearsearch", "binarysearch", "linkedsearch"):
+                continue
+
+            if nm == "gestalt" and len(inst.operands) >= 3:
+                sel_g = inst.operands[0].val if inst.operands[0].kind == "const" else 0
+                dst_g = inst.operands[2]
+                cap_tok = f"__CAP__:gestalt_{sel_g}"
+                if dst_g.kind == "stack":
+                    sim_stack.append(cap_tok)
+                elif dst_g.kind == "local":
+                    local_exprs[dst_g.val] = cap_tok
+                elif dst_g.kind == "ram":
+                    temp_ram_exprs[dst_g.val] = cap_tok
+                continue
+
+            if nm == "catch" and len(inst.operands) >= 1:
+                dst_c = inst.operands[0]
+                if dst_c.kind == "stack":
+                    sim_stack.append("__CATCH_FRAME__")
+                elif dst_c.kind == "local":
+                    local_exprs[dst_c.val] = "__CATCH_FRAME__"
+                continue
+
+            if nm == "throw" and len(inst.operands) >= 1:
+                tv_g = _fmt_op(inst.operands[0], sim_stack)
+                if tv_g == "1":
+                    stmts.append("stop the action")
+                elif tv_g == "0":
+                    stmts.append("continue the action")
+                elif tv_g and not tv_g.startswith("__"):
+                    stmts.append(f"decide on {tv_g}")
+                continue
+
+            if nm in ("callf", "callfi", "callfii", "callfiii", "call") and inst.operands and inst.operands[0].kind != "const":
+                tgt_op = inst.operands[0]
+                if nm == "call" and len(inst.operands) >= 3 and inst.operands[1].kind == "const":
+                    n_c = inst.operands[1].val
+                    ind_args = [sim_stack.pop() for _ in range(min(n_c, len(sim_stack)))]
+                else:
+                    ind_args = [_fmt_op(a, sim_stack) for a in (inst.operands[1:-1] if len(inst.operands) >= 2 else [])]
+                dst_ind = inst.operands[-1]
+                tgt_s = _fmt_op(tgt_op, sim_stack)
+                ind_args = [str(a) for a in ind_args if a and not str(a).startswith("__")]
+                if tgt_s and tgt_s.startswith("__FN__:"):
+                    # Statically resolved routine pointer: rewrite fn_a and fall through
+                    resolved_g_addr = int(tgt_s.split(":", 1)[1])
+                    inst_fn_const = type(tgt_op)(kind="const", val=resolved_g_addr, mode=tgt_op.mode)
+                    inst = type(inst)(addr=inst.addr, name=inst.name, operands=[inst_fn_const] + list(inst.operands[1:]))
+                else:
+                    lbl_g = tgt_s if (tgt_s and not tgt_s.startswith("__")) else f"{tgt_op.kind}_{tgt_op.val}"
+                    if dst_ind.mode != 0:
+                        res_g = f"(result of {lbl_g} applied to {', '.join(ind_args)})" if ind_args else f"(result of {lbl_g})"
+                        if dst_ind.kind == "stack":
+                            sim_stack.append(res_g)
+                        elif dst_ind.kind == "local":
+                            local_exprs[dst_ind.val] = res_g
+                        elif dst_ind.kind == "ram":
+                            temp_ram_exprs[dst_ind.val] = res_g
+                    else:
+                        stmts.append(f"apply {lbl_g} to {', '.join(ind_args)}" if ind_args else f"apply {lbl_g}")
+                    continue
 
             if nm in ("callf", "callfi", "callfii", "callfiii", "call") and inst.operands:
                 fn_a = inst.operands[0].val
@@ -1767,6 +1829,11 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         stmts.append(f'say "{st_map[glk_args[0].val]}"')
                 elif sel == 0x00D2:
                     stmts.append("wait for any key")
+                elif sel in (0x0004, 0x0005):
+                    if len(inst.operands) >= 3 and inst.operands[2].kind == "stack":
+                        sim_stack.append("__CAP__:glk_gestalt")
+                elif 0x0040 <= sel <= 0x0049:
+                    pass  # Glk stream management (open_memory / close / set_current / get_current)
                 elif sel == 0x0001:
                     stmts.append("stop game abruptly")
                 continue

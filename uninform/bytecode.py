@@ -3281,7 +3281,7 @@ class GlulxLifter:
                         "sort ", "choose ", "blank out", "repeat through", "add ", "remove ", "replace ", "cut ",
                         "matches the ", "includes ", "[the player's command]", "text matching ", "in upper case", "in lower case",
                         "number of characters", "number of words", "word number ", "there is a", "there is an",
-                        "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ", "display the Figure of ", "play the sound of ",
+                        "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ", "display the Figure of ", "play the sound of ", "switch the story transcript ",
                         "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails",
                     )
                 )
@@ -6116,9 +6116,9 @@ class ZCodeLifter:
                     curr += 2
                 else:
                     curr += 1
-            if ext_op in (0, 1, 2, 3, 4, 9, 10):
+            if ext_op in (0, 1, 2, 3, 4, 9, 10, 12, 19, 29):
                 has_store = True
-            elif ext_op in (12, 16):
+            elif ext_op in (6, 24, 27):
                 has_branch = True
 
         elif (b0 & 0xc0) == 0xc0:  # 2OP VAR / VAR
@@ -9128,7 +9128,7 @@ class ZCodeLifter:
                     has_richer_cfg = any(
                         tok in lc
                         for lc in cfg_lines
-                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "stop the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ", "persuasion succeeds", "persuasion fails", "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely", "reject the player's command", "place ", "try silently ", "[the number understood]", "[the topic understood]", "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ", "display the Figure of ", "play the sound of ", "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails")
+                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "stop the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ", "persuasion succeeds", "persuasion fails", "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely", "reject the player's command", "place ", "try silently ", "[the number understood]", "[the topic understood]", "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ", "display the Figure of ", "play the sound of ", "switch the story transcript ", "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails")
                     )
                     if (
                         (self.scale == 4)

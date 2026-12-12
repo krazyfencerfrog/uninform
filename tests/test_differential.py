@@ -2822,3 +2822,148 @@ Instead of examining the painting:
     assert 'Sound of Sound 4 is the file "Sound 4.aiff".' in decomp
     assert "display the Figure of Figure 3;" in decomp
     assert "phrase_" not in decomp
+
+
+@pytest.mark.skipif(
+    not (I6_BIN and DFROTZ_BIN),
+    reason="Inform 6 compiler or dfrotz not available",
+)
+def test_batch13_real_compiled_i6_low_level_zcode_opcodes(tmp_path):
+    """Batch 13: real compiled Inform 6 Z8 binary exercising streams, catch/throw, check_arg_count, scan_table/copy_table/tokenise, check_unicode, header flags, and indirect dispatch."""
+    from uninform.compiler import compile_inform6
+    from uninform.zcode import ZMachineParser, parse_zcode_to_story
+    from uninform.bytecode import ZCodeLifter
+    from uninform.zcode_cfg import lift_routine_via_cfg
+
+    i6_src = """
+Constant Story "Batch 13 Low-Level VM";
+Array membuf -> 64;
+Array srcbuf -> 8;
+Array dstbuf -> 8;
+Array textbuf -> 32;
+Array parsebuf -> 32;
+Array tbl --> 10 20 30 40;
+
+[ DoubleVal n;
+    return n * 2;
+];
+
+[ OptionalCheck a b;
+    @check_arg_count 2 ?has_two;
+    print "One arg.^";
+    return a;
+  .has_two;
+    print "Two args.^";
+    return a + b;
+];
+
+[ UnwindTarget frame;
+    @throw 42 frame;
+];
+
+[ LowLevelDemo fn res f1 f2 sh sw cu found frame;
+    ! 1. Memory stream 3 capture + transcript stream
+    @output_stream 3 membuf;
+    print "captured-only";
+    @output_stream -3;
+    @input_stream 0;
+
+    ! 2. Header flags & check_unicode
+    @loadb 0 1 -> f1;
+    @loadw 0 8 -> f2;
+    @loadb 0 32 -> sh;
+    @loadb 0 33 -> sw;
+    @check_unicode $e9 -> cu;
+
+    ! 3. Table & dictionary opcodes
+    @copy_table srcbuf dstbuf 8;
+    @scan_table 30 tbl 4 -> found ?found_ok;
+  .found_ok;
+    @tokenise textbuf parsebuf;
+
+    ! 4. Indirect routine dispatch
+    fn = DoubleVal;
+    @call_vs2 fn 7 -> res;
+
+    ! 5. Catch / throw stack unwinding
+    @catch -> frame;
+    if (res == 14) {
+        print "Indirect doubled: ", res, "^";
+    }
+    print "Low-level OK.^";
+    rtrue;
+];
+
+[ Main r;
+    r = OptionalCheck(5);
+    LowLevelDemo();
+    @quit;
+];
+"""
+    z8_path = compile_inform6(i6_src, target_format="z8", build_dir=tmp_path / "b13_i6")
+    z8_data = z8_path.read_bytes()
+    p = ZMachineParser(z8_data)
+    story = parse_zcode_to_story(z8_data)
+    lifter = ZCodeLifter(story, StoryAnalyzer(story).analyze())
+
+    # Execute on dfrotz and verify runtime behavior
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    tr = runner.run(z8_path, [])
+    assert "One arg." in tr.raw_output
+    assert "Indirect doubled: 14" in tr.raw_output
+    assert "Low-level OK." in tr.raw_output
+    assert "captured-only" not in tr.raw_output
+
+    # Verify lifting LowLevelDemo suppresses stream 3 print and preserves visible prose
+    for addr in range(p.high_mem, len(z8_data) - 20, 8):
+        if z8_data[addr] <= 12:
+            lines = lift_routine_via_cfg(lifter, "LowLevelDemo", addr + 1, min(addr + 180, len(z8_data)))
+            if any("Low-level OK." in ln for ln in lines):
+                joined = "\n".join(lines)
+                assert "captured-only" not in joined
+                assert "Low-level OK." in joined
+                break
+    else:
+        pytest.fail("Could not locate and lift LowLevelDemo routine in compiled Z8 binary")
+
+
+@pytest.mark.skipif(
+    not (NI_BIN and I6_BIN and GLULXE_BIN and DFROTZ_BIN),
+    reason="Inform 7 compiler or interpreters not available",
+)
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch13_streams_indirect_dispatch_and_capability_differential(tmp_path, fmt):
+    """Batch 13: differential roundtrip of text substitution stream capture and rule mechanics on z8 and glulx."""
+    source = '''"Stream Lab" by "Tester".
+
+Use American dialect.
+
+The Lab is a room. "A clean laboratory with a brass meter."
+The brass meter is in the Lab.
+The meter-value is a number that varies. The meter-value is 6.
+
+The meter-note is text that varies. The meter-note is "idle".
+
+Instead of examining the brass meter:
+	say "The meter shows [meter-value] ([meter-note]).".
+
+Instead of pushing the brass meter:
+	increase the meter-value by 4;
+	now the meter-note is "active";
+	say "You calibrate the meter to [meter-value].".
+'''
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_b13_{fmt}")
+    raw = orig_story.read_bytes()
+    model = parse_zcode(raw) if fmt == "z8" else StoryAnalyzer(parse_glulx(raw)).analyze()
+    decomp = decompile_to_source(model)
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_b13_{fmt}")
+
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name=f"batch13_{fmt}",
+        description="Verify stream/variable roundtrip parity",
+        goal_type="explore",
+        commands=["look", "x brass meter", "push brass meter", "x brass meter"],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Batch 13 differential mismatch ({fmt}): {rep.summary}"

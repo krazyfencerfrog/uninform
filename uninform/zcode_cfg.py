@@ -295,7 +295,7 @@ def decode_z_inst(lifter: Any, pc: int) -> Optional[ZInst]:
             1: "je", 2: "jl", 3: "jg", 4: "dec_chk", 5: "inc_chk", 6: "jin", 8: "or", 9: "and", 10: "test_attr",
             11: "set_attr", 12: "clear_attr", 13: "store", 14: "insert_obj",
             15: "loadw", 16: "loadb", 17: "get_prop", 20: "add", 21: "sub", 22: "mul", 23: "div", 24: "mod",
-            25: "call_2s", 26: "call_2n", 27: "set_colour",
+            25: "call_2s", 26: "call_2n", 27: "set_colour", 28: "throw",
         }
         name = op_map.get(op_code, f"2op_{op_code}")
         if op_code in (1, 2, 3, 4, 5, 6, 7, 10):
@@ -324,8 +324,18 @@ def decode_z_inst(lifter: Any, pc: int) -> Optional[ZInst]:
             else:
                 ops.append(("var", data[p_ops]))
                 p_ops += 1
-        ext_map = {0: "save", 1: "restore", 4: "set_font", 5: "draw_picture", 6: "picture_data", 7: "erase_picture", 13: "set_true_colour", 14: "sound_data"}
+        ext_map = {
+            0: "save", 1: "restore", 2: "log_shift", 3: "art_shift", 4: "set_font",
+            5: "draw_picture", 6: "picture_data", 7: "erase_picture", 8: "set_margins",
+            9: "save_undo", 10: "restore_undo", 11: "print_unicode", 12: "check_unicode",
+            13: "set_true_colour", 14: "sound_data",
+        }
         name = ext_map.get(ext_op, f"ext_{ext_op}")
+        if ext_op in (0, 1, 2, 3, 4, 9, 10, 12, 19, 29) and p_ops < len(data):
+            return ZInst(pc, next_pc, b0, name, ops=ops, store=data[p_ops])
+        if ext_op in (6, 24, 27) and p_ops < len(data):
+            bt, tgt, _ = lifter.decode_branch(p_ops)
+            return ZInst(pc, next_pc, b0, name, ops=ops, branch_on_true=bt, branch_target=tgt)
         return ZInst(pc, next_pc, b0, name, ops=ops)
 
     # VAR / 2OP-VAR (0xc0..0xff)
@@ -358,7 +368,7 @@ def decode_z_inst(lifter: Any, pc: int) -> Optional[ZInst]:
                 1: "je", 2: "jl", 3: "jg", 4: "dec_chk", 5: "inc_chk", 6: "jin", 8: "or", 9: "and", 10: "test_attr",
                 11: "set_attr", 12: "clear_attr", 13: "store", 14: "insert_obj",
                 15: "loadw", 16: "loadb", 17: "get_prop", 20: "add", 21: "sub", 22: "mul", 23: "div", 24: "mod",
-                25: "call_2s", 26: "call_2n", 27: "set_colour",
+                25: "call_2s", 26: "call_2n", 27: "set_colour", 28: "throw",
             }
             name = op_map.get(op_code, f"2opv_{op_code}")
             if op_code in (1, 2, 3, 4, 5, 6, 7, 10):
@@ -376,8 +386,13 @@ def decode_z_inst(lifter: Any, pc: int) -> Optional[ZInst]:
                 15: "set_cursor", 16: "get_cursor", 17: "set_text_style",
                 18: "buffer_mode", 19: "output_stream", 20: "input_stream",
                 21: "sound_effect", 22: "read_char",
-                25: "call_vn", 26: "call_vn2", 30: "print_table",
+                25: "call_vn", 26: "call_vn2", 27: "tokenise",
+                28: "encode_text", 29: "copy_table", 30: "print_table",
+                31: "check_arg_count",
             }
+            if op_code == 31:  # check_arg_count (branch)
+                bt, tgt, _ = lifter.decode_branch(p_ops)
+                return ZInst(pc, next_pc, b0, "check_arg_count", ops=ops, branch_on_true=bt, branch_target=tgt)
             if op_code == 4:
                 if version <= 4:
                     return ZInst(pc, next_pc, b0, "sread", ops=ops)
@@ -412,7 +427,7 @@ def build_zcode_cfg(lifter: Any, start_pc: int, end_pc: int) -> Tuple[Dict[int, 
 
     leaders: Set[int] = {start_pc}
     for zi in insts:
-        if zi.op in ("rtrue", "rfalse", "ret_popped", "ret", "print_ret"):
+        if zi.op in ("rtrue", "rfalse", "ret_popped", "ret", "print_ret", "quit", "throw"):
             if zi.next_pc < end_pc:
                 leaders.add(zi.next_pc)
         elif zi.op == "jump" and zi.jump_target is not None:
@@ -442,7 +457,7 @@ def build_zcode_cfg(lifter: Any, start_pc: int, end_pc: int) -> Tuple[Dict[int, 
         succs: List[int] = []
         t_tgt: Optional[int] = None
         f_tgt: Optional[int] = None
-        if last.op in ("rtrue", "rfalse", "ret_popped", "ret", "print_ret"):
+        if last.op in ("rtrue", "rfalse", "ret_popped", "ret", "print_ret", "quit", "throw"):
             pass
         elif last.op == "jump" and last.jump_target is not None:
             if last.jump_target in inst_by_pc:
@@ -1029,11 +1044,90 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
         stack: List[str] = list(init_stack or [])
         cond_expr: Optional[str] = None
         silent_try_var: Optional[int] = None
+        in_mem_stream = False
         n_inst = len(blk.insts)
 
         for idx, zi in enumerate(blk.insts):
             is_last = (idx == n_inst - 1)
             op = zi.op
+
+            if op == "output_stream" and zi.ops:
+                s_num = zi.ops[0]
+                if isinstance(s_num, int):
+                    signed_s = s_num - 65536 if s_num >= 32768 else s_num
+                    if signed_s == 3:
+                        in_mem_stream = True
+                    elif signed_s == -3:
+                        in_mem_stream = False
+                    elif signed_s == 2:
+                        stmts.append("switch the story transcript on")
+                    elif signed_s == -2:
+                        stmts.append("switch the story transcript off")
+                continue
+
+            if op == "input_stream":
+                continue
+
+            if op in ("tokenise", "encode_text", "copy_table"):
+                continue
+
+            if op == "catch" and zi.store is not None:
+                if zi.store == 0:
+                    stack.append("__CATCH_FRAME__")
+                else:
+                    local_exprs[zi.store] = "__CATCH_FRAME__"
+                continue
+
+            if op == "throw" and zi.ops:
+                tv = _res_val(zi.ops[0], stack)
+                if tv == "1":
+                    stmts.append("stop the action")
+                elif tv == "0":
+                    stmts.append("continue the action")
+                elif tv and not tv.startswith("__"):
+                    stmts.append(f"decide on {tv}")
+                continue
+
+            if op == "check_unicode" and zi.store is not None:
+                if zi.store == 0:
+                    stack.append("__CAP__:unicode")
+                else:
+                    local_exprs[zi.store] = "__CAP__:unicode"
+                continue
+
+            if op == "check_arg_count" and is_last and zi.ops:
+                n_arg = _res_val(zi.ops[0], stack) or str(zi.ops[0])
+                cond_expr = f"arg_count is at least {n_arg}"
+                continue
+
+            if op == "scan_table" and zi.ops:
+                needle = _res_val(zi.ops[0], stack) or str(zi.ops[0])
+                if zi.store is not None:
+                    val_st = f"__SCAN_RESULT__:{needle}"
+                    if zi.store == 0:
+                        stack.append(val_st)
+                    else:
+                        local_exprs[zi.store] = val_st
+                if is_last:
+                    cond_expr = f"__SCAN_FOUND__:{needle}"
+                continue
+
+            if op in ("loadb", "loadw") and len(zi.ops) >= 2 and zi.ops[0] == 0 and isinstance(zi.ops[1], int) and zi.store is not None:
+                hdr_off = zi.ops[1] if op == "loadb" else zi.ops[1] * 2
+                hdr_map = {
+                    0x01: "flags1", 0x10: "flags2", 0x20: "screen_height",
+                    0x21: "screen_width", 0x22: "screen_width_units", 0x24: "screen_height_units",
+                }
+                if hdr_off in hdr_map:
+                    cap_tok = f"__HEADER_FLAG__:{hdr_map[hdr_off]}"
+                    if zi.store == 0:
+                        stack.append(cap_tok)
+                    else:
+                        local_exprs[zi.store] = cap_tok
+                    continue
+
+            if in_mem_stream and op in ("print", "print_ret", "print_paddr", "print_addr", "print_char", "print_num", "new_line"):
+                continue
 
             if op in ("print", "print_ret") and zi.text:
                 if zi.text == "[":
@@ -1264,6 +1358,26 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             if op == "quit":
                 stmts.append("stop game abruptly")
                 continue
+
+            if op in ("call_vs", "call_vs2", "call_vn", "call_vn2", "call_1s", "call_1n", "call_2s", "call_2n") and zi.ops and isinstance(zi.ops[0], tuple) and zi.ops[0][0] == "var":
+                tgt_expr = _res_val(zi.ops[0], stack)
+                arg_vals = [_res_val(a, stack) or str(a) for a in zi.ops[1:]]
+                arg_vals = [a for a in arg_vals if a and not a.startswith("__")]
+                if tgt_expr and tgt_expr.startswith("__FN__:"):
+                    resolved_fn = int(tgt_expr.split(":", 1)[1])
+                    zi = ZInst(zi.pc, zi.next_pc, zi.b0, op, ops=[resolved_fn] + list(zi.ops[1:]), store=zi.store, branch_on_true=zi.branch_on_true, branch_target=zi.branch_target)
+                else:
+                    lbl = tgt_expr if (tgt_expr and not tgt_expr.startswith("__")) else f"local_{zi.ops[0][1]}"
+                    call_desc = f"apply {lbl} to {', '.join(arg_vals)}" if arg_vals else f"apply {lbl}"
+                    if zi.store is not None:
+                        res_desc = f"(result of {lbl} applied to {', '.join(arg_vals)})" if arg_vals else f"(result of {lbl})"
+                        if zi.store == 0:
+                            stack.append(res_desc)
+                        else:
+                            local_exprs[zi.store] = res_desc
+                    elif silent_try_var is None:
+                        stmts.append(call_desc)
+                    continue
 
             if op == "call_1n" and zi.ops and isinstance(zi.ops[0], int):
                 fn = zi.ops[0]
@@ -2611,7 +2725,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 else_lines = _lift_region(f_blk, merge if merge is not None else stop, depth + 1) if (f_blk is not None and f_blk != merge and f_blk != stop) else []
                 visited_region.update(visited_after_then)
 
-                if cond and "__TABLE_ROW_IS_BLANK__" in cond:
+                if cond and ("__TABLE_ROW_IS_BLANK__" in cond or "__HEADER_FLAG__" in cond or "__CAP__" in cond or "__CATCH_FRAME__" in cond):
                     lines.extend(then_lines if then_lines else else_lines)
                 elif cond and (then_lines or else_lines):
                     if then_lines and else_lines:

@@ -612,3 +612,114 @@ def test_batch12_zcode_media_opcodes_lifting():
     assert "stop the sound of Sound 4" in lines
     assert "display the Figure of Figure 3" in lines
     assert "clear the Figure of Figure 3" in lines
+
+
+def test_batch13_zcode_streams_catch_throw_check_arg_count_and_header_flags():
+    """Verify Batch 13 Z-code decoding & CFG lifting: streams, catch/throw, check_arg_count, table/dict ops, header flags, check_unicode, and indirect calls."""
+    from uninform.bytecode import ZCodeLifter
+    from uninform.zcode_cfg import decode_z_inst, lift_routine_via_cfg
+    from uninform.model import WorldModel
+
+    buf = bytearray(0x400)
+    buf[0] = 8
+    struct.pack_into(">H", buf, 4, 0x100)
+    struct.pack_into(">H", buf, 14, 0x100)
+
+    # Routine 1 at 0x120: output_stream 3 + suppressed print + output_stream -3 + output_stream 2 + input_stream 0 + check_unicode + header loadb + tokenise/encode_text/copy_table + indirect call_vn2 + print "Visible." + rtrue
+    pc = 0x120
+    hidden_w = _encode_zword_triplet(13, 14, 5, end=True)  # "hi"
+    vis_w = _encode_zword_triplet(20, 16, 5, end=True)     # "ok"
+    code = bytearray([
+        # output_stream 3, 0x0080 (VAR:19 = 0xF3, types=01_00_11_11=0x4F)
+        0xF3, 0x4F, 3, 0x00, 0x80,
+        # print "hi" (inside stream 3 -> must NOT leak into visible prose)
+        0xB2, hidden_w[0], hidden_w[1],
+        # output_stream -3 (0xFFFD) (types=00_11_11_11=0x3F)
+        0xF3, 0x3F, 0xFF, 0xFD,
+        # output_stream 2 (transcript on) (types=01_11_11_11=0x7F)
+        0xF3, 0x7F, 2,
+        # input_stream 0 (VAR:20 = 0xF4, types=01_11_11_11=0x7F)
+        0xF4, 0x7F, 0,
+        # EXT check_unicode 0x00E9 -> local1 (0xBE, 12, types=00_11_11_11=0x3F, 0x00, 0xE9, store=1)
+        0xBE, 12, 0x3F, 0x00, 0xE9, 0x01,
+        # loadb 0, 1 -> local2 (2OP:16 = 0x10, ops=0, 1, store=2) -> flags1
+        0x10, 0, 1, 2,
+        # tokenise (VAR:27 = 0xFB, types=01_01_11_11=0x5F, ops=0x40, 0x50)
+        0xFB, 0x5F, 0x40, 0x50,
+        # encode_text (VAR:28 = 0xFC, types=01_01_01_01=0x55, ops=1, 2, 3, 4)
+        0xFC, 0x55, 1, 2, 3, 4,
+        # copy_table (VAR:29 = 0xFD, types=01_01_01_11=0x57, ops=1, 2, 3)
+        0xFD, 0x57, 1, 2, 3,
+        # indirect call_vn2 (local3, 7) (VAR:26 = 0xFA, types1=10_01_11_11=0x9F, types2=0xFF, var=3, imm=7)
+        0xFA, 0x9F, 0xFF, 3, 7,
+        # print "ok"
+        0xB2, vis_w[0], vis_w[1],
+        # rtrue
+        0xB0,
+    ])
+    buf[pc:pc + len(code)] = code
+
+    # Routine 2 at 0x180: catch -> local1; check_arg_count 2 (branch on true -> offset 5); throw 1, local1; rfalse
+    pc2 = 0x180
+    code2 = bytearray([
+        0xB9, 0x01,              # catch -> local1
+        0xFF, 0x7F, 2, 0xC5,     # check_arg_count 2 (branch true, 1-byte offset 5 -> next_pc + 3 = pc2+9)
+        0x3C, 1, 1,              # 2OP:28 throw (small const 1, var local1)
+        0xB1,                    # rfalse
+    ])
+    buf[pc2:pc2 + len(code2)] = code2
+
+    story = parse_zcode_to_story(bytes(buf))
+    lifter = ZCodeLifter(story, WorldModel())
+
+    # Verify check_unicode decoded as store instruction (not branch!)
+    cu_pc = pc + 5 + 3 + 4 + 3 + 3
+    zi_cu = decode_z_inst(lifter, cu_pc)
+    assert zi_cu is not None and zi_cu.op == "check_unicode" and zi_cu.store == 1 and zi_cu.next_pc == cu_pc + 6
+
+    lines = lift_routine_via_cfg(lifter, "b13_streams", pc, pc + len(code))
+    joined = "\n".join(lines)
+    assert "switch the story transcript on" in joined
+    assert 'say "ok"' in joined
+    assert 'say "hi"' not in joined  # suppressed inside memory stream 3!
+    assert "apply " in joined and " to 7" in joined  # indirect call preserved!
+
+    # Verify catch / check_arg_count / throw decoding & lifting
+    zi_catch = decode_z_inst(lifter, pc2)
+    assert zi_catch is not None and zi_catch.op == "catch" and zi_catch.store == 1
+    zi_cac = decode_z_inst(lifter, pc2 + 2)
+    assert zi_cac is not None and zi_cac.op == "check_arg_count" and zi_cac.branch_on_true is True
+    zi_throw = decode_z_inst(lifter, pc2 + 6)
+    assert zi_throw is not None and zi_throw.op == "throw"
+    lines2 = lift_routine_via_cfg(lifter, "b13_unwind", pc2, pc2 + len(code2))
+    assert any("arg_count is less than 2" in ln for ln in lines2)
+    assert any("stop the action" in ln for ln in lines2)
+
+
+def test_batch13_glulx_indirect_calls_gestalt_streams_catch_throw():
+    """Verify Batch 13 Glulx CFG lifting: gestalt, Glk streams, mcopy/mzero, catch/throw, and indirect calls."""
+    from types import SimpleNamespace
+    from uninform.glulx_cfg import lift_glulx_routine_via_cfg
+    from uninform.bytecode import GlulxInstruction, GlulxOperand
+    from uninform.model import WorldModel
+
+    op = lambda kind, val, mode=1: GlulxOperand(kind=kind, val=val, mode=mode)
+    dummy_story = SimpleNamespace(all_strings={0x300: "Glulx stream ok."}, objects=[], objects_by_addr={})
+    dummy_lifter = SimpleNamespace(story=dummy_story, model=WorldModel(), data=b"\x00" * 0x400, ramstart=0x200)
+
+    insts = [
+        GlulxInstruction(0x100, 0x100, "gestalt", [op("const", 4), op("const", 0), op("local", 1)]),
+        GlulxInstruction(0x106, 0x149, "setiosys", [op("const", 2), op("const", 0)]),
+        GlulxInstruction(0x10C, 0x103, "mcopy", [op("const", 16), op("const", 0x220), op("const", 0x240)]),
+        GlulxInstruction(0x114, 0x102, "mzero", [op("const", 16), op("const", 0x260)]),
+        GlulxInstruction(0x11A, 0x130, "glk", [op("const", 0x0043), op("const", 3), op("const", 0, mode=0)]),
+        GlulxInstruction(0x122, 0x162, "callfii", [op("local", 2), op("const", 5), op("const", 9), op("const", 0, mode=0)]),
+        GlulxInstruction(0x12A, 0x72, "streamstr", [op("const", 0x300)]),
+        GlulxInstruction(0x130, 0x32, "catch", [op("local", 3), op("const", 0)]),
+        GlulxInstruction(0x136, 0x33, "throw", [op("const", 1), op("local", 3)]),
+    ]
+    lines = lift_glulx_routine_via_cfg(dummy_lifter, "b13_glulx", insts)
+    joined = "\n".join(lines)
+    assert "apply " in joined and " to 5, 9" in joined
+    assert 'say "Glulx stream ok."' in joined
+    assert "stop the action" in joined
