@@ -560,17 +560,29 @@ class Inform7CodeGenerator:
                         custom_rulebooks.add(target)
 
             m_while = re.search(r"\bwhile\s+([a-zA-Z0-9_\-\'\s]+?)(?:\s+(?:when|during)|:|$|\.)", r.heading)
-            if m_while:
+            h_low = r.heading.lower()
+            if m_while and not (
+                "supplying a missing noun" in h_low
+                or "supplying a missing second noun" in h_low
+            ):
                 w_act = m_while.group(1).strip()
                 w_low = w_act.lower()
                 all_actions = set(STANDARD_ACTIONS) | {a[0].lower() for a in self.model.custom_actions}
+                action_stems = set(all_actions)
+                for sa in all_actions:
+                    stem = re.sub(r"\s+it(?:\s+.*)?$", "", sa).strip()
+                    if stem:
+                        action_stems.add(stem)
                 if (
                     w_low not in STANDARD_ACTIVITIES
                     and not any(w_low.startswith(sa) for sa in STANDARD_ACTIVITIES)
                     and w_low not in {s.lower() for s in self.model.scenes}
                     and not w_low.startswith("quip-")
-                    and w_low not in all_actions
-                    and not any(w_low.startswith(sa) or w_low.endswith(sa) for sa in all_actions)
+                    and w_low not in action_stems
+                    and not any(
+                        w_low.startswith(sa + " ") or w_low.endswith(" " + sa)
+                        for sa in action_stems
+                    )
                     and any(w.endswith("ing") for w in w_low.split()[:2])
                 ):
                     custom_noarg_activities.add(w_act)

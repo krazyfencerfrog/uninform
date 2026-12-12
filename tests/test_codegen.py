@@ -460,3 +460,40 @@ def test_codegen_batch6_scenes_scoring_time_and_kovs():
 
 
 
+def test_codegen_while_action_not_emitted_as_activity():
+    """Verify two-noun action stems and supplying-a-missing-noun rules do not emit bogus activity declarations."""
+    model = WorldModel()
+    model.metadata = StoryMetadata(title="Rigging Test", author="Tester")
+    model.rooms["deck"] = Room(name="deck")
+    model.player.start_location = "deck"
+    model.custom_actions = [("splicing it to", "two things")]
+    model.rules = [
+        Rule(
+            heading="Rule for supplying a missing second noun while splicing",
+            multiline_body=['say "You splice it to the spar."'],
+        ),
+        Rule(
+            heading="Rule for supplying a missing noun while mooring",
+            multiline_body=['say "You moor the skiff."'],
+        ),
+        Rule(
+            heading="Before printing the name of something while splicing the rope",
+            multiline_body=['say "frayed "'],
+        ),
+        Rule(
+            heading="Before printing the name of something while setting the dial",
+            multiline_body=['say "calibrated "'],
+        ),
+        Rule(
+            heading="Before printing the name of something while cataloging cargo",
+            multiline_body=['say "logged "'],
+        ),
+    ]
+
+    src = decompile_to_source(model)
+    assert "Splicing it to is an action applying to two things." in src
+    assert "Splicing is an activity." not in src
+    assert "Mooring is an activity." not in src
+    assert "Splicing the rope is an activity." not in src
+    assert "Setting the dial is an activity." not in src
+    assert "Cataloging cargo is an activity." in src
