@@ -1390,6 +1390,19 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     else:
                         v1 = _res_val(zi.ops[0], stack)
                         v2 = _res_val(zi.ops[1], stack)
+                        _gv_info = getattr(lifter, "gv_var_info", {})
+                        def _is_num_expr(expr: Optional[str]) -> bool:
+                            if not expr:
+                                return False
+                            if expr in ("the number understood", "the score", "turn count", "the turn count"):
+                                return True
+                            if expr in _gv_info and _gv_info[expr][0] == "number that varies":
+                                return True
+                            return False
+                        if isinstance(zi.ops[1], int) and _is_num_expr(v1):
+                            v2 = str(zi.ops[1] - 65536 if zi.ops[1] >= 0x8000 else zi.ops[1])
+                        elif isinstance(zi.ops[0], int) and _is_num_expr(v2):
+                            v1 = str(zi.ops[0] - 65536 if zi.ops[0] >= 0x8000 else zi.ops[0])
                         if v1 and v2:
                             t_cmp = try_format_time_comparison(v1, "is", v2)
                             if t_cmp:

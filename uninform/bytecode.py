@@ -3798,7 +3798,7 @@ class ZCodeLifter:
                     s_init_z = self.resolve_string_block(wv_z) if wv_z >= 0x100 else None
                     if sl_z in z_time_slots:
                         self.gv_var_info[vname_z] = ("time that varies", format_minutes_as_time(wv_z))
-                    elif s_init_z is not None or (sl_z in z_text_slots and sl_z not in z_math_slots):
+                    elif (s_init_z is not None or sl_z in z_text_slots) and sl_z not in z_math_slots:
                         init_z = f'"{_safe_i7_string(s_init_z)}"' if s_init_z is not None else '""'
                         self.gv_var_info[vname_z] = ("text that varies", init_z)
                     elif sl_z in z_truth_slots and sl_z not in z_math_slots:
@@ -4640,6 +4640,8 @@ class ZCodeLifter:
             return "turn count"
         if var == getattr(self, "time_var", None):
             return "the time of day"
+        if var == getattr(self, "parsed_number_var", None) or (self.player_var == 0x3c and var == 87):
+            return "the number understood"
         if var == 58 and self.player_var == 0x3c:
             return "left hand status line"
         if var == 59 and self.player_var == 0x3c:
@@ -4662,9 +4664,12 @@ class ZCodeLifter:
         """Resolve an Inform 7 string block in RAM (constant or routine-backed) to its underlying text."""
         data = self.data
         min_blk = max(64, getattr(self.parser, "globals_addr", 0x100))
-        if not (min_blk <= addr < len(data) - 4):
+        max_blk = min(self.parser.high_mem, len(data) - 4)
+        if not (min_blk <= addr < max_blk):
             return None
         tag = (data[addr] << 8) | data[addr + 1]
+        if tag not in (0x23, 0x60, 0x61, 0x62):
+            return None
         p = (data[addr + 2] << 8) | data[addr + 3]
         s_addr = p * self.scale
         if tag == 0x61 and self.parser.high_mem <= s_addr < len(data) and data[s_addr] <= 15 and data[s_addr+1:s_addr+4] == b"\x0d\x20\x01":

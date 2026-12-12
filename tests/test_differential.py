@@ -1591,3 +1591,47 @@ Carry out inspecting the pier:
     # Recompilation must succeed with zero syntax/unterminated-string errors
     recomp_story = compile_source(decomp, target_format="z8", build_dir=tmp_path / "recomp_i17_z8")
     assert recomp_story.is_file()
+
+
+@pytest.mark.skipif(not DFROTZ_BIN or not NI_BIN or not I6_BIN, reason="dfrotz or ni toolchain missing")
+def test_zcode_negative_init_global_and_number_understood_differential(tmp_path):
+    """Regression test for #18: negative-init globals stay numeric and parsed_number (global_87) lifts as the number understood."""
+    source = """"Vault Dial" by "Tester"
+
+The Vault Room is a room. "A steel safe stands in the corner."
+The pressure offset is a number that varies. The pressure offset is -3.
+
+Dialing is an action applying to one number.
+Understand "dial [number]" as dialing.
+
+Instead of jumping:
+	increase the pressure offset by 1;
+	say "Offset is now [pressure offset].".
+
+Carry out dialing:
+	if the number understood is 41:
+		say "Lock clicked open at offset [pressure offset]!";
+	otherwise:
+		increase the pressure offset by 1;
+		say "Wrong code. Offset is now [pressure offset].".
+"""
+
+    orig_story = compile_source(source, target_format="z8", build_dir=tmp_path / "orig_i18_z8")
+    world = parse_zcode(orig_story.read_bytes())
+    decomp = decompile_to_source(world)
+
+    assert "is -3." in decomp, f"Negative-init global lost or misclassified:\n{decomp}"
+    assert "text that varies" not in decomp.lower(), f"Negative-init global misclassified as text:\n{decomp}"
+    assert "global_87" not in decomp, f"Leaked global_87 instead of the number understood:\n{decomp}"
+    assert "the number understood is 41" in decomp.lower(), f"Missing numeric comparison on the number understood:\n{decomp}"
+
+    recomp_story = compile_source(decomp, target_format="z8", build_dir=tmp_path / "recomp_i18_z8")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name="neg_global_and_number_understood",
+        description="Verify negative-init global arithmetic and number understood matching",
+        goal_type="explore",
+        commands=["jump", "jump", "jump"],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Negative-init global / number understood mismatch on z8: {rep.summary}"
