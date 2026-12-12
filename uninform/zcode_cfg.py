@@ -526,7 +526,18 @@ def find_natural_loops(blocks: Dict[int, BasicBlock], entry: int) -> Dict[int, S
 
 
 def _safe_i7_str(s: str) -> str:
+    s = s.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    s = re.sub(r"\n{2,}", "[paragraph break]", s)
+    s = s.replace("\n", "[line break]")
     return s.replace('"', "'")
+
+
+def _is_i6_debug_trace(s: str) -> bool:
+    s_st = s.strip()
+    return bool(
+        re.match(r"^\[(?:stopped|failed|succeeded|rule|scene|action|listing|end)\b[^\]]*\]$", s_st, re.IGNORECASE)
+        or (s_st.startswith("[") and ": " in s_st[:16] and s_st.endswith("]"))
+    )
 
 
 def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int, _text_depth: int = 0) -> List[str]:
@@ -610,7 +621,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
 
             if op in ("print", "print_ret") and zi.text:
                 sc = _safe_i7_str(zi.text)
-                if sc and not (sc.startswith("[") and ": " in sc[:8]):
+                if sc and not _is_i6_debug_trace(sc):
                     stmts.append(f'say "{sc}"')
                 continue
 
@@ -625,7 +636,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 s_v = _decode_sa(zi.ops[0] * scale)
                 if s_v:
                     sc = _safe_i7_str(s_v)
-                    if sc and not (sc.startswith("[") and ": " in sc[:8]):
+                    if sc and not _is_i6_debug_trace(sc):
                         stmts.append(f'say "{sc}"')
                 continue
 

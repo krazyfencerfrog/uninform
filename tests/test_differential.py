@@ -1564,3 +1564,30 @@ Instead of taking the copper ingot:
     )
     rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
     assert rep.matches, f"Numeric-unit KOV mismatch on {fmt}: {rep.summary}"
+
+
+@pytest.mark.skipif(not DFROTZ_BIN or not NI_BIN or not I6_BIN, reason="dfrotz or ni toolchain missing")
+def test_zcode_custom_rulebook_no_stopped_sentinel_or_kit_leak(tmp_path):
+    """Regression test for #17: following a custom rulebook on Z-code never leaks [stopped: success] or FollowRulebook kit internals."""
+    source = """"Pier Watch" by "Tester"
+
+The Pier is a room. "Salt spray mists the pilings."
+
+Inspecting the pier is an action applying to nothing.
+Understand "inspect pier" as inspecting the pier.
+
+Carry out inspecting the pier:
+	follow the every turn rules;
+	say "The mooring lines hold fast.".
+"""
+
+    orig_story = compile_source(source, target_format="z8", build_dir=tmp_path / "orig_i17_z8")
+    world = parse_zcode(orig_story.read_bytes())
+    decomp = decompile_to_source(world)
+
+    assert "[stopped:" not in decomp.lower(), f"Leaked [stopped: ...] debug trace sentinel:\n{decomp}"
+    assert "fatal programming error" not in decomp.lower(), f"Leaked I6 kit routine body:\n{decomp}"
+
+    # Recompilation must succeed with zero syntax/unterminated-string errors
+    recomp_story = compile_source(decomp, target_format="z8", build_dir=tmp_path / "recomp_i17_z8")
+    assert recomp_story.is_file()

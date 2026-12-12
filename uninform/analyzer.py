@@ -2654,7 +2654,13 @@ class StoryAnalyzer:
                 if lifted_bodies < 60 and lifter.parser.high_mem <= p_addr < len(lifter.data) - 4:
                     try:
                         cand = lift_routine_via_cfg(lifter, p_head, p_addr + 1, min(p_addr + 320, len(lifter.data)))
-                        if cand and len(cand) <= 35:
+                        is_i6_kit_routine = bool(
+                            cand and any(
+                                "*** Fatal programming error" in ln or "[stopped:" in ln
+                                for ln in cand
+                            )
+                        )
+                        if cand and len(cand) <= 35 and not is_i6_kit_routine:
                             p_lines = cand
                             lifted_bodies += 1
                     except Exception:
