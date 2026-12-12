@@ -554,8 +554,14 @@ class StoryAnalyzer:
             clean_name = t_name
             needs_alias = False
 
+            if "," in clean_name:
+                clean_name = re.sub(r",\s*", "-", clean_name).replace(" ", "-")
+                needs_alias = True
             if " and " in clean_name:
                 clean_name = clean_name.replace(" and ", "-and-")
+                needs_alias = True
+            if " with " in clean_name:
+                clean_name = clean_name.replace(" with ", "-with-")
                 needs_alias = True
 
             if kind == "quip" or (" " in clean_name and any(v in clean_name.lower().split() for v in ("is", "are", "was", "were", "called", "never", "has", "have", "not", "part"))):
@@ -601,7 +607,12 @@ class StoryAnalyzer:
                 thing_rename_map[t_name] = clean_name
                 if not printed_name:
                     printed_name = orig_t_name
-                model.understand_directives.append(UnderstandDirective(patterns=[orig_t_name.lower()], target=clean_name))
+                alias_pats = [re.sub(r",\s*", " ", orig_t_name.lower()).strip()]
+                _stop_w = {"the", "a", "an", "and", "of", "with", "in", "on", "to", "for", "by"}
+                for _tok_w in re.findall(r"[a-z0-9']+", orig_t_name.lower()):
+                    if len(_tok_w) >= 2 and _tok_w not in _stop_w and _tok_w not in alias_pats:
+                        alias_pats.append(_tok_w)
+                model.understand_directives.append(UnderstandDirective(patterns=alias_pats, target=clean_name))
                 t_name = clean_name
 
             seen_nouns.add(t_name.lower())
@@ -3088,7 +3099,7 @@ class StoryAnalyzer:
                         ref_fns_g.add(int(m_f.group(1), 16))
 
             for r in model.rules:
-                _scan_glx_lines(list(r.code_actions or []) + list(r.multiline_body or []))
+                _scan_glx_lines(([r.body_text] if r.body_text else []) + list(r.code_actions or []) + list(r.multiline_body or []))
 
             for p_addr, arity in sorted(ref_phrases_g):
                 if arity == 0:

@@ -3092,3 +3092,157 @@ Instead of doing something other than examining to the Workbench:
     ]:
         assert phrase in orig_full, f"Missing {phrase!r} in orig {fmt}"
         assert phrase in recomp_full, f"Missing {phrase!r} in recomp {fmt}"
+
+
+@pytest.mark.skipif(
+    not (NI_BIN and I6_BIN and GLULXE_BIN and DFROTZ_BIN),
+    reason="Inform 7 compiler or interpreters not available",
+)
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch15_name_collisions_i6_interop_and_2nd_pass_idempotency(tmp_path, fmt):
+    """Batch 15: verify reserved-word/suffix name collisions, raw I6 interop, 2nd-pass fixed-point stability, and Inform7Solver integration."""
+    from uninform.solver import Inform7Solver
+
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+
+    # 1. Reserved words, commas, digits, leading articles, and overlapping multi-word suffixes
+    col_src = """"Collision Lab" by "Tester"
+
+The Hall of Mirrors is a room. "A gleaming hall with numbered pillars."
+Room 101 is north of the Hall of Mirrors. "An office labeled 101."
+
+The shaker_obj is a thing in the Hall of Mirrors. The printed name of shaker_obj is "Salt and Pepper Shaker". Understand "salt", "and", "pepper", "shaker" as shaker_obj. The description of shaker_obj is "A combined shaker."
+The hinged_box is an openable closed container in the Hall of Mirrors. The printed name of hinged_box is "Box with Brass Hinges". Understand "box", "with", "brass", "hinges" as hinged_box.
+The iron key is in the Hall of Mirrors. The description of the iron key is "A plain iron key."
+The red iron key is in the Hall of Mirrors. The description of the red iron key is "A painted key."
+The coin_obj is a thing in Room 101. The printed name of coin_obj is "Gold, Silver, and Bronze Coin". Understand "gold", "silver", "bronze", "coin" as coin_obj.
+The container_obj is a thing in Room 101. The printed name of container_obj is "the antique container". Understand "antique", "container" as container_obj.
+"""
+    col_b1 = compile_source(col_src, target_format=fmt, build_dir=tmp_path / f"b15_col_{fmt}_1")
+    col_m1 = parse_zcode(col_b1.read_bytes()) if fmt == "z8" else StoryAnalyzer(parse_glulx(col_b1.read_bytes())).analyze()
+    col_d1 = decompile_to_source(col_m1)
+    col_b2 = compile_source(col_d1, target_format=fmt, build_dir=tmp_path / f"b15_col_{fmt}_2")
+    col_wt = Walkthrough(
+        name=f"b15_col_{fmt}",
+        description="Verify reserved-word and overlapping-suffix entity parity",
+        goal_type="explore",
+        commands=[
+            "examine shaker", "open box", "examine iron key", "examine red iron key",
+            "north", "take coin", "examine antique container",
+        ],
+    )
+    col_rep = DifferentialTester(runner).compare(col_b1, col_b2, col_wt)
+    assert col_rep.matches, f"Batch 15 collision mismatch ({fmt}): {col_rep.summary}"
+
+    # 2. Raw Inform 6 Interop (Include (- ... -))
+    i6_src = """"I6 Interop Lab" by "Tester"
+
+Include (-
+[ CustomI6Double x;
+    return x * 2;
+];
+-).
+
+To decide what number is doubled (N - a number): (- CustomI6Double({N}) -).
+
+The Studio is a room. "A studio with an antique clock."
+The antique clock is in the Studio.
+The clock-ticks is a number that varies. The clock-ticks is 7.
+Instead of examining the antique clock:
+	say "Clock value is [doubled clock-ticks].".
+"""
+    i6_b1 = compile_source(i6_src, target_format=fmt, build_dir=tmp_path / f"b15_i6_{fmt}_1")
+    i6_m1 = parse_zcode(i6_b1.read_bytes()) if fmt == "z8" else StoryAnalyzer(parse_glulx(i6_b1.read_bytes())).analyze()
+    i6_d1 = decompile_to_source(i6_m1)
+    i6_b2 = compile_source(i6_d1, target_format=fmt, build_dir=tmp_path / f"b15_i6_{fmt}_2")
+    i6_wt = Walkthrough(f"b15_i6_{fmt}", "Verify raw I6 routine interop", "explore", ["examine antique clock"])
+    i6_rep = DifferentialTester(runner).compare(i6_b1, i6_b2, i6_wt)
+    assert i6_rep.matches, f"Batch 15 I6 interop mismatch ({fmt}): {i6_rep.summary}"
+    assert "Clock value is 14." in runner.run(i6_b2, i6_wt.commands).raw_output
+
+    # 3. 2nd-Pass Roundtrip Fixed-Point Stability + Inform7Solver Integration
+    fp_src = """"Fixed Point Lab" by "Tester"
+
+The Atrium is a room. "A sunlit atrium."
+The Vault is a room. "A steel vault."
+The steel door is a locked lockable door. It is north of the Atrium and south of the Vault.
+The brass key is in the Atrium. The matching key of the steel door is the brass key.
+The marble chest is a closed openable container in the Vault.
+The ruby is in the marble chest.
+The score-counter is a number that varies. The score-counter is 0.
+
+Instead of examining the ruby:
+	increase score-counter by 5;
+	say "The ruby gleams ([score-counter]).".
+"""
+    fp_b1 = compile_source(fp_src, target_format=fmt, build_dir=tmp_path / f"b15_fp_{fmt}_1")
+    fp_m1 = parse_zcode(fp_b1.read_bytes()) if fmt == "z8" else StoryAnalyzer(parse_glulx(fp_b1.read_bytes())).analyze()
+    fp_d1 = decompile_to_source(fp_m1)
+    fp_b2 = compile_source(fp_d1, target_format=fmt, build_dir=tmp_path / f"b15_fp_{fmt}_2")
+    fp_m2 = parse_zcode(fp_b2.read_bytes()) if fmt == "z8" else StoryAnalyzer(parse_glulx(fp_b2.read_bytes())).analyze()
+    fp_d2 = decompile_to_source(fp_m2)
+    fp_b3 = compile_source(fp_d2, target_format=fmt, build_dir=tmp_path / f"b15_fp_{fmt}_3")
+    fp_m3 = parse_zcode(fp_b3.read_bytes()) if fmt == "z8" else StoryAnalyzer(parse_glulx(fp_b3.read_bytes())).analyze()
+    fp_d3 = decompile_to_source(fp_m3)
+
+    assert fp_d1.lower() == fp_d2.lower(), f"2nd-pass structural drift on {fmt}"
+    assert fp_d2 == fp_d3, f"Exact fixed-point drift on pass 3 ({fmt})"
+
+    fp_wt = Walkthrough(
+        f"b15_fp_{fmt}",
+        "Verify 2nd-pass fixed point parity",
+        "explore",
+        ["take brass key", "unlock steel door with brass key", "open steel door", "north", "open marble chest", "examine ruby", "examine ruby"],
+    )
+    assert DifferentialTester(runner).compare(fp_b1, fp_b2, fp_wt).matches
+    assert DifferentialTester(runner).compare(fp_b2, fp_b3, fp_wt).matches
+
+    # Run Inform7Solver on reconstructed model and verify all generated walkthroughs
+    solver_wts = Inform7Solver(fp_m1).find_all_walkthroughs()
+    assert len(solver_wts) >= 2
+    for swt in solver_wts:
+        srep = DifferentialTester(runner).compare(fp_b1, fp_b2, swt)
+        assert srep.matches, f"Solver walkthrough {swt.name} mismatch ({fmt}): {srep.summary}"
+
+
+_NI_6L38 = Path(__file__).resolve().parent.parent / "toolchain/lib/x86_64-linux-gnu/inform7-ide/retrospective/6L38/ni"
+_INT_6L38 = Path(__file__).resolve().parent.parent / "toolchain/share/inform7-ide/retrospective/6L38/Internal"
+
+
+@pytest.mark.skipif(
+    not (_NI_6L38.is_file() and _INT_6L38.is_dir() and NI_BIN and I6_BIN and GLULXE_BIN and DFROTZ_BIN),
+    reason="Inform 7 6L38 retrospective compiler or interpreters not available",
+)
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch15_legacy_6l38_cross_version_differential(tmp_path, fmt):
+    """Batch 15: verify decompiling real Inform 7 6L38 binaries and recompiling cleanly under 6M62."""
+    src = """"Legacy 6L38 Lab" by "Tester"
+
+The Archive is a room. "Dusty shelves line the room."
+The Study is north of the Archive. "A quiet study."
+The bronze key is in the Archive. "A heavy bronze key."
+The oak chest is a closed openable container in the Study.
+The scroll is in the oak chest.
+
+Instead of examining the scroll:
+	say "The scroll reads: Built with 6L38.".
+"""
+    b_6l38 = compile_source(
+        src,
+        target_format=fmt,
+        build_dir=tmp_path / f"b15_6l38_{fmt}",
+        ni_bin=_NI_6L38,
+        internal_dir=_INT_6L38,
+    )
+    m = parse_zcode(b_6l38.read_bytes()) if fmt == "z8" else StoryAnalyzer(parse_glulx(b_6l38.read_bytes())).analyze()
+    d = decompile_to_source(m)
+    b_recomp = compile_source(d, target_format=fmt, build_dir=tmp_path / f"b15_6l38_{fmt}_recomp")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        f"b15_6l38_{fmt}",
+        "Verify 6L38 cross-version parity",
+        "explore",
+        ["examine bronze key", "take bronze key", "north", "open oak chest", "examine scroll"],
+    )
+    rep = DifferentialTester(runner).compare(b_6l38, b_recomp, wt)
+    assert rep.matches, f"6L38 cross-version mismatch ({fmt}): {rep.summary}"

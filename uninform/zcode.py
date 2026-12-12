@@ -71,6 +71,7 @@ class ZMachineParser:
         self.static_mem = struct.unpack(">H", data[14:16])[0]
         self.serial = data[18:24].decode("latin1", errors="ignore")
         self.abbrev_addr = struct.unpack(">H", data[24:26])[0]
+
         self.alphabet_table_addr = struct.unpack(">H", data[0x34:0x36])[0] if self.version >= 5 else 0
         self.header_ext_addr = struct.unpack(">H", data[0x36:0x38])[0] if self.version >= 5 else 0
 
@@ -237,6 +238,8 @@ class ZMachineParser:
         """Parse object table in Z-machine v1-v8 format."""
         defaults_words = 31 if self.version <= 3 else 63
         obj_tree_start = self.obj_table_addr + defaults_words * 2
+        if self.obj_table_addr == 0 or obj_tree_start >= len(self.data):
+            return []
         entry_size = 9 if self.version <= 3 else 14
 
         objects: List[ZObject] = []
@@ -593,7 +596,7 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
 
         best_match: Optional[List[int]] = None
         best_nz = 0
-        for pos in range(0, parser.static_mem - total_bytes):
+        for pos in range(0, min(parser.static_mem, len(data)) - total_bytes):
             words = [struct.unpack(">H", data[pos+i*2:pos+(i+1)*2])[0] for i in range(num_rooms * num_dirs)]
             if all(w == 0 or w in valid_dest_nums for w in words):
                 nz = sum(1 for w in words if w != 0)
@@ -1493,21 +1496,22 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
         and parser.static_mem > 0x40
     ):
         known_addrs = set(rule_routines.values())
-        ram_min, ram_max = 0x40, parser.static_mem
+        ram_limit = min(parser.static_mem, len(data))
+        ram_min, ram_max = 0x40, ram_limit
         known_table_positions = []
         for a_k in known_addrs:
             pat_k = struct.pack(">H", a_k // scale)
-            p_k = data.find(pat_k, 0x40, parser.static_mem)
+            p_k = data.find(pat_k, 0x40, ram_limit)
             if p_k != -1:
                 known_table_positions.append(p_k)
         if known_table_positions:
             ram_min = max(0x40, min(known_table_positions) - 0x400)
-            ram_max = min(parser.static_mem, max(known_table_positions) + 0x400)
+            ram_max = min(ram_limit, max(known_table_positions) + 0x400)
         min_code = min(known_addrs) - 0x3000 if known_addrs else parser.high_mem
         max_code = max(known_addrs) + 0x4000 if known_addrs else len(data)
         harvested = 0
         pos_rb = ram_min & ~1
-        while pos_rb < ram_max - 4 and harvested < 80:
+        while pos_rb + 2 <= ram_max and pos_rb < ram_max - 4 and harvested < 80:
             w = struct.unpack(">H", data[pos_rb:pos_rb+2])[0]
             if w != 0xffff and w != 0x0000:
                 addr_c = w * scale
@@ -1518,7 +1522,7 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                 ):
                     near_term = any(
                         struct.unpack(">H", data[t:t+2])[0] == 0xffff
-                        for t in range(pos_rb + 2, min(ram_max, pos_rb + 26), 2)
+                        for t in range(pos_rb + 2, min(ram_max - 1, pos_rb + 26), 2)
                     )
                     if near_term and data[addr_c + 1] not in (0x00, 0xb0, 0xb1):
                         sl_c = data[addr_c + 1 : min(addr_c + 24, len(data))]

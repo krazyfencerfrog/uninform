@@ -788,3 +788,76 @@ def test_batch14_mstack_action_variables_missing_noun_and_codegen():
     src_out = decompile_to_source(model_g)
     assert "The examining action has a number called act var 20012 1." in src_out
     assert 'Understand "zap" or "zap [something]" as zapping.' in src_out
+
+
+def test_batch15_malformed_binary_fuzzing_and_legacy_v5_scale4():
+    """Batch 15: verify malformed binary resilience (zcode/glulx/blorb), legacy v5 scale=4 lifting, and reserved-word entity codegen."""
+    from uninform.glulx import parse_glulx, GlulxError
+    from uninform.blorb import parse_blorb, BlorbError
+    from uninform.bytecode import ZCodeLifter
+    from uninform.zcode_cfg import lift_routine_via_cfg
+    from uninform.model import WorldModel, Room, Thing, Player
+    from uninform.codegen import decompile_to_source
+
+    # 1. Malformed / truncated / corrupted binary fuzzing across zcode, glulx, blorb
+    malformed_samples = [
+        b"",
+        b"\x05\x00\x00\x00",
+        bytes([8]) + b"\x00" * 63,
+        bytes([8]) + b"\xff" * 127,
+        bytes([5]) + b"\x00" * 9 + struct.pack(">H", 0x0040) + b"\x00" * 52 + b"\xff" * 64,
+        b"Glul" + b"\x00" * 32,
+        b"Glul\x00\x03\x01\x02" + b"\xff" * 60,
+        b"FORM\x00\x00\x00\x04IFRS",
+        b"FORM\xff\xff\xff\xffIFRSRIdx\xff\xff\xff\xff\x00\x00\x00\x01",
+        b"FORM\x00\x00\x00\x14IFRSRIdx\x00\x00\x00\x08\x00\x00\x00\x05",
+        bytes(range(256)),
+    ]
+    for blob in malformed_samples:
+        try:
+            parse_zcode(blob)
+        except ValueError:
+            pass
+        try:
+            parse_glulx(blob)
+        except (ValueError, GlulxError):
+            pass
+        try:
+            parse_blorb(blob)
+        except (ValueError, BlorbError):
+            pass
+
+    # 2. Legacy Z-machine v5 (scale=4) packed address lifting (6G60/6L38 v5 compatibility)
+    buf = bytearray(0x400)
+    buf[0] = 5  # Z-machine v5 -> scale = 4
+    buf[18:24] = b"140501"
+    struct.pack_into(">H", buf, 4, 0x100)   # high_mem
+    struct.pack_into(">H", buf, 14, 0x100)  # static_mem
+    # Place encoded Z-string "ok" at byte addr 0x200 (packed addr = 0x200 // 4 = 0x0080)
+    ok_w = _encode_zword_triplet(20, 16, 5, end=True)
+    buf[0x200:0x202] = ok_w
+    # Routine at 0x120 (0 locals): print_paddr 0x0080 (0x8D 0x00 0x80), rtrue (0xB0)
+    buf[0x120:0x125] = bytes([0, 0x8D, 0x00, 0x80, 0xB0])
+    story_v5 = parse_zcode_to_story(bytes(buf))
+    lifter_v5 = ZCodeLifter(story_v5, WorldModel())
+    assert lifter_v5.scale == 4
+    lifted_v5 = lift_routine_via_cfg(lifter_v5, "Instead of waiting", 0x121, 0x126)
+    assert any("ok" in ln for ln in lifted_v5)
+
+    # 3. Reserved-word & overlapping-suffix entity codegen safety
+    wm = WorldModel()
+    wm.rooms["Hall of Mirrors"] = Room(name="Hall of Mirrors", description="A gleaming hall.")
+    wm.rooms["Room 101"] = Room(name="Room 101", description="An office.")
+    wm.player = Player(start_location="Hall of Mirrors")
+    wm.things["iron key"] = Thing(name="iron key", kind="thing", location="Hall of Mirrors")
+    wm.things["red iron key"] = Thing(name="red iron key", kind="thing", location="Hall of Mirrors")
+    wm.things["Salt-and-Pepper Shaker"] = Thing(
+        name="Salt-and-Pepper Shaker",
+        kind="thing",
+        location="Hall of Mirrors",
+        printed_name="Salt and Pepper Shaker",
+    )
+    src_out = decompile_to_source(wm)
+    assert "A thing called the iron key is in the Hall of Mirrors." in src_out
+    assert "A thing called the red iron key is in the Hall of Mirrors." in src_out
+    assert 'The printed name of the Salt-and-Pepper Shaker is "Salt and Pepper Shaker".' in src_out or 'The printed name of Salt-and-Pepper Shaker is "Salt and Pepper Shaker".' in src_out
