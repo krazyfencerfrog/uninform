@@ -146,6 +146,7 @@ class GlulxStory:
     custom_attributes: Dict[int, str] = field(default_factory=dict)
     grammar_directives: List[Tuple[str, str, Optional[str]]] = field(default_factory=list)
     rule_routines: Dict[str, int] = field(default_factory=dict)
+    rule_addr_to_name: Dict[int, str] = field(default_factory=dict)
     custom_kinds: List[Tuple[str, str]] = field(default_factory=list)
     action_arities: Dict[str, str] = field(default_factory=dict)
     out_of_world_actions: List[str] = field(default_factory=list)
@@ -573,7 +574,7 @@ class GlulxParser:
         rule_strings: List[Tuple[int, str]] = []
         rule_prefixes = (
             "Instead of ", "After ", "Before ", "Check ", "Carry out ",
-            "Report ", "Every turn", "When ", "At ", "Rule for ", "Does the player mean",
+            "Report ", "Every turn", "When ", "At ", "Rule for ", "For ", "Does the player mean",
             "Persuasion ", "A persuasion ", "Unsuccessful attempt", "An unsuccessful attempt"
         )
 
@@ -684,6 +685,7 @@ class GlulxParser:
 
         # 3. Extract rule routine pairings from PrintRule
         rule_routines: Dict[str, int] = {}
+        rule_addr_to_name: Dict[int, str] = {}
         for p in range(0, min(self.ramstart, len(self.data) - 6)):
             if self.data[p] == 0x72 and self.data[p+1] == 0x03:
                 s_addr = struct.unpack(">I", self.data[p+2:p+6])[0]
@@ -691,21 +693,26 @@ class GlulxParser:
                     heading = self._str_cache[s_addr]
                     if "\n" in heading or ("." in heading.rstrip(".") and len(heading) > 60):
                         continue
-                    if any(heading.startswith(x) for x in (
-                        "Instead", "After", "Before", "Check", "Carry out",
-                        "Report", "Every turn", "Does the player mean", "When", "At ",
-                        "Rule for ", "For ", "Persuasion ", "A persuasion ",
-                        "Unsuccessful attempt", "An unsuccessful attempt"
-                    )):
-                        for b in range(1, 15):
-                            if p - b >= 0:
-                                cw = struct.unpack(">I", self.data[p-b:p-b+4])[0]
-                                if 0x1000 <= cw < self.ramstart and self.data[cw] in (0xc0, 0xc1):
-                                    rule_routines[heading] = cw
-                                    clean_h = re.sub(r"\b(Before|Instead of|After|Check|Carry out|Report)\s+trying\s+", r"\1 ", heading, flags=re.I)
-                                    if clean_h != heading:
-                                        rule_routines[clean_h] = cw
-                                    break
+                    matched_cw = None
+                    for b in range(1, 15):
+                        if p - b >= 0:
+                            cw = struct.unpack(">I", self.data[p-b:p-b+4])[0]
+                            if 0x1000 <= cw < self.ramstart and self.data[cw] in (0xc0, 0xc1):
+                                matched_cw = cw
+                                break
+                    if matched_cw is not None:
+                        if matched_cw not in rule_addr_to_name and 2 <= len(heading) <= 120:
+                            rule_addr_to_name[matched_cw] = heading
+                        if any(heading.startswith(x) for x in (
+                            "Instead", "After", "Before", "Check", "Carry out",
+                            "Report", "Every turn", "Does the player mean", "When", "At ",
+                            "Rule for ", "For ", "Persuasion ", "A persuasion ",
+                            "Unsuccessful attempt", "An unsuccessful attempt"
+                        )):
+                            rule_routines[heading] = matched_cw
+                            clean_h = re.sub(r"\b(Before|Instead of|After|Check|Carry out|Report)\s+trying\s+", r"\1 ", heading, flags=re.I)
+                            if clean_h != heading:
+                                rule_routines[clean_h] = matched_cw
 
         # 4. Extract grammar / understand directives
         dict_addr = None
@@ -1176,6 +1183,7 @@ class GlulxParser:
             custom_attributes=self.custom_attributes,
             grammar_directives=grammar_directives,
             rule_routines=rule_routines,
+            rule_addr_to_name=rule_addr_to_name,
             custom_kinds=custom_kinds,
             raw_data=self.data
         )

@@ -93,6 +93,10 @@ class Thing:
     backdrop_rooms: List[str] = field(default_factory=list)
     backdrop_region: str = ""
     is_everywhere: bool = False
+    is_plural_named: bool = False
+    is_ambiguously_plural: bool = False
+    indefinite_article: str = ""
+    printed_plural_name: str = ""
 
 
 @dataclass
@@ -215,6 +219,9 @@ class WorldModel:
     figures: List[Tuple[int, str, Optional[str]]] = field(default_factory=list)  # (num, filename, alt_text)
     sounds: List[Tuple[int, str, Optional[str]]] = field(default_factory=list)   # (num, filename, alt_text)
     has_cover_art: bool = False
+    kind_printed_plural_names: Dict[str, str] = field(default_factory=dict)
+    custom_activities: List[Tuple[str, Optional[str]]] = field(default_factory=list)
+    custom_rulebooks: List[str] = field(default_factory=list)
 
 
 def canonical_kind_name(raw_name: str, custom_kinds: Iterable[Tuple[str, str]]) -> str:

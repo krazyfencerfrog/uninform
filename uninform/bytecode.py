@@ -137,7 +137,7 @@ def _merge_say_statements(stmts: List[str]) -> List[str]:
                 while merged.endswith("[paragraph break]"):
                     merged = merged[:-len("[paragraph break]")].rstrip()
                 merged = merged.replace("[explicit_pb]", "[paragraph break]")
-                merged = merged.strip()
+                merged = merged.strip("\r\n")
                 merged = merged.replace("[explicit_pb]", "[paragraph break]")
                 if merged == "[line break]":
                     res.append("say line break")
@@ -152,7 +152,7 @@ def _merge_say_statements(stmts: List[str]) -> List[str]:
         merged = re.sub(r'[ \t]+', ' ', merged)
         while merged.endswith("[paragraph break]"):
             merged = merged[:-len("[paragraph break]")].rstrip()
-        merged = merged.strip()
+        merged = merged.strip("\r\n")
         merged = merged.replace("[explicit_pb]", "[paragraph break]")
         if merged == "[line break]":
             res.append("say line break")
@@ -333,6 +333,79 @@ ZERO_ARG_ACTIONS = {
     "waving hands", "singing", "saying yes", "saying no", "saying sorry",
     "thinking", "quipping"
 }
+
+
+_VIEWPOINT_NAMES: Dict[int, str] = {
+    1: "first person singular",
+    2: "second person singular",
+    3: "third person singular",
+    4: "first person plural",
+    5: "second person plural",
+    6: "third person plural",
+}
+
+_TENSE_NAMES: Dict[int, str] = {
+    1: "present tense",
+    2: "past tense",
+    3: "perfect tense",
+    4: "past perfect tense",
+    5: "future tense",
+}
+
+def _match_pronoun_strings(strs: Set[str]) -> Optional[str]:
+    """Identify an I7 adaptive pronoun substitution routine from its printed literals."""
+    if {"I", "You", "We"} <= strs:
+        return "[We]"
+    if {"I", "you", "we"} <= strs:
+        return "[we]"
+    if {"My", "Your", "Our"} <= strs:
+        return "[Our]"
+    if {"my", "your", "our"} <= strs:
+        return "[our]"
+    if {"Me", "You", "Us"} <= strs:
+        return "[Us]"
+    if {"me", "you", "us"} <= strs:
+        return "[us]"
+    if {"Mine", "Yours", "Ours"} <= strs:
+        return "[Ours]"
+    if {"mine", "yours", "ours"} <= strs:
+        return "[ours]"
+    if {"Myself", "Yourself", "Ourselves"} <= strs:
+        return "[Ourselves]"
+    if {"myself", "yourself", "ourselves"} <= strs:
+        return "[ourselves]"
+    if {"They", "He", "She"} <= strs:
+        return "[They]"
+    if {"they", "he", "she"} <= strs:
+        return "[they]"
+    if {"Them", "Him", "Her"} <= strs:
+        return "[Them]"
+    if {"them", "him", "her"} <= strs:
+        return "[them]"
+    if {"Their", "His", "Her"} <= strs:
+        return "[Their]"
+    if {"their", "his", "her"} <= strs:
+        return "[their]"
+    if {"Theirs", "His", "Hers"} <= strs:
+        return "[Theirs]"
+    if {"theirs", "his", "hers"} <= strs:
+        return "[theirs]"
+    if {"Themselves", "Himself", "Herself"} <= strs:
+        return "[Themselves]"
+    if {"themselves", "himself", "herself"} <= strs:
+        return "[themselves]"
+    return None
+
+def _conjugate_verb_tag(inf: str, neg: bool = False) -> str:
+    """Map an infinitive verb from ConjugateVerb_N (fn==1) to its I7 adaptive text substitution."""
+    inf_l = inf.strip().lower()
+    if inf_l == "be":
+        return "[aren't]" if neg else "[are]"
+    if inf_l == "have":
+        return "[haven't]" if neg else "[have]"
+    if inf_l == "can":
+        return "[can't]" if neg else "[can]"
+    return f"[don't {inf_l}]" if neg else f"[{inf_l}]"
 
 
 class GlulxLifter:
@@ -1820,6 +1893,24 @@ class GlulxLifter:
 
         # 3b. Discover heap/table/list/text/snippet runtime routines from user rule callees
         self._discover_heap_table_text_routines()
+        self.carry_out_activity_addr: int = 0
+        self.custom_activities: Dict[int, str] = {}
+        self.activity_rulebook_ids: Set[int] = set()
+        self.follow_rulebook_addr: int = 0
+        self.rb_to_rule_addr: int = 0
+        self.rulebooks_array_addr: int = 0
+        self.discovered_custom_rulebooks: Dict[int, Tuple[str, List[Tuple[int, str]]]] = {}
+        self.particular_possession_ram: int = 0
+        self.story_tense_ram: int = 0
+        self.story_viewpoint_ram: int = 0
+        self.prior_named_rams: Set[int] = set()
+        self.regarding_single_obj_addr: int = 0
+        self.pn_to_vp_addr: int = 0
+        self.pronoun_say_addrs: Dict[int, str] = {}
+        self.conjugate_verb_addrs: Dict[int, str] = {}
+        self.rulebook_succeeds_addr: int = 0
+        self.rulebook_fails_addr: int = 0
+        self._discover_activity_rulebook_prose_routines()
 
         # 4. Discover TryAction routine by finding the most frequently called 5-arg routine across rules
         _non_try_g = {
@@ -2073,6 +2164,197 @@ class GlulxLifter:
                             return cw
                 pos += 1
         return None
+
+    def _discover_activity_rulebook_prose_routines(self) -> None:
+        """Discover custom activities, custom rulebooks, particular_possession, and adaptive prose routines on Glulx."""
+        # 1. Custom activities via Activity_before_rulebooks (29, 32, 35, 38, 41, 44, 47, 50, ...)
+        pat = struct.pack(">8I", 29, 32, 35, 38, 41, 44, 47, 50)
+        ab_pos = self.data.find(pat)
+        act_ids_found: List[int] = []
+        if ab_pos != -1:
+            for idx in range(34, 96):
+                off = ab_pos + idx * 4
+                if off + 4 > len(self.data):
+                    break
+                rb_b = struct.unpack(">I", self.data[off:off + 4])[0]
+                if rb_b == 0xFFFFFFFF or rb_b == 0 or rb_b > 10000:
+                    break
+                act_ids_found.append(idx)
+                self.activity_rulebook_ids.update({rb_b, rb_b + 1, rb_b + 2})
+
+        # Match custom activity names from rule_routines ("Before <act>", "For <act>", "After <act>")
+        act_rule_names: List[str] = []
+        for h in getattr(self.story, "rule_routines", {}):
+            m_for = re.match(r"^For\s+([a-z][a-z0-9 _-]+)$", h)
+            if m_for:
+                cand = m_for.group(1).strip().lower()
+                if not any(cand.startswith(p) for p in ("printing ", "writing ", "listing ", "deciding ", "clarifying ", "asking ", "supplying ", "reading ", "constructing ", "amusing ", "starting ", "ending ", "choosing ", "grouping ")):
+                    if cand not in act_rule_names:
+                        act_rule_names.append(cand)
+        for i_a, aid in enumerate(act_ids_found):
+            self.custom_activities[aid] = act_rule_names[i_a] if i_a < len(act_rule_names) else f"activity_{aid}"
+
+        # 2. Scan rule_routines for CarryOutActivity, FollowRulebook, RULEBOOK_TY_to_RULE_TY,
+        #    particular_possession, RegardingSingleObject, PNToVP, Pronoun routines, ConjugateVerb_*
+        all_rule_ins: Dict[str, List[GlulxInstruction]] = {}
+        callees: Set[int] = set()
+        for h, a in getattr(self.story, "rule_routines", {}).items():
+            ua = self._unwrap_kernel_routine(a)
+            ins_list = self.disassemble_routine(ua, max_instructions=150, strict_return=False)
+            all_rule_ins[h] = ins_list
+            for ins in ins_list:
+                if ins.name in ("callf", "callfi", "callfii", "callfiii", "call") and ins.operands and ins.operands[0].mode in (1, 2, 3):
+                    t = ins.operands[0].val
+                    if 0x24 <= t < self.ramstart:
+                        callees.add(t)
+
+            # particular_possession from "Rule for deciding the concealed possessions"
+            if h.lower().startswith("rule for deciding the concealed possessions"):
+                for idx_i, ins in enumerate(ins_list):
+                    if ins.name in ("jne", "jeq") and len(ins.operands) >= 2 and ins.operands[0].mode in (13, 14, 15):
+                        if idx_i + 1 < len(ins_list) and ins_list[idx_i + 1].name == "return" and ins_list[idx_i + 1].operands and ins_list[idx_i + 1].operands[0].val == 1:
+                            self.particular_possession_ram = ins.operands[0].val
+                            break
+
+        if not self.particular_possession_ram and getattr(self, "players_command_ram", 0):
+            self.particular_possession_ram = self.players_command_ram + 16
+
+        # Classify callees
+        for addr in callees:
+            sub = self.disassemble_routine(addr, max_instructions=90, strict_return=False)
+            if not sub:
+                continue
+            # FollowRulebook: prints "I7 arrays corrupted"
+            strs: Set[str] = set()
+            first_str: Optional[str] = None
+            for s_ins in sub:
+                if s_ins.name == "streamstr" and s_ins.operands and s_ins.operands[0].mode in (1, 2, 3):
+                    sv = self.story.all_strings.get(s_ins.operands[0].val, "")
+                    if sv:
+                        strs.add(sv)
+                        if first_str is None:
+                            first_str = sv
+            if any("I7 arrays corrupted" in sv for sv in strs):
+                self.follow_rulebook_addr = addr
+                # Extract rulebooks_array from FollowRulebook bytes: aload [const4, local0, local]
+                chunk = self.data[addr:min(len(self.data), addr + 450)]
+                for ci in range(len(chunk) - 8):
+                    if chunk[ci] == 0x48 and (chunk[ci + 1] & 0x0F) == 3 and (chunk[ci + 1] >> 4) == 9 and chunk[ci + 7] == 0:
+                        cand = struct.unpack(">I", chunk[ci + 3:ci + 7])[0]
+                        if self.ramstart <= cand < len(self.data) - 365 * 4:
+                            self.rulebooks_array_addr = cand
+                            break
+                continue
+
+            # RULEBOOK_TY_to_RULE_TY: 1-instruction `return local0`
+            if len(sub) == 1 and sub[0].name == "return" and sub[0].operands and sub[0].operands[0].mode in (9, 10) and sub[0].operands[0].val == 0:
+                self.rb_to_rule_addr = addr
+                continue
+
+            # CarryOutActivity: calls 3 distinct routines with local0 (Begin/For/EndActivity)
+            if len(sub) <= 10:
+                c_targets = []
+                for s_ins in sub:
+                    if s_ins.name in ("callfi", "callfii") and len(s_ins.operands) >= 2 and s_ins.operands[0].mode in (1, 2, 3) and s_ins.operands[1].mode in (9, 10) and s_ins.operands[1].val == 0:
+                        c_targets.append(s_ins.operands[0].val)
+                if len(c_targets) == 3 and len(set(c_targets)) == 3:
+                    self.carry_out_activity_addr = addr
+                    continue
+
+            # RegardingSingleObject: copies 1, -1, local0 to 3 consecutive RAM globals
+            if len(sub) <= 6:
+                writes = []
+                for s_ins in sub:
+                    if s_ins.name == "copy" and len(s_ins.operands) == 2 and s_ins.operands[1].mode in (13, 14, 15):
+                        writes.append((s_ins.operands[0].mode, s_ins.operands[0].val, s_ins.operands[1].val))
+                if len(writes) == 3:
+                    vals = [w[1] for w in writes if w[0] in (1, 2, 3)]
+                    rams = sorted(w[2] for w in writes)
+                    if 1 in vals and (-1 in vals or 0xFFFFFFFF in vals) and rams[1] - rams[0] == 4 and rams[2] - rams[1] == 4:
+                        self.regarding_single_obj_addr = addr
+                        self.prior_named_rams.update(rams)
+                        if not self.story_tense_ram:
+                            self.story_tense_ram = rams[2] + 4
+                        if not self.story_viewpoint_ram:
+                            self.story_viewpoint_ram = rams[2] + 8
+                        continue
+
+            # Pronoun substitution routine
+            ptag = _match_pronoun_strings(strs)
+            if ptag:
+                self.pronoun_say_addrs[addr] = ptag
+                # Also extract story_viewpoint_ram if compared against 1, 2, 3, 4
+                for s_ins in sub:
+                    if s_ins.name in ("jne", "jeq") and len(s_ins.operands) >= 2 and s_ins.operands[0].mode in (13, 14, 15) and s_ins.operands[1].mode in (1, 2, 3) and s_ins.operands[1].val == 4:
+                        self.story_viewpoint_ram = s_ins.operands[0].val
+                        self.story_tense_ram = self.story_viewpoint_ram - 4
+                        break
+                continue
+
+            # ConjugateVerb_N: first printed string is a lowercase infinitive verb and switches on local0 == 1/2/3
+            if first_str and re.fullmatch(r"[a-z]+", first_str) and len(strs) >= 4:
+                has_fn123 = {
+                    s_ins.operands[1].val
+                    for s_ins in sub[:15]
+                    if s_ins.name in ("jeq", "jne") and len(s_ins.operands) >= 2 and s_ins.operands[1].mode in (1, 2, 3) and s_ins.operands[1].val in (1, 2, 3)
+                } == {1, 2, 3}
+                if has_fn123:
+                    self.conjugate_verb_addrs[addr] = first_str
+                    continue
+
+        # 3. Extract PNToVP and story_tense_ram from ConjugateVerb call sites, and custom_rulebooks from FollowRulebook call sites
+        for h, ins_list in all_rule_ins.items():
+            for idx_i, ins in enumerate(ins_list):
+                if ins.name == "callfiii" and len(ins.operands) >= 4 and ins.operands[0].mode in (1, 2, 3) and ins.operands[0].val in self.conjugate_verb_addrs:
+                    if ins.operands[3].mode in (13, 14, 15):
+                        self.story_tense_ram = ins.operands[3].val
+                        self.story_viewpoint_ram = self.story_tense_ram + 4
+                    if idx_i > 0 and ins_list[idx_i - 1].name == "callf" and ins_list[idx_i - 1].operands and ins_list[idx_i - 1].operands[0].mode in (1, 2, 3):
+                        self.pn_to_vp_addr = ins_list[idx_i - 1].operands[0].val
+
+                if self.follow_rulebook_addr and self.rulebooks_array_addr and ins.name == "callfi" and len(ins.operands) >= 2 and ins.operands[0].mode in (1, 2, 3) and ins.operands[0].val == self.follow_rulebook_addr:
+                    rb_id = None
+                    if ins.operands[1].mode in (1, 2, 3):
+                        rb_id = ins.operands[1].val
+                    elif ins.operands[1].mode == 8 and idx_i > 0:
+                        prev = ins_list[idx_i - 1]
+                        if prev.name == "callfi" and len(prev.operands) >= 2 and prev.operands[0].mode in (1, 2, 3) and prev.operands[0].val == self.rb_to_rule_addr and prev.operands[1].mode in (1, 2, 3):
+                            rb_id = prev.operands[1].val
+                    if rb_id is not None and rb_id >= 362 and rb_id not in self.activity_rulebook_ids and rb_id not in self.discovered_custom_rulebooks:
+                        rb_off = self.rulebooks_array_addr + rb_id * 4
+                        if rb_off + 4 <= len(self.data):
+                            rb_routine = struct.unpack(">I", self.data[rb_off:rb_off + 4])[0]
+                            if 0x24 <= rb_routine < self.ramstart:
+                                ordered_rules: List[Tuple[int, str]] = []
+                                r_names_map = getattr(self.story, "rule_addr_to_name", {})
+                                for sub_r in self.disassemble_routine(rb_routine, max_instructions=60, strict_return=False):
+                                    if sub_r.name in ("callf", "callfi", "call") and sub_r.operands and sub_r.operands[0].mode in (1, 2, 3):
+                                        t_r = sub_r.operands[0].val
+                                        if t_r in r_names_map and all(x[0] != t_r for x in ordered_rules):
+                                            ordered_rules.append((t_r, r_names_map[t_r]))
+                                self.discovered_custom_rulebooks[rb_id] = (f"rulebook_{rb_id}", ordered_rules)
+                                for tr_a, _ in ordered_rules:
+                                    for tr_i in self.disassemble_routine(tr_a, max_instructions=60, strict_return=False):
+                                        if tr_i.name == "callf" and tr_i.operands and tr_i.operands[0].mode in (1, 2, 3):
+                                            callees.add(tr_i.operands[0].val)
+
+        # 4. Discover RulebookSucceeds (callfiii [_, 1, l0, l1, 0]; return 1) and RulebookFails (arg0 == 2)
+        for c_addr in callees:
+            sub_rb = self.disassemble_routine(c_addr, max_instructions=4, strict_return=False)
+            if (
+                len(sub_rb) == 2
+                and sub_rb[0].name == "callfiii"
+                and len(sub_rb[0].operands) >= 5
+                and sub_rb[0].operands[1].mode in (1, 2, 3)
+                and sub_rb[0].operands[1].val in (1, 2)
+                and sub_rb[1].name == "return"
+                and sub_rb[1].operands
+                and sub_rb[1].operands[0].val == 1
+            ):
+                if sub_rb[0].operands[1].val == 1:
+                    self.rulebook_succeeds_addr = c_addr
+                elif sub_rb[0].operands[1].val == 2:
+                    self.rulebook_fails_addr = c_addr
 
     def disassemble_routine(self, start_pc: int, max_instructions: int = 150, strict_return: bool = True) -> List[GlulxInstruction]:
         """Disassemble a Glulx routine into a sequence of GlulxInstruction objects."""
@@ -2445,7 +2727,7 @@ class GlulxLifter:
                     raw_s = self.story.all_strings[str_ptr]
                     s = raw_s.strip()
                     if s and len(s) >= 1 and not s.startswith(("[", "Instead", "After", "Before", "Check", "Rule")):
-                        clean_s = raw_s.replace('"', "'") if same_say_line or raw_s.endswith(" ") else s.replace('"', "'")
+                        clean_s = raw_s.replace('"', "'") if same_say_line or raw_s.endswith(" ") or raw_s.startswith(" ") else s.replace('"', "'")
                         if same_say_line and body_texts:
                             body_texts[-1] = body_texts[-1] + clean_s.lstrip() if clean_s in (".", "!", "?", ",") else body_texts[-1] + clean_s
                         else:
@@ -2837,6 +3119,8 @@ class GlulxLifter:
                         "sort ", "choose ", "blank out", "repeat through", "add ", "remove ", "replace ", "cut ",
                         "matches the ", "includes ", "[the player's command]", "text matching ", "in upper case", "in lower case",
                         "number of characters", "number of words", "word number ", "there is a", "there is an",
+                        "story viewpoint", "story tense", "particular possession", "carry out the ", "abide by the ", "follow the ",
+                        "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails",
                     )
                 )
             )
@@ -4152,6 +4436,22 @@ class ZCodeLifter:
 
         # 1f. Discover heap/table/list/text/snippet runtime routines from user rule callees
         self._discover_heap_table_text_routines()
+        self.carry_out_activity_addr: int = 0
+        self.custom_activities: Dict[int, str] = {}
+        self.activity_rulebook_ids: Set[int] = set()
+        self.follow_rulebook_addr: int = 0
+        self.rb_to_rule_addr: int = 0
+        self.rulebooks_array_addr: int = 0
+        self.discovered_custom_rulebooks: Dict[int, Tuple[str, List[Tuple[int, str]]]] = {}
+        self.particular_possession_var: int = 0
+        self.story_tense_var: int = 0
+        self.story_viewpoint_var: int = 0
+        self.prior_named_vars: Set[int] = set()
+        self.regarding_single_obj_addr: int = 0
+        self.pn_to_vp_addr: int = 0
+        self.pronoun_say_addrs: Dict[int, str] = {}
+        self.conjugate_verb_addrs: Dict[int, str] = {}
+        self._discover_activity_rulebook_prose_routines()
 
         # 2. TryAction discovery (5-argument call_vn2 passing dynamic player/actor global)
         try_counts: Dict[int, int] = {}
@@ -5274,6 +5574,204 @@ class ZCodeLifter:
             if nloc >= 8 and any(zi.op == "jl" and len(zi.ops) >= 2 and zi.ops[0] == ("var", 3) and zi.ops[1] == 2 for zi in ins[:20]) and any(zi.op == "je" and any(c in zi.ops[1:] for c in (46, 33, 63)) for zi in ins):
                 self.text_to_case_fn = p
                 continue
+
+    def _discover_activity_rulebook_prose_routines(self) -> None:
+        """Discover custom activities, custom rulebooks, particular_possession, and adaptive prose routines on Z-code."""
+        from uninform.zcode_cfg import decode_z_inst
+        high_mem = self.parser.high_mem
+        scale = self.scale
+
+        def _dec_z(r_addr: int, max_ins: int = 90) -> List[Any]:
+            out = []
+            pc = r_addr + 1
+            for _ in range(max_ins):
+                if pc >= len(self.data):
+                    break
+                zi = decode_z_inst(self, pc)
+                if not zi:
+                    break
+                out.append(zi)
+                pc = zi.next_pc
+                if zi.op in ("ret", "rtrue", "rfalse", "ret_popped", "quit") and not any(
+                    (x.branch_target or 0) > zi.pc for x in out
+                ):
+                    break
+            return out
+
+        # 1. Custom activities via Activity_before_rulebooks (29, 32, 35, 38, 41, 44, 47, 50)
+        pat = struct.pack(">8H", 29, 32, 35, 38, 41, 44, 47, 50)
+        ab_pos = self.data.find(pat)
+        act_ids_found: List[int] = []
+        if ab_pos != -1:
+            for idx in range(34, 96):
+                off = ab_pos + idx * 2
+                if off + 2 > len(self.data):
+                    break
+                rb_b = struct.unpack(">H", self.data[off:off + 2])[0]
+                if rb_b == 0xFFFF or rb_b == 0 or rb_b > 10000:
+                    break
+                act_ids_found.append(idx)
+                self.activity_rulebook_ids.update({rb_b, rb_b + 1, rb_b + 2})
+
+        act_rule_names: List[str] = []
+        for h in getattr(self.story, "rule_routines", {}):
+            m_for = re.match(r"^For\s+([a-z][a-z0-9 _-]+)$", h)
+            if m_for:
+                cand = m_for.group(1).strip().lower()
+                if not any(cand.startswith(p) for p in ("printing ", "writing ", "listing ", "deciding ", "clarifying ", "asking ", "supplying ", "reading ", "constructing ", "amusing ", "starting ", "ending ", "choosing ", "grouping ")):
+                    if cand not in act_rule_names:
+                        act_rule_names.append(cand)
+        for i_a, aid in enumerate(act_ids_found):
+            self.custom_activities[aid] = act_rule_names[i_a] if i_a < len(act_rule_names) else f"activity_{aid}"
+
+        # 2. Scan rule_routines
+        all_rule_ins: Dict[str, List[Any]] = {}
+        callees: Set[int] = set()
+        for h, a in getattr(self.story, "rule_routines", {}).items():
+            ua = self._unwrap_kernel_routine(a)
+            ins_list = _dec_z(ua, 150)
+            all_rule_ins[h] = ins_list
+            for zi in ins_list:
+                if zi.op.startswith("call") and zi.ops and isinstance(zi.ops[0], int) and zi.ops[0] > 0:
+                    t = zi.ops[0] * scale
+                    if high_mem <= t < len(self.data) - 4:
+                        callees.add(t)
+
+            if h.lower().startswith("rule for deciding the concealed possessions"):
+                for idx_i, zi in enumerate(ins_list):
+                    if zi.op == "je" and len(zi.ops) >= 2 and isinstance(zi.ops[0], tuple) and zi.ops[0][0] == "var" and zi.ops[0][1] >= 16:
+                        if idx_i + 1 < len(ins_list) and ins_list[idx_i + 1].op == "rtrue":
+                            self.particular_possession_var = zi.ops[0][1]
+                            break
+
+        if not self.particular_possession_var and getattr(self, "players_command_var", 0):
+            self.particular_possession_var = self.players_command_var + 4
+
+        # Classify callees
+        for addr in callees:
+            sub = _dec_z(addr, 95)
+            if not sub:
+                continue
+            strs: Set[str] = set()
+            first_str: Optional[str] = None
+            for s_zi in sub:
+                if s_zi.op in ("print", "print_ret") and s_zi.text:
+                    strs.add(s_zi.text)
+                    if first_str is None:
+                        first_str = s_zi.text
+                elif s_zi.op == "print_paddr" and s_zi.ops and isinstance(s_zi.ops[0], int):
+                    sv = self.story.all_strings.get(s_zi.ops[0] * scale, "")
+                    if sv:
+                        strs.add(sv)
+                        if first_str is None:
+                            first_str = sv
+
+            # FollowRulebook: prints "I7 arrays corrupted"
+            if any("I7 arrays corrupted" in sv for sv in strs):
+                self.follow_rulebook_addr = addr
+                for s_zi in sub:
+                    if s_zi.op == "loadw" and len(s_zi.ops) >= 2 and isinstance(s_zi.ops[0], int) and s_zi.ops[1] == ("var", 1):
+                        if 0x100 <= s_zi.ops[0] < high_mem:
+                            self.rulebooks_array_addr = s_zi.ops[0]
+                            break
+                continue
+
+            # RULEBOOK_TY_to_RULE_TY: `ret ('var', 1)`
+            if len(sub) == 1 and sub[0].op == "ret" and sub[0].ops == [("var", 1)]:
+                self.rb_to_rule_addr = addr
+                continue
+
+            # CarryOutActivity: 3 calls to 3 distinct routines passing ('var', 1)
+            if len(sub) <= 10:
+                c_targets = []
+                for s_zi in sub:
+                    if s_zi.op.startswith("call") and len(s_zi.ops) >= 2 and isinstance(s_zi.ops[0], int) and s_zi.ops[1] == ("var", 1):
+                        c_targets.append(s_zi.ops[0] * scale)
+                if len(c_targets) == 3 and len(set(c_targets)) == 3:
+                    self.carry_out_activity_addr = addr
+                    continue
+
+            # RegardingSingleObject: stores 1, 65535 (-1), ('var', 1) to 3 consecutive global vars
+            if len(sub) <= 6:
+                writes = []
+                for s_zi in sub:
+                    if s_zi.op == "store" and len(s_zi.ops) == 2 and isinstance(s_zi.ops[0], int) and s_zi.ops[0] >= 16:
+                        writes.append((s_zi.ops[0], s_zi.ops[1]))
+                if len(writes) == 3:
+                    gvs = sorted(w[0] for w in writes)
+                    wvals = [w[1] for w in writes]
+                    if 1 in wvals and 65535 in wvals and ("var", 1) in wvals and gvs[1] - gvs[0] == 1 and gvs[2] - gvs[1] == 1:
+                        self.regarding_single_obj_addr = addr
+                        self.prior_named_vars.update(gvs)
+                        if not self.story_tense_var:
+                            self.story_tense_var = gvs[2] + 1
+                        if not self.story_viewpoint_var:
+                            self.story_viewpoint_var = gvs[2] + 2
+                        continue
+
+            # Pronoun substitution routine
+            ptag = _match_pronoun_strings(strs)
+            if ptag:
+                self.pronoun_say_addrs[addr] = ptag
+                for s_zi in sub:
+                    if s_zi.op == "je" and len(s_zi.ops) >= 2 and isinstance(s_zi.ops[0], tuple) and s_zi.ops[0][0] == "var" and s_zi.ops[0][1] >= 16 and s_zi.ops[1] == 4:
+                        self.story_viewpoint_var = s_zi.ops[0][1]
+                        self.story_tense_var = self.story_viewpoint_var - 1
+                        break
+                continue
+
+            # ConjugateVerb_N: first printed string is a lowercase infinitive verb and switches on ('var', 1) == 1/2/3
+            if first_str and re.fullmatch(r"[a-z]+", first_str) and len(strs) >= 4:
+                has_fn123 = {
+                    s_zi.ops[1]
+                    for s_zi in sub[:15]
+                    if s_zi.op == "je" and len(s_zi.ops) >= 2 and isinstance(s_zi.ops[1], int) and s_zi.ops[1] in (1, 2, 3)
+                } == {1, 2, 3}
+                if has_fn123:
+                    self.conjugate_verb_addrs[addr] = first_str
+                    continue
+
+        # 3. Extract PNToVP, story_tense_var, and custom_rulebooks from rule call sites
+        for h, ins_list in all_rule_ins.items():
+            for idx_i, zi in enumerate(ins_list):
+                if zi.op.startswith("call") and len(zi.ops) >= 4 and isinstance(zi.ops[0], int) and (zi.ops[0] * scale) in self.conjugate_verb_addrs:
+                    if isinstance(zi.ops[3], tuple) and zi.ops[3][0] == "var" and zi.ops[3][1] >= 16:
+                        self.story_tense_var = zi.ops[3][1]
+                        self.story_viewpoint_var = self.story_tense_var + 1
+                    if idx_i > 0 and ins_list[idx_i - 1].op == "call_1s" and ins_list[idx_i - 1].ops and isinstance(ins_list[idx_i - 1].ops[0], int):
+                        self.pn_to_vp_addr = ins_list[idx_i - 1].ops[0] * scale
+
+                if self.follow_rulebook_addr and self.rulebooks_array_addr and zi.op.startswith("call") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int) and (zi.ops[0] * scale) == self.follow_rulebook_addr:
+                    rb_id = None
+                    if isinstance(zi.ops[1], int):
+                        rb_id = zi.ops[1]
+                    elif zi.ops[1] == ("var", 0) and idx_i > 0:
+                        prev = ins_list[idx_i - 1]
+                        if prev.op.startswith("call") and len(prev.ops) >= 2 and isinstance(prev.ops[0], int) and (prev.ops[0] * scale) == self.rb_to_rule_addr and isinstance(prev.ops[1], int):
+                            rb_id = prev.ops[1]
+                    if rb_id is not None and rb_id >= 362 and rb_id not in self.activity_rulebook_ids and rb_id not in self.discovered_custom_rulebooks:
+                        rb_off = self.rulebooks_array_addr + rb_id * 2
+                        if rb_off + 2 <= len(self.data):
+                            rb_packed = struct.unpack(">H", self.data[rb_off:rb_off + 2])[0]
+                            rb_routine = rb_packed * scale
+                            if high_mem <= rb_routine < len(self.data) - 4:
+                                ordered_rules: List[Tuple[int, str]] = []
+                                r_names_map = getattr(self.story, "rule_addr_to_name", {})
+                                for sub_r in _dec_z(rb_routine, 60):
+                                    if sub_r.op.startswith("call") and sub_r.ops and isinstance(sub_r.ops[0], int):
+                                        t_r = sub_r.ops[0] * scale
+                                        if t_r in r_names_map and all(x[0] != t_r for x in ordered_rules):
+                                            ordered_rules.append((t_r, r_names_map[t_r]))
+                                self.discovered_custom_rulebooks[rb_id] = (f"rulebook_{rb_id}", ordered_rules)
+
+        # Exclude discovered internal prose/concealment globals from user global_vars
+        internal_vars = set(self.prior_named_vars)
+        for iv in (self.story_tense_var, self.story_viewpoint_var, self.particular_possession_var):
+            if iv:
+                internal_vars.add(iv)
+        for iv in internal_vars:
+            if hasattr(self, "global_vars"):
+                self.global_vars.pop(iv, None)
 
     def resolve_string_block(self, addr: int) -> Optional[str]:
         """Resolve an Inform 7 string block in RAM (constant or routine-backed) to its underlying text."""
@@ -8341,7 +8839,16 @@ class ZCodeLifter:
             heading.lower().startswith(("persuasion ", "a persuasion ", "does the player mean", "after deciding the scope", "after reading a command", "check "))
             or b"\xe6" in data[rw:r_end]
         )
-        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or has_route_fn or has_dark_check or has_batch6_op or has_batch7_op or has_batch8_op or (not statements and not cond_rule):
+        has_batch10_op = bool(
+            getattr(self, "carry_out_activity_addr", 0)
+            or getattr(self, "follow_rulebook_addr", 0)
+            or getattr(self, "regarding_single_obj_addr", 0)
+            or getattr(self, "pronoun_say_addrs", None)
+            or getattr(self, "conjugate_verb_addrs", None)
+            or getattr(self, "story_viewpoint_var", 0)
+            or getattr(self, "particular_possession_var", 0)
+        )
+        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or has_route_fn or has_dark_check or has_batch6_op or has_batch7_op or has_batch8_op or has_batch10_op or (not statements and not cond_rule):
             try:
                 from uninform.zcode_cfg import lift_routine_via_cfg
                 cfg_start = (rw + 1) if body_start_pc <= rw else body_start_pc
@@ -8356,7 +8863,7 @@ class ZCodeLifter:
                     has_richer_cfg = any(
                         tok in lc
                         for lc in cfg_lines
-                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "stop the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ", "persuasion succeeds", "persuasion fails", "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely", "reject the player's command", "place ", "try silently ", "[the number understood]", "[the topic understood]")
+                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "stop the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ", "persuasion succeeds", "persuasion fails", "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely", "reject the player's command", "place ", "try silently ", "[the number understood]", "[the topic understood]", "story viewpoint", "story tense", "particular possession", "carry out the ", "abide by the ", "follow the ", "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails")
                     )
                     if (
                         (self.scale == 4)

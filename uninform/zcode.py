@@ -356,6 +356,20 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                 all_strings[init_addr] = s_14
                 init_words = [init_addr]
 
+        article_words: List[int] = []
+        if 5 in props:
+            s_5, art_addr = _resolve_prop_string(props[5])
+            if s_5 and art_addr:
+                all_strings[art_addr] = s_5
+                article_words = [art_addr]
+
+        plural_words: List[int] = []
+        if 18 in props:
+            s_18, pl_addr = _resolve_prop_string(props[18])
+            if s_18 and pl_addr:
+                all_strings[pl_addr] = s_18
+                plural_words = [pl_addr]
+
         # 4. Resolve attributes
         attr_names: Set[str] = set()
         for byte_idx, b in enumerate(obj.attributes):
@@ -374,6 +388,10 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                 words = desc_words
             elif pnum == 14 and init_words:
                 words = init_words
+            elif pnum == 5 and article_words:
+                words = article_words
+            elif pnum == 18 and plural_words:
+                words = plural_words
             elif len(pbytes) % 2 == 0:
                 words = [struct.unpack(">H", pbytes[i:i+2])[0] for i in range(0, len(pbytes), 2)]
             pname = STANDARD_I7_COMMON_PROPS.get(pnum, f"prop_{pnum}")
@@ -551,6 +569,7 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
     # 8. Extract rules from PrintRuleName bytecode pattern
     rule_strings: List[Tuple[int, str]] = []
     rule_routines: Dict[str, int] = {}
+    rule_addr_to_name: Dict[int, str] = {}
     pos = 0
     while True:
         pos = data.find(b"\xc1\x8f\x01", pos)
@@ -567,6 +586,8 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
             s, _ = parser.decode_zstring(pos + 7)
             heading = s
 
+        if heading and r_addr >= parser.high_mem and r_addr not in rule_addr_to_name and 2 <= len(heading) <= 120:
+            rule_addr_to_name[r_addr] = heading
         if heading and (
             any(heading.startswith(x) for x in (
                 "Instead of", "Instead", "Before", "After", "Check", "Carry out", "Report",
@@ -1416,6 +1437,7 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
         out_of_world_actions=out_of_world_actions,
         grammar_directives=grammar_directives,
         rule_routines=rule_routines,
+        rule_addr_to_name=rule_addr_to_name,
         raw_data=data
     )
 

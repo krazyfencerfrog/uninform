@@ -581,6 +581,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 return _fmt_op(top, stack)
             return "it"
         if op.kind == "ram":
+            if getattr(lifter, "particular_possession_ram", 0) and op.val == lifter.particular_possession_ram:
+                return "the particular possession"
             if op.val in temp_ram_exprs:
                 return temp_ram_exprs[op.val]
             if op.val in getattr(lifter, "ram_to_var", {}):
@@ -613,6 +615,20 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
 
             if nm == "copy" and len(inst.operands) >= 2:
                 src, dst = inst.operands[0], inst.operands[1]
+                if dst.kind == "ram" and getattr(lifter, "story_viewpoint_ram", 0) and dst.val == lifter.story_viewpoint_ram and src.kind == "const":
+                    from uninform.bytecode import _VIEWPOINT_NAMES
+                    vp_nm = _VIEWPOINT_NAMES.get(src.val)
+                    if vp_nm:
+                        stmts.append(f"now the story viewpoint is {vp_nm}")
+                    continue
+                if dst.kind == "ram" and getattr(lifter, "story_tense_ram", 0) and dst.val == lifter.story_tense_ram and src.kind == "const":
+                    from uninform.bytecode import _TENSE_NAMES
+                    tn_nm = _TENSE_NAMES.get(src.val)
+                    if tn_nm:
+                        stmts.append(f"now the story tense is {tn_nm}")
+                    continue
+                if dst.kind == "ram" and dst.val in getattr(lifter, "prior_named_rams", set()):
+                    continue
                 if (
                     src.kind == "ram" and dst.kind == "stack"
                     and idx + 1 < n_inst
@@ -1231,6 +1247,71 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     if cg_w:
                         _g_put(f"__BOOL__:the player's command matches \"{cg_w}\"")
                     continue
+                if fn_a == getattr(lifter, "rulebook_fails_addr", 0) and dst_o.mode == 0:
+                    if "after reading a command" in heading.lower():
+                        stmts.append("reject the player's command")
+                    elif not heading.strip().lower().startswith("instead "):
+                        stmts.append("rule fails")
+                    continue
+                if fn_a == getattr(lifter, "rulebook_succeeds_addr", 0) and dst_o.mode == 0:
+                    h_low_rb = heading.strip().lower()
+                    if h_low_rb.startswith("rule for deciding the concealed possessions"):
+                        pass
+                    elif not h_low_rb.startswith(("instead", "before", "after", "check", "carry out", "report", "unsuccessful attempt", "an unsuccessful attempt")):
+                        stmts.append("rule succeeds")
+                    continue
+                if fn_a == getattr(lifter, "pn_to_vp_addr", 0) and dst_o.mode != 0:
+                    _g_put("__PN_TO_VP__")
+                    continue
+                if fn_a == getattr(lifter, "rb_to_rule_addr", 0) and len(args) >= 1 and dst_o.mode != 0:
+                    rb_v = _g_int(args[0])
+                    _g_put(str(rb_v) if rb_v is not None else _g_str(args[0]))
+                    continue
+                if fn_a == getattr(lifter, "follow_rulebook_addr", 0) and len(args) >= 1:
+                    rb_s = _g_str(args[0])
+                    rb_id = int(rb_s) if rb_s.isdigit() else _g_int(args[0])
+                    if rb_id is not None and rb_id in getattr(lifter, "discovered_custom_rulebooks", {}):
+                        rb_nm = lifter.discovered_custom_rulebooks[rb_id][0]
+                        if (
+                            dst_o.kind == "stack"
+                            and idx + 1 < n_inst
+                            and blk.insts[idx + 1].name == "jnz"
+                            and len(blk.insts[idx + 1].operands) >= 2
+                            and blk.insts[idx + 1].operands[1].val == 1
+                        ):
+                            stmts.append(f"abide by the {rb_nm} rules")
+                            _g_put("__ABIDE_DONE__")
+                        else:
+                            stmts.append(f"follow the {rb_nm} rules")
+                            if dst_o.mode != 0:
+                                _g_put("0")
+                        continue
+                if fn_a == getattr(lifter, "carry_out_activity_addr", 0) and len(args) >= 1:
+                    act_id = _g_int(args[0])
+                    if act_id is not None and act_id in getattr(lifter, "custom_activities", {}):
+                        act_nm = lifter.custom_activities[act_id]
+                        if len(args) >= 2 and (_g_int(args[1]) or 0) != 0:
+                            o_a = _res_obj(args[1]) or _g_str(args[1])
+                            stmts.append(f"carry out the {act_nm} activity with {o_a}")
+                        else:
+                            stmts.append(f"carry out the {act_nm} activity")
+                        continue
+                if fn_a == getattr(lifter, "regarding_single_obj_addr", 0) and len(args) >= 1:
+                    r_o = _res_obj(args[0]) or _g_str(args[0])
+                    if r_o:
+                        stmts.append(f'say "[regarding {r_o}]"')
+                    continue
+                if fn_a in getattr(lifter, "pronoun_say_addrs", {}):
+                    stmts.append(f'say "{lifter.pronoun_say_addrs[fn_a]}"')
+                    continue
+                if fn_a in getattr(lifter, "conjugate_verb_addrs", {}) and len(args) >= 3:
+                    from uninform.bytecode import _conjugate_verb_tag
+                    fn_m = _g_int(args[0])
+                    _g_str(args[1])  # pop PNToVP()
+                    is_neg = (fn_m in (-2, 0xFFFFFFFE))
+                    vtag = _conjugate_verb_tag(lifter.conjugate_verb_addrs[fn_a], neg=is_neg)
+                    stmts.append(f'say "{vtag}"')
+                    continue
                 if fn_a == getattr(lifter, "splice_snippet_addr", None) and len(args) >= 2:
                     pc_r = getattr(lifter, "players_command_ram", None)
                     is_pc = (pc_r is not None and getattr(args[0], "kind", None) == "ram" and args[0].val == pc_r)
@@ -1570,6 +1651,10 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 df_addr = getattr(lifter, "deadflag_addr", None)
                 if nm in ("jz", "jnz") and len(inst.operands) >= 2:
                     op0 = inst.operands[0]
+                    if op0.kind == "stack" and sim_stack and sim_stack[-1] == "__ABIDE_DONE__":
+                        sim_stack.pop()
+                        cond = None
+                        continue
                     if df_addr and op0.kind == "ram" and op0.val == df_addr + 4:
                         cond = "not (the story has ended finally)" if nm == "jz" else "the story has ended finally"
                     elif df_addr and op0.kind == "ram" and op0.val == df_addr:
@@ -1674,6 +1759,16 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
             elif nm == "return" and inst.operands:
                 op_r = inst.operands[0]
                 h_low = heading.strip().lower()
+                if h_low.startswith("rule for deciding the concealed possessions") and op_r.kind == "const" and op_r.val == 1:
+                    prev_is_rbs = (
+                        idx > 0
+                        and blk.insts[idx - 1].name == "callf"
+                        and blk.insts[idx - 1].operands
+                        and blk.insts[idx - 1].operands[0].val == getattr(lifter, "rulebook_succeeds_addr", None)
+                    )
+                    if not prev_is_rbs:
+                        stmts.append("yes")
+                    continue
                 if h_low.startswith("to decide "):
                     rv = _fmt_op(op_r, sim_stack)
                     if h_low.startswith("to decide whether"):
@@ -1975,7 +2070,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
     # Clean trailing/leading spaces on standalone say lines (preserving inner spacing when folded)
     if any(not ln.lstrip().startswith(('say "', "if ", "otherwise:")) for ln in raw_out):
         raw_out = [
-            re.sub(r'^(\t*)say "(.*)"$', lambda m: f'{m.group(1)}say "{m.group(2).strip()}"', ln)
+            re.sub(r'^(\t*)say "(.*)"$', lambda m: f'{m.group(1)}say "{m.group(2).strip(chr(13) + chr(10))}"', ln)
             for ln in raw_out
         ]
     return raw_out

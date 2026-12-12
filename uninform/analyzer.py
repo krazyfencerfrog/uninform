@@ -631,6 +631,10 @@ class StoryAnalyzer:
                 is_pushable_between_rooms="pushable" in t_obj.attribute_names,
                 printed_name=printed_name,
                 dict_words=list(getattr(t_obj, "dict_words", [])),
+                is_plural_named="pluralname" in t_obj.attribute_names,
+                is_ambiguously_plural="ambigpluralname" in t_obj.attribute_names,
+                indefinite_article=self._get_text_prop(t_obj, "article"),
+                printed_plural_name=self._get_custom_plural_prop(t_obj),
             )
 
             # Custom conditions (Z-code stores custom either/or attributes at bit 37 + idx in the 48-bit header)
@@ -656,6 +660,17 @@ class StoryAnalyzer:
 
             things_dict[t_obj.addr] = thing
             model.things[t_name] = thing
+
+        # Promote shared custom-kind printed_plural_name to model.kind_printed_plural_names
+        for ck_name, _ in model.custom_kinds:
+            ck_things = [th for th in model.things.values() if th.kind.lower() == ck_name.lower()]
+            if ck_things:
+                pl_vals = {th.printed_plural_name for th in ck_things if th.printed_plural_name}
+                if len(pl_vals) == 1 and all(th.printed_plural_name for th in ck_things):
+                    shared_pl = next(iter(pl_vals))
+                    model.kind_printed_plural_names[ck_name] = shared_pl
+                    for th in ck_things:
+                        th.printed_plural_name = ""
 
         # Resolve thing containment locations and component part_of parents (Property 8)
         for t_obj in raw_things:
@@ -3073,6 +3088,56 @@ class StoryAnalyzer:
                 model.rules.append(Rule(heading=f_head, multiline_body=out_fg))
                 existing_headings_g.add(f_head)
 
+        # Batch 10: promote shared custom-kind printed_plural_name to kind_printed_plural_names
+        for ck_name, _ in model.custom_kinds:
+            ck_things = [th for th in model.things.values() if th.kind.lower() == ck_name.lower()]
+            if ck_things:
+                pl_vals = {th.printed_plural_name for th in ck_things if th.printed_plural_name}
+                if len(pl_vals) == 1 and all(th.printed_plural_name for th in ck_things):
+                    shared_pl = next(iter(pl_vals))
+                    model.kind_printed_plural_names[ck_name] = shared_pl
+                    for th in ck_things:
+                        th.printed_plural_name = ""
+
+        # Batch 10: populate custom activities and custom rulebooks (with ordered rules) from active lifter
+        _b10_lifter = locals().get("z_lifter") or locals().get("glx_lifter")
+        if _b10_lifter is not None:
+            for _aid, _aname in sorted(getattr(_b10_lifter, "custom_activities", {}).items()):
+                if all(ca[0].lower() != _aname.lower() for ca in model.custom_activities):
+                    model.custom_activities.append((_aname, None))
+
+            _existing_h = {r.heading for r in model.rules}
+            for _rb_id, (_rb_name, _ordered_rules) in sorted(getattr(_b10_lifter, "discovered_custom_rulebooks", {}).items()):
+                if _rb_name not in model.custom_rulebooks:
+                    model.custom_rulebooks.append(_rb_name)
+                _rb_art = "An" if _rb_name[:1].lower() in "aeiou" else "A"
+                for _r_addr, _r_name in _ordered_rules:
+                    _r_head = f"{_rb_art} {_rb_name} rule (this is the {_r_name})" if _r_name else f"{_rb_art} {_rb_name} rule"
+                    if _r_head in _existing_h:
+                        continue
+                    # Detect `does nothing` rule (starts with unconditional rfalse / return 0)
+                    _is_noop = False
+                    if is_zcode:
+                        from uninform.zcode_cfg import decode_z_inst
+                        _zi0 = decode_z_inst(_b10_lifter, _r_addr + 1)
+                        if _zi0 and (
+                            _zi0.op == "rfalse"
+                            or (_zi0.op == "jz" and _zi0.ops == [1] and _zi0.branch_on_true is False and _zi0.branch_target == 0)
+                        ):
+                            _is_noop = True
+                    else:
+                        _gi0 = _b10_lifter.disassemble_routine(_r_addr, max_instructions=3, strict_return=False)
+                        if _gi0 and _gi0[0].name in ("return", "jump") and _gi0[0].operands and _gi0[0].operands[0].val == 0:
+                            _is_noop = True
+                    if _is_noop:
+                        model.rules.append(Rule(heading=_r_head, rule_type="General", multiline_body=["do nothing."]))
+                        _existing_h.add(_r_head)
+                        continue
+                    _lifted_r = _b10_lifter.lift_rule(_r_head, _r_addr)
+                    if _lifted_r:
+                        model.rules.append(_lifted_r)
+                        _existing_h.add(_r_head)
+
         return model
 
     def _extract_metadata(self) -> StoryMetadata:
@@ -3129,6 +3194,8 @@ class StoryAnalyzer:
             return "container"
         elif "supporter" in attrs or inherits("supporter"):
             return "supporter"
+        elif inherits("animal"):
+            return "animal"
         elif "animate" in attrs or "person" in attrs or inherits("person") or inherits("man") or inherits("woman"):
             if "female" in attrs or inherits("woman"):
                 return "woman"
@@ -3140,6 +3207,32 @@ class StoryAnalyzer:
         elif inherits("backdrop"):
             return "backdrop"
         return "thing"
+
+    _DEFAULT_KIND_PLURALS = {
+        "things", "rooms", "containers", "supporters", "people", "men", "women",
+        "animals", "devices", "doors", "backdrops", "vehicles", "directions",
+        "regions", "player's holdalls", "objects", "values", "kinds",
+    }
+
+    def _get_custom_plural_prop(self, obj: GlulxObject) -> str:
+        pl = self._get_text_prop(obj, "plural").strip()
+        if not pl:
+            # Check inherited class plural property (Z-code stores kind plural on class object)
+            for pname in ("prop_2", "i7_kind"):
+                p = obj.props_by_name.get(pname)
+                if p:
+                    for w in p.words:
+                        cls_obj = self.objects_by_addr.get(w)
+                        if cls_obj:
+                            cpl = self._get_text_prop(cls_obj, "plural").strip()
+                            if cpl:
+                                pl = cpl
+                                break
+                if pl:
+                    break
+        if pl and pl.lower() not in self._DEFAULT_KIND_PLURALS:
+            return pl
+        return ""
 
     def _get_text_prop(self, obj: GlulxObject, prop_name: str) -> str:
         if prop_name in obj.props_by_name:

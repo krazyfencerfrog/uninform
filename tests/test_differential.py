@@ -2309,3 +2309,158 @@ After reading a command:
         "heard=parrot hello.",
     ]:
         assert expected in r_out, f"Missing expected output {expected!r} on {fmt}:\n{r_out}"
+
+
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+@pytest.mark.skipif(not NI_BIN or not I6_BIN, reason="ni or inform6 toolchain missing")
+def test_batch10_activities_printing_rulebooks_pluralization_and_prose_differential(tmp_path, fmt):
+    """Batch 10 (#6): Custom activities, printing/concealment hooks, custom rulebooks, pluralization, and adaptive prose."""
+    if fmt == "z8" and not DFROTZ_BIN:
+        pytest.skip("dfrotz missing")
+    if fmt == "glulx" and not GLULXE_BIN:
+        pytest.skip("glulxe missing")
+
+    source = """"Batch Ten Lab" by "Tester"
+
+When play begins:
+	now the story viewpoint is first person plural;
+	now the story tense is past tense.
+
+The Gallery is a room. "A sunlit gallery."
+
+The brass goggles are a plural-named thing in the Gallery.
+The indefinite article of the brass goggles is "a pair of".
+The printed plural name of the brass goggles is "sets of goggles".
+
+The deer is an ambiguously plural animal in the Gallery.
+
+The velvet pouch is a closed container in the Gallery.
+The hidden gem is in the velvet pouch.
+
+The curator is a person in the Gallery.
+The secret note is carried by the curator.
+
+A bronze coin is a kind of thing. The printed plural name of a bronze coin is "bronze drachmas".
+Two bronze coins are in the Gallery.
+
+Rule for printing the name of the brass goggles:
+	say "shining goggles".
+
+After printing the name of the velvet pouch:
+	say " (embroidered)".
+
+Rule for writing a paragraph about the curator:
+	say "The curator stood quietly by the archway."
+
+Rule for deciding the concealed possessions of the curator:
+	if the particular possession is the secret note, yes.
+
+Saluting is an activity.
+Before saluting:
+	say "[We] [look] ready. ".
+For saluting:
+	say "[We] [have] [our] host in sight! ".
+After saluting:
+	say "Done saluting.".
+
+The security rules is a rulebook.
+
+A security rule (this is the gate lock rule):
+	say "Gate locked.";
+	rule fails.
+
+A security rule (this is the badge check rule):
+	say "Badge checked. ".
+
+The badge check rule is listed before the gate lock rule in the security rules.
+
+The audit rules is a rulebook.
+An audit rule (this is the noisy audit rule):
+	say "Noisy audit.".
+The noisy audit rule does nothing.
+
+Testing activities is an action applying to nothing.
+Understand "salute" as testing activities.
+Carry out testing activities:
+	carry out the saluting activity.
+
+Testing security is an action applying to nothing.
+Understand "secure" as testing security.
+Check testing security:
+	abide by the security rules;
+	say "Security passed.".
+
+Testing audit is an action applying to nothing.
+Understand "audit" as testing audit.
+Carry out testing audit:
+	follow the audit rules;
+	say "Audit complete.".
+
+Testing prose is an action applying to nothing.
+Understand "prose" as testing prose.
+Carry out testing prose:
+	say "[We] [are] proud of [our] finds. [regarding the deer][They] [see] [us].".
+"""
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_b10_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    # Verify zero fallback stubs and key Batch 10 source constructs
+    assert "phrase_" not in decomp, f"Unexpected phrase_ stub in {fmt} decompilation"
+    assert "fn_" not in decomp, f"Unexpected fn_ stub in {fmt} decompilation"
+    assert "Saluting is an activity." in decomp
+    assert "carry out the saluting activity" in decomp.lower()
+    assert "is a rulebook." in decomp
+    assert "badge check rule" in decomp.lower()
+    assert "gate lock rule" in decomp.lower()
+    assert "noisy audit rule" in decomp.lower()
+    assert "do nothing" in decomp.lower()
+    assert "plural-named" in decomp.lower()
+    assert "ambiguously plural" in decomp.lower()
+    assert 'indefinite article of the brass goggles is "a pair of"' in decomp.lower()
+    assert 'printed plural name of a bronze coin is "bronze drachmas"' in decomp.lower()
+    assert "first person plural" in decomp.lower()
+    assert "past tense" in decomp.lower()
+    assert "[regarding the deer]" in decomp.lower()
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_b10_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name="batch10_full",
+        description="Exercise activities, printing hooks, rulebooks, pluralization, and adaptive prose",
+        goal_type="explore",
+        commands=[
+            "look",
+            "x goggles",
+            "x pouch",
+            "x curator",
+            "take all",
+            "inventory",
+            "salute",
+            "secure",
+            "audit",
+            "prose",
+        ],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Batch 10 differential mismatch on {fmt}: {rep.summary}"
+
+    o_out = runner.run(orig_story, wt.commands).raw_output.lower()
+    r_out = runner.run(recomp_story, wt.commands).raw_output.lower()
+    for expected in [
+        "the curator stood quietly by the archway.",
+        "a pair of shining goggles",
+        "velvet pouch (embroidered)",
+        "two bronze drachmas",
+        "we looked ready. we had our host in sight! done saluting.",
+        "badge checked.",
+        "gate locked.",
+        "audit complete.",
+        "we were proud of our finds.",
+    ]:
+        assert expected in o_out, f"Missing in orig ({fmt}): {expected}"
+        assert expected in r_out, f"Missing in recomp ({fmt}): {expected}"
+    for forbidden in ["noisy audit.", "security passed.", "secret note"]:
+        assert forbidden not in r_out, f"Forbidden output in recomp ({fmt}): {forbidden}"

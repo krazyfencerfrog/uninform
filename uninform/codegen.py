@@ -100,6 +100,7 @@ class Inform7CodeGenerator:
         self.lines: List[str] = []
         self._chapter_count: int = 0
         self.adj_kind_map: Dict[str, str] = {}
+        self._indist_thing_names: Set[str] = set()
         either_or_lower = {p.lower() for p in self.model.either_or_properties}
         all_kinds = {"thing", "door", "container", "supporter", "room", "person", "man", "woman", "backdrop", "vehicle", "device"} | {k[0].lower() for k in self.model.custom_kinds}
         for t in self.model.things:
@@ -269,8 +270,32 @@ class Inform7CodeGenerator:
             self.lines.append(f"A {uk_name} is a kind of value. 10 {uk_unit} specifies a {uk_name}.")
             has_decls = True
 
+        # Kind-level printed plural names
+        for ck_name, pl_name in sorted(getattr(self.model, "kind_printed_plural_names", {}).items()):
+            art = "an" if ck_name[:1].lower() in "aeiou" else "a"
+            self.lines.append(f'The printed plural name of {art} {ck_name.lower()} is "{_safe_i7_string(pl_name)}".')
+            has_decls = True
+
+        # Custom activities
+        _custom_act_names = set()
+        for ca_name, ca_domain in getattr(self.model, "custom_activities", []):
+            _custom_act_names.add(ca_name.lower())
+            cap_ca = _capitalize_name(ca_name)
+            if ca_domain:
+                self.lines.append(f"{cap_ca} something is an activity on {ca_domain}.")
+            else:
+                self.lines.append(f"{cap_ca} is an activity.")
+            has_decls = True
+
+        # Custom rulebooks
+        for crb_name in getattr(self.model, "custom_rulebooks", []):
+            self.lines.append(f"The {crb_name} rules is a rulebook.")
+            has_decls = True
+
         # Custom actions
         for act_name, arity in self.model.custom_actions:
+            if act_name.lower() in _custom_act_names:
+                continue
             cap_name = _capitalize_name(act_name)
             if act_name in self.model.out_of_world_actions:
                 if arity == "nothing":
@@ -1006,7 +1031,27 @@ class Inform7CodeGenerator:
 
             article = "an" if kind_str[0].lower() in "aeiou" else "a"
             Article = "An" if kind_str[0].lower() in "aeiou" else "A"
-            if is_same_as_kind or has_name_conflict:
+            _is_indist_inst = (
+                kind_str.lower() in kind_names_lower
+                and bool(loc_str)
+                and (t_name.lower() == kind_str.lower() or bool(re.fullmatch(re.escape(kind_str.lower()) + r"-\d+", t_name.lower())))
+                and not thing.description
+                and not thing.initial_appearance
+                and not thing.is_proper_named
+                and not getattr(thing, "is_plural_named", False)
+                and not getattr(thing, "is_ambiguously_plural", False)
+                and not getattr(thing, "indefinite_article", "")
+                and not getattr(thing, "printed_plural_name", "")
+                and not getattr(thing, "kov_properties", {})
+                and not thing.matching_key
+                and sum(1 for _t2 in self.model.things.values() if _t2.kind.lower() == kind_str.lower()) >= 2
+                and not any(t_name.lower() in (r.heading or "").lower() for r in self.model.rules)
+            )
+            if _is_indist_inst:
+                self._indist_thing_names.add(t_name.lower())
+                _loc_clean = loc_str.strip()
+                line = f"{_loc_clean[0].upper() + _loc_clean[1:]} is {article} {kind_str}."
+            elif is_same_as_kind or has_name_conflict:
                 call_target = t_name if thing.is_proper_named or t_name.lower().startswith(("the ", "a ", "an ")) else f"the {t_name}"
                 if loc_str:
                     line = f"{Article} {kind_str} called {call_target} is{loc_str}."
@@ -1075,7 +1120,7 @@ class Inform7CodeGenerator:
                         qualities.append("open")
                     else:
                         qualities.append("closed")
-                elif is_vehicle_k and not thing.is_open:
+                elif not thing.is_open and not thing.is_enterable:
                     qualities.append("closed")
                 if thing.is_lockable:
                     qualities.append("lockable")
@@ -1084,6 +1129,10 @@ class Inform7CodeGenerator:
                     else:
                         qualities.append("unlocked")
 
+            if getattr(thing, "is_plural_named", False):
+                qualities.append("plural-named")
+            if getattr(thing, "is_ambiguously_plural", False):
+                qualities.append("ambiguously plural")
             if qualities:
                 line += f" It is {' and '.join(qualities)}."
             if backdrop_loc_line:
@@ -1120,8 +1169,14 @@ class Inform7CodeGenerator:
                 desc = _safe_i7_string(thing.description)
                 self.lines.append(f'The description of {clean_name} is "{desc}".')
 
-            if thing.printed_name and thing.printed_name != thing.name:
+            if thing.printed_name and thing.printed_name != thing.name and not _is_indist_inst:
                 self.lines.append(f'The printed name of {clean_name} is "{thing.printed_name}".')
+
+            if getattr(thing, "indefinite_article", ""):
+                self.lines.append(f'The indefinite article of {clean_name} is "{_safe_i7_string(thing.indefinite_article)}".')
+
+            if getattr(thing, "printed_plural_name", ""):
+                self.lines.append(f'The printed plural name of {clean_name} is "{_safe_i7_string(thing.printed_plural_name)}".')
 
             if thing.initial_appearance:
                 init = _safe_i7_string(thing.initial_appearance)
@@ -1364,7 +1419,7 @@ class Inform7CodeGenerator:
         } | RESERVED_I7_COMMANDS
         action_arities = {act.lower(): arity for act, arity in self.model.custom_actions}
         for u in self.model.understand_directives:
-            if u.target.lower() in SYSTEM_VERB_TARGETS:
+            if u.target.lower() in SYSTEM_VERB_TARGETS or u.target.lower() in self._indist_thing_names:
                 continue
             valid_patterns = [
                 p for p in u.patterns

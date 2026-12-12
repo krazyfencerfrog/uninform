@@ -33,6 +33,7 @@ def _append_say_chunk(buf: str, chunk: str) -> str:
         chunk[0] in " \n.,;:!?)]"
         or chunk.startswith(("[otherwise]", "[end if]", "[paragraph break]", "[line break]", "[roman type]", "[bold type]", "[italic type]"))
         or buf.endswith((" ", "[", "\n", "(", "="))
+        or bool(re.search(r"\[regarding [^\]]+\]$", buf))
     ):
         return buf + chunk
     return buf + " " + chunk
@@ -164,7 +165,7 @@ def fold_inline_say(s_lines: List[str]) -> Optional[str]:
             out_s = _append_say_chunk(out_s, sub_blk)
         else:
             return None
-    return out_s.strip() or None
+    return out_s if out_s.strip() else None
 
 
 @dataclass
@@ -955,6 +956,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 return local_exprs[op[1]]
             if op[1] in temp_var_exprs:
                 return temp_var_exprs[op[1]]
+            if getattr(lifter, "particular_possession_var", 0) and op[1] == lifter.particular_possession_var:
+                return "the particular possession"
             o = lifter.resolve_object_name(op)
             if o:
                 return o
@@ -1161,6 +1164,16 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
 
             if op == "rtrue":
                 h_low = heading.strip().lower()
+                if h_low.startswith("rule for deciding the concealed possessions"):
+                    prev_is_rbs = (
+                        idx > 0
+                        and blk.insts[idx - 1].op == "call_1n"
+                        and blk.insts[idx - 1].ops
+                        and blk.insts[idx - 1].ops[0] == getattr(lifter, "rulebook_succeeds_fn", None)
+                    )
+                    if not prev_is_rbs:
+                        stmts.append("yes")
+                    continue
                 if h_low.startswith("to decide whether"):
                     stmts.append("decide yes")
                 elif h_low.startswith("to decide "):
@@ -1213,6 +1226,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         h_low_rb = heading.strip().lower()
                         if h_low_rb.startswith("before ") and stmts:
                             stmts.append("stop the action")
+                        elif h_low_rb.startswith("rule for deciding the concealed possessions"):
+                            pass
                         elif not h_low_rb.startswith(("instead", "before", "after", "check", "carry out", "report", "unsuccessful attempt", "an unsuccessful attempt")):
                             stmts.append("rule succeeds")
                 elif getattr(lifter, "rulebook_fails_fn", None) and fn == lifter.rulebook_fails_fn:
@@ -1222,6 +1237,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         stmts.append("rule fails")
                 elif getattr(lifter, "para_helper_fn", None) and fn == lifter.para_helper_fn:
                     pass
+                elif (fn * scale) in getattr(lifter, "pronoun_say_addrs", {}):
+                    stmts.append(f'say "{lifter.pronoun_say_addrs[fn * scale]}"')
                 elif lifter.place_in_scope_fn and fn == lifter.place_in_scope_fn:
                     sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
                     stmts.append(f"place {sc_o} in scope")
@@ -1245,6 +1262,22 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             if op == "call_2n" and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
                 fn = zi.ops[0]
                 if fn == getattr(lifter, "db_rule_fn", None):
+                    continue
+                if getattr(lifter, "carry_out_activity_addr", 0) and (fn * scale) == lifter.carry_out_activity_addr:
+                    act_id = zi.ops[1] if isinstance(zi.ops[1], int) else None
+                    if act_id is not None and act_id in getattr(lifter, "custom_activities", {}):
+                        stmts.append(f"carry out the {lifter.custom_activities[act_id]} activity")
+                    continue
+                if getattr(lifter, "follow_rulebook_addr", 0) and (fn * scale) == lifter.follow_rulebook_addr:
+                    rb_v = _res_val(zi.ops[1], stack)
+                    rb_id = int(rb_v) if rb_v and rb_v.isdigit() else (zi.ops[1] if isinstance(zi.ops[1], int) else None)
+                    if rb_id is not None and rb_id in getattr(lifter, "discovered_custom_rulebooks", {}):
+                        stmts.append(f"follow the {lifter.discovered_custom_rulebooks[rb_id][0]} rules")
+                    continue
+                if getattr(lifter, "regarding_single_obj_addr", 0) and (fn * scale) == lifter.regarding_single_obj_addr:
+                    r_o = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack)
+                    if r_o:
+                        stmts.append(f'say "[regarding {r_o}]"')
                     continue
                 if lifter.print_str_fn and fn == lifter.print_str_fn and isinstance(zi.ops[1], int):
                     sa = zi.ops[1] * scale
@@ -1549,6 +1582,22 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         kind_kw = "regular expression" if ftx_t == 7 else "text"
                         ci_sfx = ", case insensitively" if ci_f else ""
                         stmts.append(f'replace the {kind_kw} "{_safe_i7_str(f_s)}" in {txt_v} with "{_safe_i7_str(r_s)}"{ci_sfx}')
+                elif (fn * scale) in getattr(lifter, "conjugate_verb_addrs", {}) and len(zi.ops) >= 4:
+                    from uninform.bytecode import _conjugate_verb_tag
+                    fn_mode = zi.ops[1] if isinstance(zi.ops[1], int) else 65535
+                    _res_val(zi.ops[2], stack)  # pop PNToVP()
+                    is_neg = (fn_mode in (65534, -2))
+                    vtag = _conjugate_verb_tag(lifter.conjugate_verb_addrs[fn * scale], neg=is_neg)
+                    stmts.append(f'say "{vtag}"')
+                elif getattr(lifter, "carry_out_activity_addr", 0) and (fn * scale) == lifter.carry_out_activity_addr and len(zi.ops) >= 2:
+                    act_id = zi.ops[1] if isinstance(zi.ops[1], int) else None
+                    if act_id is not None and act_id in getattr(lifter, "custom_activities", {}):
+                        act_nm = lifter.custom_activities[act_id]
+                        if len(zi.ops) >= 3 and zi.ops[2] != 0:
+                            o_a = lifter.resolve_object_name(zi.ops[2]) or _res_val(zi.ops[2], stack)
+                            stmts.append(f"carry out the {act_nm} activity with {o_a}")
+                        else:
+                            stmts.append(f"carry out the {act_nm} activity")
                 elif getattr(lifter, "splice_snippet_fn", None) and fn == lifter.splice_snippet_fn and len(zi.ops) >= 3:
                     pc_v = getattr(lifter, "players_command_var", None)
                     snip_op = zi.ops[1]
@@ -1653,6 +1702,22 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             else:
                                 art2 = "an" if c2_m.name[0].lower() in "aeiou" else "a"
                                 _store_val(store_t, f"__BOOL__:there is {art1} {c1_m.name} corresponding to {art2} {c2_m.name} of {val_ex} in the {tbl_ex.name}")
+                elif getattr(lifter, "pn_to_vp_addr", 0) and (fn * scale) == lifter.pn_to_vp_addr:
+                    _store_val(store_t, "__PN_TO_VP__")
+                elif getattr(lifter, "rb_to_rule_addr", 0) and (fn * scale) == lifter.rb_to_rule_addr and len(c_args) >= 1:
+                    rb_a = str(c_args[0]) if isinstance(c_args[0], int) else (_res_val(c_args[0], stack) or "0")
+                    _store_val(store_t, rb_a)
+                elif getattr(lifter, "follow_rulebook_addr", 0) and (fn * scale) == lifter.follow_rulebook_addr and len(c_args) >= 1:
+                    rb_v = str(c_args[0]) if isinstance(c_args[0], int) else (_res_val(c_args[0], stack) or "")
+                    rb_id = int(rb_v) if rb_v.isdigit() else None
+                    if rb_id is not None and rb_id in getattr(lifter, "discovered_custom_rulebooks", {}):
+                        rb_nm = lifter.discovered_custom_rulebooks[rb_id][0]
+                        if idx + 1 < len(blk.insts) and blk.insts[idx + 1].op == "jz" and blk.insts[idx + 1].branch_target == 1:
+                            stmts.append(f"abide by the {rb_nm} rules")
+                            _store_val(store_t, "__ABIDE_DONE__")
+                        else:
+                            stmts.append(f"follow the {rb_nm} rules")
+                            _store_val(store_t, "0")
                 elif getattr(lifter, "list_get_length_fn", None) and fn == lifter.list_get_length_fn and len(c_args) >= 1:
                     lst_l = _res_val(c_args[0], stack)
                     if lst_l:
@@ -1913,6 +1978,20 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     local_tables[v_num] = local_tables[val_op[1]]
                     continue
                 if isinstance(v_num, int) and (v_num - 1) in getattr(lifter, "deadflag_vars", set()):
+                    continue
+                if isinstance(v_num, int) and getattr(lifter, "story_viewpoint_var", 0) and v_num == lifter.story_viewpoint_var and isinstance(val_op, int):
+                    from uninform.bytecode import _VIEWPOINT_NAMES
+                    vp_nm = _VIEWPOINT_NAMES.get(val_op)
+                    if vp_nm:
+                        stmts.append(f"now the story viewpoint is {vp_nm}")
+                    continue
+                if isinstance(v_num, int) and getattr(lifter, "story_tense_var", 0) and v_num == lifter.story_tense_var and isinstance(val_op, int):
+                    from uninform.bytecode import _TENSE_NAMES
+                    tn_nm = _TENSE_NAMES.get(val_op)
+                    if tn_nm:
+                        stmts.append(f"now the story tense is {tn_nm}")
+                    continue
+                if isinstance(v_num, int) and v_num in getattr(lifter, "prior_named_vars", set()):
                     continue
                 if isinstance(v_num, int) and v_num in getattr(lifter, "deadflag_vars", {0x30, 0x31, 0x32}) and isinstance(val_op, int):
                     is_fin = False
@@ -2176,6 +2255,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                                 else:
                                     cond_expr = f"{v1} {cmp_word} {v2}"
                 elif op == "jz" and zi.ops:
+                    if zi.ops[0] == ("var", 0) and stack and stack[-1] == "__ABIDE_DONE__":
+                        stack.pop()
+                        cond_expr = None
+                        continue
                     dbg_v = getattr(lifter, "debug_rules_var", None)
                     if dbg_v is not None and isinstance(zi.ops[0], tuple) and zi.ops[0] == ("var", dbg_v):
                         cond_expr = "__DEBUG_RULES_ZERO__"
@@ -2510,7 +2593,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             if m_f:
                 nxt_fc = cleaned[idx_fc + 1].lstrip() if idx_fc + 1 < len(cleaned) else ""
                 keep_trail = nxt_fc.startswith(("if ", "otherwise:")) or nxt_fc.startswith('say "')
-                txt_fc = m_f.group(2).lstrip() if keep_trail else m_f.group(2).strip()
+                txt_fc = m_f.group(2).lstrip("\r\n") if keep_trail else m_f.group(2).strip("\r\n")
                 ln = f'{m_f.group(1)}say "{txt_fc}"'
         final_cleaned.append(ln)
     cleaned = final_cleaned
