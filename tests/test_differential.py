@@ -1454,3 +1454,61 @@ Instead of jumping:
     )
     rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
     assert rep.matches, f"Custom room kind / opposite either-or mismatch on z8: {rep.summary}"
+
+
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_compound_scene_end_global_var_and_time_since_differential(tmp_path, fmt):
+    """Regression test for #15: compound scene-end conditions (global var + time since scene began) survive roundtrip."""
+    if not NI_BIN or not I6_BIN:
+        pytest.skip("ni or inform6 toolchain missing")
+    if fmt == "z8" and not DFROTZ_BIN:
+        pytest.skip("dfrotz missing")
+    if fmt == "glulx" and not GLULXE_BIN:
+        pytest.skip("glulxe missing")
+
+    source = """"Boiler Sequence" by "Tester"
+
+The Boiler Room is a room. "Copper pipes hum along the wall."
+
+The valve open is a truth state that varies. The valve open is false.
+
+Warmup is a scene.
+Warmup begins when play begins.
+Warmup ends happily when the valve open is true and the time since Warmup began is at least 2 minutes.
+
+When Warmup begins:
+	say "The boiler gauge flickers to life.".
+
+When Warmup ends happily:
+	say "Steam pressure stabilizes. Warmup complete!".
+
+Instead of jumping:
+	now the valve open is true;
+	say "You crank the main valve open.".
+"""
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_i15_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    assert "warmup ends happily when" in decomp.lower(), f"Missing compound scene-end trigger on {fmt}:\n{decomp}"
+    assert "time since warmup began is at least 2 minutes" in decomp.lower(), f"Missing time-since clause on {fmt}:\n{decomp}"
+    assert " and " in next(ln for ln in decomp.splitlines() if "warmup ends happily when" in ln.lower()).lower(), (
+        f"Missing global-variable conjunction in scene-end trigger on {fmt}:\n{decomp}"
+    )
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_i15_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    for w_name, cmds in [
+        ("time_before_flag", ["wait", "wait", "jump", "wait"]),
+        ("flag_before_time", ["jump", "wait", "wait"]),
+    ]:
+        wt = Walkthrough(
+            name=w_name,
+            description=f"Verify both halves of compound scene-end condition ({w_name})",
+            goal_type="explore",
+            commands=cmds,
+        )
+        rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+        assert rep.matches, f"Compound scene-end mismatch on {fmt} ({w_name}): {rep.summary}"

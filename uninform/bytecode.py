@@ -1409,6 +1409,74 @@ class GlulxLifter:
                     if k >= 1 and insts[k - 1].name == "aload" and insts[k - 1].operands[0].kind == "const":
                         if not cond_clauses:
                             cond_clauses.append("play begins")
+                elif (
+                    ik.name == "aload"
+                    and len(ik.operands) >= 3
+                    and ik.operands[0].kind == "const"
+                    and self.gv_base is not None
+                    and ik.operands[0].val == self.gv_base
+                    and ik.operands[1].kind == "const"
+                    and ik.operands[2].kind == "stack"
+                ):
+                    slot = ik.operands[1].val
+                    gv_name = self.table_to_var.get((self.gv_base, slot), f"gvar_{slot}")
+                    var_type = self.gv_var_info.get(gv_name, ("number that varies", "0"))[0]
+                    k2 = k + 1
+                    handled_gv = False
+                    if k2 < tr_idx and insts[k2].name == "jz" and insts[k2].operands and insts[k2].operands[0].kind == "stack":
+                        # Check for I6 truth-state normalization: jz -> copy 1 -> jump -> copy 0 -> jeq/jne
+                        k_cmp = None
+                        for ks in range(k2 + 1, min(k2 + 7, tr_idx)):
+                            if (
+                                insts[ks].name in ("jeq", "jne")
+                                and len(insts[ks].operands) >= 2
+                                and insts[ks].operands[0].kind == "stack"
+                                and insts[ks].operands[1].kind == "const"
+                            ):
+                                k_cmp = ks
+                                break
+                        if k_cmp is not None:
+                            cmp_true = _INVERT_CMP.get(insts[k_cmp].name[1:], "eq")
+                            val = insts[k_cmp].operands[1].val
+                            want_true = (cmp_true == "eq" and val != 0) or (cmp_true == "ne" and val == 0)
+                            if var_type == "truth state that varies":
+                                cond_clauses.append(f"{gv_name} is {'true' if want_true else 'false'}")
+                            else:
+                                cond_clauses.append(f"{gv_name} is {'not 0' if want_true else '0'}")
+                            k = k_cmp + 1
+                            handled_gv = True
+                        else:
+                            if var_type == "truth state that varies":
+                                cond_clauses.append(f"{gv_name} is true")
+                            else:
+                                cond_clauses.append(f"{gv_name} is not 0")
+                            k = k2 + 1
+                            handled_gv = True
+                    elif k2 < tr_idx and insts[k2].name == "jnz" and insts[k2].operands and insts[k2].operands[0].kind == "stack":
+                        if var_type == "truth state that varies":
+                            cond_clauses.append(f"{gv_name} is false")
+                        else:
+                            cond_clauses.append(f"{gv_name} is 0")
+                        k = k2 + 1
+                        handled_gv = True
+                    elif (
+                        k2 < tr_idx
+                        and insts[k2].name in ("jlt", "jle", "jgt", "jge", "jeq", "jne")
+                        and len(insts[k2].operands) >= 2
+                        and insts[k2].operands[0].kind == "stack"
+                        and insts[k2].operands[1].kind == "const"
+                    ):
+                        cmp_true = _INVERT_CMP.get(insts[k2].name[1:], "eq")
+                        val = insts[k2].operands[1].val
+                        if var_type == "truth state that varies" and cmp_true in ("eq", "ne") and val in (0, 1):
+                            want_true = (cmp_true == "eq" and val == 1) or (cmp_true == "ne" and val == 0)
+                            cond_clauses.append(f"{gv_name} is {'true' if want_true else 'false'}")
+                        else:
+                            cond_clauses.append(_format_i7_cond(gv_name, cmp_true, val))
+                        k = k2 + 1
+                        handled_gv = True
+                    if handled_gv:
+                        continue
                 elif ik.name in ("jlt", "jle", "jgt", "jge", "jeq", "jne") and len(ik.operands) >= 2:
                     op0, op1 = ik.operands[0], ik.operands[1]
                     if (
@@ -1424,11 +1492,11 @@ class GlulxLifter:
                         s_ref = scene_by_idx.get(sc_1b - 1, sc_name)
                         mins = op1.val
                         cmp_true = _INVERT_CMP.get(ik.name[1:], "eq")
+                        unit = "minute" if mins == 1 else "minutes"
                         if cmp_true == "eq":
-                            unit = "minute" if mins == 1 else "minutes"
                             cond_clauses.append(f"the time since {s_ref} began is {mins} {unit}")
                         else:
-                            cond_clauses.append(_format_i7_cond(f"the time since {s_ref} began", cmp_true, f"{mins} minutes"))
+                            cond_clauses.append(_format_i7_cond(f"the time since {s_ref} began", cmp_true, f"{mins} {unit}"))
                     elif op0.kind == "ram" and op1.kind == "const":
                         v_nm = None
                         if op0.val == self.turns_ram_addr:
@@ -5039,25 +5107,117 @@ class ZCodeLifter:
                     obj_n = self.resolve_object_name(op2_arg)
                     if cond_name and obj_n:
                         cond_clauses.append(f"{obj_n} is {cond_name}")
-                # 3. TimeSinceScene check: e0 17 <fn> <sc_1b> 01 00; 41 00 <mins>
-                elif b == 0xe0 and data[c_p + 1] == 0x17 and cn + 3 <= tr_pc and data[cn] == 0x41:
-                    sc_1b = data[c_p + 4]
-                    mins = data[cn + 2]
-                    s_n = scene_by_idx.get(sc_1b - 1, sc_name)
-                    unit = "minute" if mins == 1 else "minutes"
-                    cond_clauses.append(f"the time since {s_n} began is {mins} {unit}")
-                    c_p = self.step_instruction(cn)
-                    continue
-                # 4. Current subject check: cf 1f <gv> 0a 00; 41 00 <obj> <br>
-                elif b == 0xcf and data[c_p + 1] == 0x1f and data[c_p + 4] == 0x0a and cn + 4 <= tr_pc and data[cn] == 0x41:
-                    obj_id = data[cn + 2]
-                    br_b = data[cn + 3]
-                    is_neg = bool(br_b & 0x80)
-                    o_name = self.resolve_object_name(obj_id)
-                    if o_name:
-                        cond_clauses.append(f"the current subject is {'not ' if is_neg else ''}{o_name}")
-                    c_p = self.step_instruction(cn)
-                    continue
+                # 3. TimeSinceScene check: call_vs <fn> <sc_1b> 1 -> 0; je/jl/jg ('var', 0), <mins>
+                elif b == 0xe0 and cn < tr_pc:
+                    zi_call = _dec_zi_tr(self, c_p)
+                    zi_cmp = _dec_zi_tr(self, cn) if zi_call else None
+                    if (
+                        zi_call
+                        and zi_call.op == "call_vs"
+                        and len(zi_call.ops) == 3
+                        and isinstance(zi_call.ops[1], int)
+                        and zi_call.ops[2] == 1
+                        and zi_call.store == 0
+                        and zi_cmp
+                        and zi_cmp.op in ("je", "jl", "jg")
+                        and len(zi_cmp.ops) >= 2
+                        and zi_cmp.ops[0] == ("var", 0)
+                        and isinstance(zi_cmp.ops[1], int)
+                    ):
+                        sc_1b = zi_call.ops[1]
+                        mins = zi_cmp.ops[1]
+                        s_n = scene_by_idx.get(sc_1b - 1, sc_name)
+                        base_c = {"je": "eq", "jl": "lt", "jg": "gt"}[zi_cmp.op]
+                        cmp_true = _INVERT_CMP.get(base_c, base_c) if zi_cmp.branch_on_true else base_c
+                        unit = "minute" if mins == 1 else "minutes"
+                        if cmp_true == "eq":
+                            cond_clauses.append(f"the time since {s_n} began is {mins} {unit}")
+                        else:
+                            cond_clauses.append(_format_i7_cond(f"the time since {s_n} began", cmp_true, f"{mins} {unit}"))
+                        c_p = zi_cmp.next_pc
+                        continue
+                # 4. Global variable check (loadw [gv_base, slot]) or Current subject check
+                elif b == 0xcf and cn < tr_pc:
+                    zi_lw = _dec_zi_tr(self, c_p)
+                    zi_nxt = _dec_zi_tr(self, cn) if zi_lw else None
+                    handled_lw = False
+                    if (
+                        zi_lw
+                        and zi_lw.op == "loadw"
+                        and len(zi_lw.ops) >= 2
+                        and self.gv_base is not None
+                        and zi_lw.ops[0] == self.gv_base
+                        and isinstance(zi_lw.ops[1], int)
+                        and zi_lw.store == 0
+                        and zi_nxt
+                    ):
+                        slot = zi_lw.ops[1]
+                        gv_name = self.gv_slot_names.get(slot, f"gvar_{slot}")
+                        var_type = self.gv_var_info.get(gv_name, ("", ""))[0]
+                        is_curr_subj = (
+                            slot == 0x0a
+                            and data[c_p + 1] == 0x1f
+                            and data[cn] == 0x41
+                            and var_type not in ("number that varies", "truth state that varies")
+                            and bool(self.resolve_object_name(data[cn + 2]))
+                        )
+                        if not is_curr_subj:
+                            if zi_nxt.op == "jz" and zi_nxt.ops == [("var", 0)]:
+                                # Check for I6 truth-state normalization: jz -> (jz 1) -> push 1 -> jump -> push 0 -> je
+                                scan_pc = zi_nxt.next_pc
+                                zi_cmp = None
+                                for _ in range(8):
+                                    if scan_pc >= tr_pc:
+                                        break
+                                    zi_s = _dec_zi_tr(self, scan_pc)
+                                    if not zi_s or zi_s.next_pc <= scan_pc:
+                                        break
+                                    if zi_s.op == "je" and len(zi_s.ops) >= 2 and zi_s.ops[0] == ("var", 0) and isinstance(zi_s.ops[1], int):
+                                        zi_cmp = zi_s
+                                        break
+                                    if zi_s.op not in ("jz", "push", "jump"):
+                                        break
+                                    scan_pc = zi_s.next_pc
+                                if zi_cmp is not None:
+                                    cmp_true = "ne" if zi_cmp.branch_on_true else "eq"
+                                    val = zi_cmp.ops[1]
+                                    want_true = (cmp_true == "eq" and val != 0) or (cmp_true == "ne" and val == 0)
+                                    if var_type == "truth state that varies":
+                                        cond_clauses.append(f"{gv_name} is {'true' if want_true else 'false'}")
+                                    else:
+                                        cond_clauses.append(f"{gv_name} is {'not 0' if want_true else '0'}")
+                                    c_p = zi_cmp.next_pc
+                                    handled_lw = True
+                                else:
+                                    want_true = bool(zi_nxt.branch_on_true)
+                                    if var_type == "truth state that varies":
+                                        cond_clauses.append(f"{gv_name} is {'true' if want_true else 'false'}")
+                                    else:
+                                        cond_clauses.append(f"{gv_name} is {'not 0' if want_true else '0'}")
+                                    c_p = zi_nxt.next_pc
+                                    handled_lw = True
+                            elif zi_nxt.op in ("je", "jl", "jg") and len(zi_nxt.ops) >= 2 and zi_nxt.ops[0] == ("var", 0) and isinstance(zi_nxt.ops[1], int):
+                                base_c = {"je": "eq", "jl": "lt", "jg": "gt"}[zi_nxt.op]
+                                cmp_true = _INVERT_CMP.get(base_c, base_c) if zi_nxt.branch_on_true else base_c
+                                val = zi_nxt.ops[1]
+                                if var_type == "truth state that varies" and cmp_true in ("eq", "ne") and val in (0, 1):
+                                    want_true = (cmp_true == "eq" and val == 1) or (cmp_true == "ne" and val == 0)
+                                    cond_clauses.append(f"{gv_name} is {'true' if want_true else 'false'}")
+                                else:
+                                    cond_clauses.append(_format_i7_cond(gv_name, cmp_true, val))
+                                c_p = zi_nxt.next_pc
+                                handled_lw = True
+                    if handled_lw:
+                        continue
+                    if data[c_p + 1] == 0x1f and data[c_p + 4] == 0x0a and cn + 4 <= tr_pc and data[cn] == 0x41:
+                        obj_id = data[cn + 2]
+                        br_b = data[cn + 3]
+                        is_neg = bool(br_b & 0x80)
+                        o_name = self.resolve_object_name(obj_id)
+                        if o_name:
+                            cond_clauses.append(f"the current subject is {'not ' if is_neg else ''}{o_name}")
+                        c_p = self.step_instruction(cn)
+                        continue
                 # 5. TableRows == 0 check: d9 0f <fn> <tbl_hi> <tbl_lo> 00; a0 00
                 elif b == 0xd9 and data[c_p + 1] == 0x0f:
                     tbl_a = (data[c_p + 4] << 8) | data[c_p + 5]

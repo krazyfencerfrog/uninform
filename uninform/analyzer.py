@@ -2819,7 +2819,7 @@ class StoryAnalyzer:
             all_rule_blob = "\n".join(
                 ((r.body_text or "") + "\n" + "\n".join(r.code_actions) + "\n" + "\n".join(r.multiline_body or []))
                 for r in model.rules
-            )
+            ) + "\n" + "\n".join(getattr(model, "scene_triggers", []))
             for gn in sorted(ref_globals):
                 gname = f"global_{gn}"
                 if gname not in existing_vars:
@@ -2883,7 +2883,7 @@ class StoryAnalyzer:
             all_rule_blob_g = "\n".join(
                 ((r.body_text or "") + "\n" + "\n".join(r.code_actions) + "\n" + "\n".join(r.multiline_body or []))
                 for r in model.rules
-            )
+            ) + "\n" + "\n".join(getattr(model, "scene_triggers", []))
             gv_info_g = getattr(glx_lifter, "gv_var_info", {})
             if gv_info_g:
                 model.variables = [
