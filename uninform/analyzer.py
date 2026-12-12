@@ -983,6 +983,7 @@ class StoryAnalyzer:
 
         either_or = set()
         kind_eops: Dict[str, List[str]] = {}
+        kind_eop_opps: Dict[str, Dict[str, str]] = {}
         for attr in self.story.custom_attributes.values():
             clean_attr = attr.replace("_", " ")
             if clean_attr in ("ambiguously plural",) or clean_attr.startswith(("new-", "new ")) or not is_valid_adjective(clean_attr):
@@ -1039,8 +1040,53 @@ class StoryAnalyzer:
                 if is_valid_adjective(rest):
                     either_or.add(rest)
 
-            # Adjectives before kind nouns: e.g. "a werespider-infested room", "an ascending labyrinth room"
-            for k_name in kinds_lower | {"room", "door", "person", "man", "woman", "thing", "container", "supporter", "monster", "hazard", "weapon", "armour"}:
+            # Adjectives before custom kind nouns (supporting both spaced and hyphenated forms)
+            for k_name in sorted(kinds_lower):
+                k_variants = {k_name}
+                if " " in k_name:
+                    k_variants.add(k_name.replace(" ", "-"))
+                if "-" in k_name:
+                    k_variants.add(k_name.replace("-", " "))
+                s_low = s.lower()
+                for kv in k_variants:
+                    if kv not in s_low:
+                        continue
+                    adj_matches = [
+                        m.group(1).lower()
+                        for m in re.finditer(rf"\b(?:a|an)\s+([a-zA-Z0-9_\-]+)\s+{re.escape(kv)}\b", s, re.IGNORECASE)
+                    ] + [
+                        m.group(1).lower()
+                        for m in re.finditer(rf"\b{re.escape(kv)}\s+(?:which|that)\s+is\s+(?:not\s+)?([a-zA-Z0-9_\-]+)\b", s, re.IGNORECASE)
+                    ]
+                    for adj in adj_matches:
+                        if not is_valid_adjective(adj):
+                            continue
+                        owner_k = next(
+                            (ek for ek in (k_name, k_name.replace("-", " "), k_name.replace(" ", "-")) if ek in kind_eops),
+                            k_name,
+                        )
+                        existing_props = kind_eops.get(owner_k, [])
+                        existing_opps = kind_eop_opps.get(owner_k, {})
+                        if adj in {ep.lower() for ep in existing_props} or adj in {eo.lower() for eo in existing_opps.values()}:
+                            continue
+                        unpaired = [ep for ep in existing_props if ep not in existing_opps and ep.lower() not in existing_opps]
+                        if len(unpaired) == 1:
+                            kind_eop_opps.setdefault(owner_k, {})[unpaired[0]] = adj
+                        elif len(unpaired) > 1:
+                            morph = [
+                                ep for ep in unpaired
+                                if adj in (f"un{ep.lower()}", f"in{ep.lower()}", f"non-{ep.lower()}", f"dis{ep.lower()}")
+                                or ep.lower() in (f"un{adj}", f"in{adj}", f"non-{adj}", f"dis{adj}")
+                            ]
+                            if len(morph) == 1:
+                                kind_eop_opps.setdefault(owner_k, {})[morph[0]] = adj
+                            else:
+                                kind_eops.setdefault(owner_k, []).append(adj)
+                        else:
+                            kind_eops.setdefault(owner_k, []).append(adj)
+
+            # Adjectives before built-in kind nouns: e.g. "a werespider-infested room", "an ascending labyrinth room"
+            for k_name in {"room", "door", "person", "man", "woman", "thing", "container", "supporter", "monster", "hazard", "weapon", "armour"}:
                 if k_name in s.lower():
                     for m in re.finditer(rf"\b(?:a|an)\s+([a-zA-Z0-9_\-]+)\s+{re.escape(k_name)}\b", s, re.IGNORECASE):
                         adj = m.group(1).lower()
@@ -1062,7 +1108,10 @@ class StoryAnalyzer:
                     either_or.add(rest)
 
         model.kind_either_or_properties = kind_eops
-        kind_owned_set = {p.lower() for ps in kind_eops.values() for p in ps}
+        model.kind_either_or_opposites = kind_eop_opps
+        kind_owned_set = {p.lower() for ps in kind_eops.values() for p in ps} | {
+            o.lower() for opps in kind_eop_opps.values() for o in opps.values()
+        }
         model.either_or_properties = sorted({p for p in either_or if is_valid_adjective(p) and p.lower() not in kind_owned_set})
 
         # Extract decision phrases from "when [phrase]"
@@ -1736,7 +1785,10 @@ class StoryAnalyzer:
 
         # 20. Synthesize missing things referenced in rules (and upgrade truncated Z-code object names)
         obj_rename_map: Dict[str, str] = {}
-        kinds_lower = {k[0].lower() for k in model.custom_kinds}
+        kinds_lower = {
+            v for k, _ in model.custom_kinds
+            for v in (k.lower(), k.lower().replace(" ", "-"), k.lower().replace("-", " "))
+        }
         I7_KINDS = {
             "thing", "things", "door", "doors", "room", "rooms", "container", "containers",
             "supporter", "supporters", "person", "persons", "people", "man", "men",
@@ -1745,7 +1797,12 @@ class StoryAnalyzer:
             "object", "objects", "item", "items"
         }
         all_dict_words = {w.lower() for o in getattr(self.story, "objects", []) for w in getattr(o, "dict_words", [])}
-        either_or_prefixes = tuple(f"{p.lower()} " for p in model.either_or_properties) + tuple(f"{c.lower()} " for c in self.story.custom_attributes.values())
+        either_or_prefixes = (
+            tuple(f"{p.lower()} " for p in model.either_or_properties)
+            + tuple(f"{p.lower()} " for ps in model.kind_either_or_properties.values() for p in ps)
+            + tuple(f"{o.lower()} " for opps in model.kind_either_or_opposites.values() for o in opps.values())
+            + tuple(f"{c.lower()} " for c in self.story.custom_attributes.values())
+        )
         standard_meta_nouns = {"inventory", "command", "score", "turns", "wait", "look", "rules", "objects", "transcript", "room", "thing", "fixed", "present", "absent", "location"}
 
         def _upgrade_zcode_entity(cand: str) -> bool:
@@ -2004,14 +2061,36 @@ class StoryAnalyzer:
                 {r.lower() for r in model.rooms}
                 | {d.lower() for d in model.doors}
                 | {t.lower() for t in model.things}
+                | {k[0].lower() for k in model.custom_kinds}
                 | {a[0].lower() for a in model.custom_actions}
                 | set(STANDARD_DIRECTIONS)
             )
+            custom_kind_hyph_map: Dict[str, str] = {}
+            for k_name, _ in model.custom_kinds:
+                k_low = k_name.lower()
+                if " " in k_low:
+                    custom_kind_hyph_map[k_low.replace(" ", "-")] = k_low
+                elif "-" in k_low:
+                    custom_kind_hyph_map[k_low] = k_low
             stem_map: Dict[str, str] = {}
             for _, rh in self.story.rule_strings:
                 for tok in re.findall(r"\b([a-zA-Z]+-[a-zA-Z\-]+)\b", rh):
                     tok_l = tok.lower()
                     if tok_l in known_entities_lower or tok_l in stem_map:
+                        continue
+                    if tok_l in custom_kind_hyph_map:
+                        stem_map[tok_l] = custom_kind_hyph_map[tok_l]
+                        continue
+                    matched_kind = next(
+                        (
+                            k_decl for kh, k_decl in custom_kind_hyph_map.items()
+                            if (len(tok_l) >= 6 and kh.startswith(tok_l))
+                            or (len(kh) >= 8 and tok_l.startswith(kh[:8]))
+                        ),
+                        None,
+                    )
+                    if matched_kind:
+                        stem_map[tok_l] = matched_kind
                         continue
                     best_dw_len = 0
                     best_target = None

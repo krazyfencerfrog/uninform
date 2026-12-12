@@ -193,6 +193,7 @@ class WorldModel:
     custom_quips: List[str] = field(default_factory=list)  # quip names
     either_or_properties: List[str] = field(default_factory=list)  # properties for "A thing can be X."
     kind_either_or_properties: Dict[str, List[str]] = field(default_factory=dict)
+    kind_either_or_opposites: Dict[str, Dict[str, str]] = field(default_factory=dict)
     player_properties: List[str] = field(default_factory=list)  # numeric properties for "The player has a number called X."
     thing_properties: List[str] = field(default_factory=list)  # numeric properties for "A thing has a number called X."
     has_rating_property: bool = False  # whether player has a rating kind of value

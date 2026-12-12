@@ -1413,3 +1413,44 @@ Instead of jumping:
     rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
     assert rep.matches, f"Truth-state To say mismatch on {fmt}: {rep.summary}"
 
+
+@pytest.mark.skipif(not DFROTZ_BIN or not NI_BIN or not I6_BIN, reason="dfrotz or ni toolchain missing")
+def test_zcode_custom_room_kind_and_opposite_either_or_differential(tmp_path):
+    """Regression test for #14: hyphenated custom room kinds preserve kind name and opposite either-or adjective."""
+    source = """"Kiln Chamber Check" by "Tester"
+
+A kiln-room is a kind of room.
+A kiln-room can be cooled or smoky. A kiln-room is usually cooled.
+
+The Glass Studio is a cooled kiln-room. "Bright glassblowing benches line the room."
+The Furnace Pit is a smoky kiln-room. "Soot clings to the brick vault."
+The Furnace Pit is down from the Glass Studio.
+
+Before going to a smoky kiln-room:
+	say "Thick soot billows across the threshold.".
+
+Instead of jumping:
+	if the location is a smoky kiln-room:
+		say "Coughing in the soot!";
+	otherwise:
+		say "The air is crisp here.".
+"""
+
+    orig_story = compile_source(source, target_format="z8", build_dir=tmp_path / "orig_i14_z8")
+    world = parse_zcode(orig_story.read_bytes())
+    decomp = decompile_to_source(world)
+
+    assert "a kiln room can be cooled or smoky." in decomp.lower(), f"Missing opposite either-or adjective:\n{decomp}"
+    assert "before going to a smoky kiln room" in decomp.lower(), f"Custom room kind substituted in rule heading:\n{decomp}"
+    assert "before going to a smoky glass studio" not in decomp.lower(), f"Room instance leaked into rule heading:\n{decomp}"
+
+    recomp_story = compile_source(decomp, target_format="z8", build_dir=tmp_path / "recomp_i14_z8")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name="kiln_room_eop_check",
+        description="Verify opposite either-or adjective rule fires only for smoky kiln-room",
+        goal_type="explore",
+        commands=["jump", "down", "jump", "up", "jump"],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Custom room kind / opposite either-or mismatch on z8: {rep.summary}"

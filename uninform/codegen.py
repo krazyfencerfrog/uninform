@@ -292,19 +292,27 @@ class Inform7CodeGenerator:
                 has_decls = True
 
         # Kind-scoped either-or properties (e.g. "A crypt can be flooded.")
+        kind_opps = getattr(self.model, "kind_either_or_opposites", {})
         for k_owner, k_props in sorted(getattr(self.model, "kind_either_or_properties", {}).items()):
+            opps_for_k = kind_opps.get(k_owner, {})
             for k_prop in k_props:
                 pl_k = k_prop.lower()
                 if pl_k.startswith("not "):
                     continue
                 art_k = "An" if k_owner[0].lower() in "aeiou" else "A"
-                self.lines.append(f"{art_k} {k_owner.lower()} can be {k_prop}.")
+                opp = opps_for_k.get(k_prop) or opps_for_k.get(pl_k)
+                if opp:
+                    self.lines.append(f"{art_k} {k_owner.lower()} can be {k_prop} or {opp}.")
+                else:
+                    self.lines.append(f"{art_k} {k_owner.lower()} can be {k_prop}.")
                 has_decls = True
 
         # Custom either-or properties
         antonym_pairs = {"damp": "dry", "wet": "dry", "hot": "cold", "warm": "cold", "full": "empty"}
         eop_set = {p.lower() for p in self.model.either_or_properties}
-        kind_owned_eop = {p.lower() for ps in getattr(self.model, "kind_either_or_properties", {}).values() for p in ps}
+        kind_owned_eop = {p.lower() for ps in getattr(self.model, "kind_either_or_properties", {}).values() for p in ps} | {
+            o.lower() for opps in kind_opps.values() for o in opps.values()
+        }
         handled_eop: Set[str] = set()
         for prop in self.model.either_or_properties:
             pl = prop.lower()
@@ -1052,6 +1060,8 @@ class Inform7CodeGenerator:
             if thing.can_be_conditions:
                 global_eops = {p.lower() for p in self.model.either_or_properties} | {
                     p.lower() for ps in getattr(self.model, "kind_either_or_properties", {}).values() for p in ps
+                } | {
+                    o.lower() for opps in getattr(self.model, "kind_either_or_opposites", {}).values() for o in opps.values()
                 }
                 subj_ref = _format_name(thing.name, is_proper=thing.is_proper_named, leading_the=True)
                 for cond in thing.can_be_conditions:

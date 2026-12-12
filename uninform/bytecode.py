@@ -4418,6 +4418,9 @@ class ZCodeLifter:
         if (
             hasattr(self.model, "kind_either_or_properties")
             and any(name in ps for ps in self.model.kind_either_or_properties.values())
+        ) or (
+            hasattr(self.model, "kind_either_or_opposites")
+            and any(name in opps.values() for opps in self.model.kind_either_or_opposites.values())
         ) or any(
             name in getattr(rm, "can_be_conditions", []) for rm in getattr(self.model, "rooms", {}).values()
         ):
