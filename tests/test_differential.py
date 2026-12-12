@@ -2464,3 +2464,98 @@ Carry out testing prose:
         assert expected in r_out, f"Missing in recomp ({fmt}): {expected}"
     for forbidden in ["noisy audit.", "security passed.", "secret note"]:
         assert forbidden not in r_out, f"Forbidden output in recomp ({fmt}): {forbidden}"
+
+
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+@pytest.mark.skipif(not NI_BIN or not I6_BIN, reason="ni or inform6 toolchain missing")
+def test_batch11_vm_state_status_line_typography_screen_io_and_release_differential(tmp_path, fmt):
+    """Batch 11 (#8): Undo prevention, status line, typography/Unicode/brackets, screen I/O, and release builds."""
+    if fmt == "z8" and not DFROTZ_BIN:
+        pytest.skip("dfrotz missing")
+    if fmt == "glulx" and not GLULXE_BIN:
+        pytest.skip("glulxe missing")
+
+    source = """"Batch Eleven Lab" by "Tester"
+
+The story headline is "A Batch Eleven Study".
+The story genre is "Experimental".
+The release number is 3.
+The story description is "Testing VM lifecycle, status lines, typography, screen I/O, and release builds."
+
+Include Basic Screen Effects by Emily Short.
+Use scoring.
+Use undo prevention.
+
+When play begins:
+	now the left hand status line is "[location] ([turn count])";
+	now the right hand status line is "Pts: [score] | [time of day]".
+
+The Studio is a room. "A bright studio with [bold type]bold[roman type], [italic type]italic[roman type], and [fixed letter spacing]mono[roman type] notes. Mark [bracket]A@1[close bracket] [unicode 169] 'alpha'."
+
+The bronze plaque is scenery in the Studio. "Etched: [bracket]SEC-42[close bracket] @ home [unicode 8212] 'keep steady'."
+
+Checking screen is an action applying to nothing.
+Understand "screen" as checking screen.
+Carry out checking screen:
+	clear the screen;
+	say "Screen cleared. Press a key:[line break]";
+	wait for any key;
+	say "Key accepted.".
+
+Scoring once is an action applying to nothing.
+Understand "earn" as scoring once.
+Carry out scoring once:
+	increase the score by 5;
+	say "Earned five points.".
+"""
+
+    for rel_mode in (False, True):
+        tag = "rel" if rel_mode else "dbg"
+        orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_b11_{tag}_{fmt}", release=rel_mode)
+        data = orig_story.read_bytes()
+        world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+        decomp = decompile_to_source(world)
+
+        assert "phrase_" not in decomp, f"Unexpected phrase_ stub ({tag}/{fmt})"
+        assert "fn_" not in decomp, f"Unexpected fn_ stub ({tag}/{fmt})"
+        assert "The release number is 3." in decomp
+        assert "Include Basic Screen Effects by Emily Short." in decomp
+        assert "Use scoring." in decomp
+        assert "Use undo prevention." in decomp
+        assert "[bold type]bold[roman type]" in decomp
+        assert "[italic type]italic[roman type]" in decomp
+        assert "[fixed letter spacing]mono[roman type]" in decomp
+        assert "[bracket]A@1[close bracket]" in decomp
+        assert "[unicode 169]" in decomp
+        assert "[bracket]SEC-42[close bracket]" in decomp
+        assert "[unicode 8212]" in decomp
+        assert 'left hand status line is "[location] ([turn count])"' in decomp
+        assert 'right hand status line is "Pts: [score] | [time of day]"' in decomp
+        assert "clear the screen;" in decomp
+        assert "wait for any key;" in decomp
+
+        recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_b11_{tag}_{fmt}", release=rel_mode)
+        runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+        wt = Walkthrough(
+            name=f"batch11_{tag}",
+            description="Exercise undo prevention, status line, typography/unicode, and screen I/O",
+            goal_type="explore",
+            commands=["look", "x bronze plaque", "earn", "undo", "screen", "", "score"],
+        )
+        rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+        assert rep.matches, f"Batch 11 differential mismatch ({tag}/{fmt}): {rep.summary}"
+
+        o_out = runner.run(orig_story, wt.commands).raw_output.lower()
+        r_out = runner.run(recomp_story, wt.commands).raw_output.lower()
+        for expected in [
+            "a bright studio with bold, italic, and mono notes.",
+            "[a@1]",
+            "[sec-42] @ home",
+            "earned five points.",
+            'the use of "undo" is forbidden in this story.',
+            "screen cleared. press a key:",
+            "key accepted.",
+            "5",
+        ]:
+            assert expected in o_out, f"Missing in orig ({tag}/{fmt}): {expected}"
+            assert expected in r_out, f"Missing in recomp ({tag}/{fmt}): {expected}"

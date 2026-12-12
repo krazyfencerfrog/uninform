@@ -43,6 +43,7 @@ class StoryMetadata:
     first_published: str = ""
     genre: str = ""
     description: str = ""
+    release_number: Optional[int] = None
 
 
 @dataclass
@@ -213,6 +214,7 @@ class WorldModel:
     scene_triggers: List[str] = field(default_factory=list)
     recurring_scenes: List[str] = field(default_factory=list)
     use_scoring: bool = False
+    use_undo_prevention: bool = False
     maximum_score: Optional[int] = None
     unit_kovs: List[Tuple[str, str]] = field(default_factory=list)  # (kov_name, unit_suffix)
     custom_relations: List[Tuple[str, str, List[Tuple[str, str]]]] = field(default_factory=list)

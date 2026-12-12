@@ -31,8 +31,8 @@ def _append_say_chunk(buf: str, chunk: str) -> str:
         return chunk
     if (
         chunk[0] in " \n.,;:!?)]"
-        or chunk.startswith(("[otherwise]", "[end if]", "[paragraph break]", "[line break]", "[roman type]", "[bold type]", "[italic type]"))
-        or buf.endswith((" ", "[", "\n", "(", "="))
+        or chunk.startswith(("[otherwise]", "[end if]", "[paragraph break]", "[line break]", "[roman type]", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "[close bracket]"))
+        or buf.endswith((" ", "[", "\n", "(", "=", "[bold type]", "[italic type]", "[fixed letter spacing]", "[roman type]", "[bracket]", "[close bracket]"))
         or bool(re.search(r"\[regarding [^\]]+\]$", buf))
     ):
         return buf + chunk
@@ -1010,9 +1010,14 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             op = zi.op
 
             if op in ("print", "print_ret") and zi.text:
-                sc = _safe_i7_str(zi.text)
-                if sc and not _is_i6_debug_trace(sc):
-                    stmts.append(f'say "{sc}"')
+                if zi.text == "[":
+                    stmts.append('say "[bracket]"')
+                elif zi.text == "]":
+                    stmts.append('say "[close bracket]"')
+                else:
+                    sc = _safe_i7_str(zi.text)
+                    if sc and not _is_i6_debug_trace(sc):
+                        stmts.append(f'say "{sc}"')
                 continue
 
             def _decode_sa(sa: int) -> Optional[str]:
@@ -1113,9 +1118,25 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 continue
 
             if op == "set_font" and zi.ops:
-                f_names = {1: "normal", 3: "character graphics", 4: "fixed-pitch"}
-                fn_s = f_names.get(zi.ops[0], str(zi.ops[0])) if isinstance(zi.ops[0], int) else str(zi.ops[0])
-                stmts.append(f"set font to {fn_s}")
+                if zi.ops[0] == 4:
+                    stmts.append('say "[fixed letter spacing]"')
+                elif zi.ops[0] == 1:
+                    stmts.append('say "[roman type]"')
+                else:
+                    f_names = {3: "character graphics"}
+                    fn_s = f_names.get(zi.ops[0], str(zi.ops[0])) if isinstance(zi.ops[0], int) else str(zi.ops[0])
+                    stmts.append(f"set font to {fn_s}")
+                continue
+
+            if op in ("ext_11", "print_unicode") and zi.ops:
+                u_op = zi.ops[0]
+                u_val = u_op if isinstance(u_op, int) else None
+                if u_val is None and isinstance(u_op, tuple) and u_op[0] == "var":
+                    u_expr = temp_var_exprs.get(u_op[1])
+                    if u_expr and str(u_expr).isdigit():
+                        u_val = int(u_expr)
+                if u_val is not None:
+                    stmts.append(f'say "[unicode {u_val}]"')
                 continue
 
             if op == "read_char":
@@ -1237,6 +1258,18 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         stmts.append("rule fails")
                 elif getattr(lifter, "para_helper_fn", None) and fn == lifter.para_helper_fn:
                     pass
+                elif hasattr(lifter, "is_z_vm_clear_screen_fn") and lifter.is_z_vm_clear_screen_fn(fn):
+                    c_arg = zi.ops[1] if len(zi.ops) >= 2 and isinstance(zi.ops[1], int) else 0
+                    if c_arg == 1:
+                        stmts.append("clear only the status line")
+                    elif c_arg == 2:
+                        stmts.append("clear only the main screen")
+                    else:
+                        stmts.append("clear the screen")
+                    continue
+                elif hasattr(lifter, "is_z_wait_for_any_key_fn") and lifter.is_z_wait_for_any_key_fn(fn):
+                    stmts.append("wait for any key")
+                    continue
                 elif (fn * scale) in getattr(lifter, "pronoun_say_addrs", {}):
                     stmts.append(f'say "{lifter.pronoun_say_addrs[fn * scale]}"')
                 elif lifter.place_in_scope_fn and fn == lifter.place_in_scope_fn:
@@ -1261,6 +1294,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
 
             if op == "call_2n" and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
                 fn = zi.ops[0]
+                if hasattr(lifter, "is_z_vm_clear_screen_fn") and lifter.is_z_vm_clear_screen_fn(fn):
+                    c_arg = zi.ops[1] if isinstance(zi.ops[1], int) else 0
+                    if c_arg == 1:
+                        stmts.append("clear only the status line")
+                    elif c_arg == 2:
+                        stmts.append("clear only the main screen")
+                    else:
+                        stmts.append("clear the screen")
+                    continue
                 if fn == getattr(lifter, "db_rule_fn", None):
                     continue
                 if getattr(lifter, "carry_out_activity_addr", 0) and (fn * scale) == lifter.carry_out_activity_addr:
@@ -1886,6 +1928,16 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 continue
 
             if op in ("call_2s", "call_vs", "call_vs2") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
+                if op in ("call_vs", "call_vs2") and len(zi.ops) == 3 and isinstance(zi.ops[2], int) and zi.store is not None:
+                    _sb_txt = lifter.resolve_string_block(zi.ops[2])
+                    if _sb_txt is not None:
+                        _lit_sb = f'"{_safe_i7_str(_sb_txt)}"'
+                        if zi.store == 0:
+                            stack.append(_lit_sb)
+                        else:
+                            local_exprs[zi.store] = _lit_sb
+                            temp_var_exprs[zi.store] = _lit_sb
+                        continue
                 _handle_value_call(zi.ops[0], zi.ops[1:], zi.store)
                 continue
 
@@ -2571,7 +2623,9 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
     # Clean & merge consecutive same-indent say statements / trailing paragraph breaks
     cleaned: List[str] = []
     for ln in raw_lines:
-        if ln.lstrip() == "say paragraph break":
+        if ln.lstrip() in ("say paragraph break", "say line break"):
+            if cleaned and cleaned[-1].lstrip().startswith('say "') and cleaned[-1].endswith('"') and not cleaned[-1].endswith(('."', '!"', '?"', '[line break]"', '[paragraph break]"')):
+                cleaned[-1] = cleaned[-1][:-1] + '[line break]"'
             continue
         ln = re.sub(r"\bthe \([A-Za-z0-9_ ]+\)", "the story", ln)
         if ln.lstrip().startswith(("if not (", "while not (")) and ln.rstrip().endswith("):"):

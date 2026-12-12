@@ -53,7 +53,8 @@ def compile_source(
     build_dir: Optional[Path] = None,
     ni_bin: Optional[Path] = None,
     internal_dir: Optional[Path] = None,
-    inform6_bin: Optional[Path] = None
+    inform6_bin: Optional[Path] = None,
+    release: bool = False,
 ) -> Path:
     """Compile Inform 7 source text into a Glulx (.ulx) or Z-code (.z8) story file."""
     ni, internal, i6 = resolve_toolchain_paths(ni_bin, internal_dir, inform6_bin)
@@ -90,6 +91,8 @@ def compile_source(
     ]
     if target_format.lower() in ("z8", "zcode"):
         ni_args.insert(1, "-format=z8")
+    if release:
+        ni_args.insert(1, "-release")
 
     ni_res = subprocess.run(ni_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if ni_res.returncode != 0:
@@ -103,7 +106,7 @@ def compile_source(
 
     if target_format.lower() in ("z8", "zcode"):
         output_file = b_dir / "output.z8"
-        i6_args = [str(i6), "-v8", "-w", str(auto_inf), str(output_file)]
+        i6_args = [str(i6), "-v8", "-w", *(["-~D"] if release else []), str(auto_inf), str(output_file)]
         i6_res = subprocess.run(i6_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if i6_res.returncode != 0 and "exceeds version-8 limit" in (i6_res.stderr + i6_res.stdout):
             # Story exceeds the 512KB Z8 architectural limit; recompile to Glulx
@@ -116,11 +119,11 @@ def compile_source(
                 "-project", str(proj_dir),
             ]
             subprocess.run(ni_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            i6_args = [str(i6), "-G", "-w", str(auto_inf), str(output_file)]
+            i6_args = [str(i6), "-G", "-w", *(["-~D"] if release else []), str(auto_inf), str(output_file)]
             i6_res = subprocess.run(i6_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
     else:
         output_file = b_dir / "output.ulx"
-        i6_args = [str(i6), "-G", "-w", str(auto_inf), str(output_file)]
+        i6_args = [str(i6), "-G", "-w", *(["-~D"] if release else []), str(auto_inf), str(output_file)]
         i6_res = subprocess.run(i6_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if i6_res.returncode != 0:
         err = i6_res.stderr or i6_res.stdout

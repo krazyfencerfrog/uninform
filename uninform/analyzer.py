@@ -3102,7 +3102,15 @@ class StoryAnalyzer:
         # Batch 10: populate custom activities and custom rulebooks (with ordered rules) from active lifter
         _b10_lifter = locals().get("z_lifter") or locals().get("glx_lifter")
         if _b10_lifter is not None:
+            if getattr(_b10_lifter, "use_undo_prevention", False):
+                model.use_undo_prevention = True
+            _all_rule_blob = " ".join(
+                (r.heading or "") + " " + " ".join(r.code_actions) + " " + " ".join(r.multiline_body or [])
+                for r in model.rules
+            ).lower()
             for _aid, _aname in sorted(getattr(_b10_lifter, "custom_activities", {}).items()):
+                if re.fullmatch(r"activity_\d+", _aname.lower()) and _aname.lower() not in _all_rule_blob:
+                    continue
                 if all(ca[0].lower() != _aname.lower() for ca in model.custom_activities):
                     model.custom_activities.append((_aname, None))
 
@@ -3151,9 +3159,21 @@ class StoryAnalyzer:
             meta.first_published = b_meta.get("firstpublished", "")
             meta.genre = b_meta.get("genre", "")
             meta.description = b_meta.get("description", "")
+            if b_meta.get("release") and str(b_meta["release"]).isdigit():
+                meta.release_number = int(b_meta["release"])
         else:
             meta.title = "Untitled"
             meta.author = "Anonymous"
+        if meta.release_number is None and self.story.raw_data and len(self.story.raw_data) >= 0x36:
+            raw_d = self.story.raw_data
+            if raw_d[:4] == b"Glul":
+                rel_v = struct.unpack(">H", raw_d[0x34:0x36])[0]
+            elif raw_d[0] in (3, 4, 5, 6, 7, 8):
+                rel_v = struct.unpack(">H", raw_d[2:4])[0]
+            else:
+                rel_v = 1
+            if 1 < rel_v < 10000:
+                meta.release_number = rel_v
         return meta
 
     def _is_kind(self, obj: GlulxObject, kind_keyword: str) -> bool:

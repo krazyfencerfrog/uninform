@@ -132,8 +132,17 @@ class Inform7CodeGenerator:
         self.lines.append(f'"{title}" by {author}')
         self.lines.append("")
 
+        meta_lines = []
         if self.model.metadata.headline:
-            self.lines.append(f'The story headline is "{self.model.metadata.headline}".')
+            meta_lines.append(f'The story headline is "{_safe_i7_string(self.model.metadata.headline)}".')
+        if self.model.metadata.genre:
+            meta_lines.append(f'The story genre is "{_safe_i7_string(self.model.metadata.genre)}".')
+        if self.model.metadata.release_number and self.model.metadata.release_number > 1:
+            meta_lines.append(f"The release number is {self.model.metadata.release_number}.")
+        if self.model.metadata.description:
+            meta_lines.append(f'The story description is "{_safe_i7_string(self.model.metadata.description)}".')
+        if meta_lines:
+            self.lines.extend(meta_lines)
             self.lines.append("")
 
         # 1a0. Standard extensions required by lifted phrases (e.g. Basic Screen Effects)
@@ -170,6 +179,10 @@ class Inform7CodeGenerator:
             self.lines.append("Use scoring.")
             if getattr(self.model, "maximum_score", None) is not None and self.model.maximum_score > 0:
                 self.lines.append(f"The maximum score is {self.model.maximum_score}.")
+            self.lines.append("")
+
+        if getattr(self.model, "use_undo_prevention", False):
+            self.lines.append("Use undo prevention.")
             self.lines.append("")
 
         # 1a2. Blorb Multimedia Resources (Figures, Sounds, Cover Art)

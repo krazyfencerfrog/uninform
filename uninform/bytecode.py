@@ -1911,6 +1911,7 @@ class GlulxLifter:
         self.rulebook_succeeds_addr: int = 0
         self.rulebook_fails_addr: int = 0
         self._discover_activity_rulebook_prose_routines()
+        self._discover_batch11_routines()
 
         # 4. Discover TryAction routine by finding the most frequently called 5-arg routine across rules
         _non_try_g = {
@@ -2164,6 +2165,84 @@ class GlulxLifter:
                             return cw
                 pos += 1
         return None
+
+    def _discover_batch11_routines(self) -> None:
+        """Discover Batch 11 VM lifecycle, status-line, Glk style, and screen-I/O routines on Glulx."""
+        self.use_undo_prevention: bool = False
+        self._glk_dispatch_cache: Dict[int, bool] = {}
+        self._vm_clear_cache: Dict[int, bool] = {}
+        self._wait_key_cache: Dict[int, bool] = {}
+
+        # 1. Status line & location RAM globals (fixed 6M62 layout relative to deadflag_addr)
+        df = getattr(self, "deadflag_addr", None)
+        if df:
+            self.ram_to_var.setdefault(df + 0x28, "the left hand status line")
+            self.ram_to_var.setdefault(df + 0x2C, "the right hand status line")
+            self.ram_to_var.setdefault(df + 0x34, "location")
+            self.location_addr = df + 0x34
+
+        # 2. Detect `Use undo prevention.` via immediately undo rule -> Perform_Undo
+        for r_addr, r_name in getattr(self.story, "rule_addr_to_name", {}).items():
+            if r_name.strip().lower() == "immediately undo rule":
+                insts = self.disassemble_routine(r_addr, max_instructions=10)
+                for ins in insts:
+                    if ins.name == "callf" and ins.operands and ins.operands[0].kind == "const":
+                        pu_addr = ins.operands[0].val
+                        if 0x100 <= pu_addr < self.ramstart:
+                            pu_insts = self.disassemble_routine(pu_addr, max_instructions=8)
+                            if (
+                                pu_insts
+                                and len(pu_insts) <= 4
+                                and pu_insts[0].name == "callfi"
+                                and len(pu_insts[0].operands) >= 2
+                                and pu_insts[0].operands[1].kind == "const"
+                                and pu_insts[0].operands[1].val == 0x41
+                            ):
+                                self.use_undo_prevention = True
+                        break
+                break
+
+    def is_glk_dispatch_fn(self, addr: int) -> bool:
+        if addr in self._glk_dispatch_cache:
+            return self._glk_dispatch_cache[addr]
+        ok = False
+        if 0x100 <= addr < self.ramstart:
+            ins = self.disassemble_routine(addr, max_instructions=8)
+            if ins and len(ins) <= 7 and any(i.name == "glk" for i in ins):
+                ok = True
+        self._glk_dispatch_cache[addr] = ok
+        return ok
+
+    def is_vm_clear_screen_fn(self, addr: int) -> bool:
+        if addr in self._vm_clear_cache:
+            return self._vm_clear_cache[addr]
+        ok = False
+        if 0x100 <= addr < self.ramstart:
+            ins = self.disassemble_routine(addr, max_instructions=20)
+            for i in ins:
+                if i.name == "callfi" and i.operands and i.operands[0].kind == "const":
+                    sub_a = i.operands[0].val
+                    if 0x100 <= sub_a < self.ramstart:
+                        sub_i = self.disassemble_routine(sub_a, max_instructions=6)
+                        if any(si.name == "glk" and si.operands and si.operands[0].kind == "const" and si.operands[0].val == 0x2A for si in sub_i):
+                            ok = True
+                            break
+        self._vm_clear_cache[addr] = ok
+        return ok
+
+    def is_wait_for_any_key_fn(self, addr: int) -> bool:
+        if addr in self._wait_key_cache:
+            return self._wait_key_cache[addr]
+        ok = False
+        if 0x100 <= addr < self.ramstart:
+            ins = self.disassemble_routine(addr, max_instructions=16)
+            if ins and len(ins) <= 14 and ins[0].name == "callf" and any(
+                i.name in ("jeq", "jne") and len(i.operands) >= 2 and i.operands[1].kind == "const" and i.operands[1].val in (-4, -5, -10, -11, -12, -13, 0xFFFFFFFC, 0xFFFFFFFB, 0xFFFFFFF6)
+                for i in ins
+            ):
+                ok = True
+        self._wait_key_cache[addr] = ok
+        return ok
 
     def _discover_activity_rulebook_prose_routines(self) -> None:
         """Discover custom activities, custom rulebooks, particular_possession, and adaptive prose routines on Glulx."""
@@ -3119,7 +3198,7 @@ class GlulxLifter:
                         "sort ", "choose ", "blank out", "repeat through", "add ", "remove ", "replace ", "cut ",
                         "matches the ", "includes ", "[the player's command]", "text matching ", "in upper case", "in lower case",
                         "number of characters", "number of words", "word number ", "there is a", "there is an",
-                        "story viewpoint", "story tense", "particular possession", "carry out the ", "abide by the ", "follow the ",
+                        "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ",
                         "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails",
                     )
                 )
@@ -4452,6 +4531,7 @@ class ZCodeLifter:
         self.pronoun_say_addrs: Dict[int, str] = {}
         self.conjugate_verb_addrs: Dict[int, str] = {}
         self._discover_activity_rulebook_prose_routines()
+        self._discover_batch11_routines()
 
         # 2. TryAction discovery (5-argument call_vn2 passing dynamic player/actor global)
         try_counts: Dict[int, int] = {}
@@ -5575,6 +5655,96 @@ class ZCodeLifter:
                 self.text_to_case_fn = p
                 continue
 
+    def _discover_batch11_routines(self) -> None:
+        """Discover Batch 11 VM lifecycle and screen-I/O helpers on Z-code."""
+        from uninform.zcode_cfg import decode_z_inst
+        self.use_undo_prevention: bool = False
+        self._z_vm_clear_cache: Dict[int, bool] = {}
+        self._z_wait_key_cache: Dict[int, bool] = {}
+        scale = 8 if self.parser.version >= 8 else (4 if self.parser.version >= 4 else 2)
+
+        for r_addr, r_name in getattr(self.story, "rule_addr_to_name", {}).items():
+            if r_name.strip().lower() == "immediately undo rule":
+                zi = decode_z_inst(self, r_addr + 1)
+                if zi and zi.op in ("call_1n", "call_1s") and zi.ops and isinstance(zi.ops[0], int):
+                    pu_addr = zi.ops[0] * scale
+                    if self.parser.high_mem <= pu_addr < len(self.data) - 4:
+                        pc = pu_addr + 1
+                        ops_seen = []
+                        for _ in range(10):
+                            z2 = decode_z_inst(self, pc)
+                            if not z2:
+                                break
+                            ops_seen.append(z2.op)
+                            pc = z2.next_pc
+                            if z2.op in ("rtrue", "rfalse", "ret", "ret_popped"):
+                                break
+                        if ops_seen[:3] == ["call_2n", "new_line", "rtrue"] and len(ops_seen) == 3:
+                            z_first = decode_z_inst(self, pu_addr + 1)
+                            if z_first and len(z_first.ops) >= 2 and z_first.ops[1] == 65:
+                                self.use_undo_prevention = True
+                break
+
+    def is_z_vm_clear_screen_fn(self, packed: int) -> bool:
+        if packed in self._z_vm_clear_cache:
+            return self._z_vm_clear_cache[packed]
+        from uninform.zcode_cfg import decode_z_inst
+        scale = 8 if self.parser.version >= 8 else (4 if self.parser.version >= 4 else 2)
+        addr = packed * scale
+        ok = False
+        if self.parser.high_mem <= addr < len(self.data) - 4:
+            pc = addr + 1
+            for _ in range(16):
+                zi = decode_z_inst(self, pc)
+                if not zi:
+                    break
+                if zi.op == "erase_window":
+                    ok = True
+                    break
+                pc = zi.next_pc
+                if zi.op in ("rtrue", "rfalse", "ret"):
+                    break
+        self._z_vm_clear_cache[packed] = ok
+        return ok
+
+    def is_z_wait_for_any_key_fn(self, packed: int) -> bool:
+        if packed in self._z_wait_key_cache:
+            return self._z_wait_key_cache[packed]
+        from uninform.zcode_cfg import decode_z_inst
+        scale = 8 if self.parser.version >= 8 else (4 if self.parser.version >= 4 else 2)
+        addr = packed * scale
+        ok = False
+        if self.parser.high_mem <= addr < len(self.data) - 4:
+            pc = addr + 1
+            for _ in range(8):
+                zi = decode_z_inst(self, pc)
+                if not zi:
+                    break
+                if zi.op == "read_char":
+                    ok = True
+                    break
+                if zi.op in ("call_1s", "call_1n") and zi.ops and isinstance(zi.ops[0], int):
+                    sub_a = zi.ops[0] * scale
+                    if self.parser.high_mem <= sub_a < len(self.data) - 4:
+                        spc = sub_a + 1
+                        for _ in range(6):
+                            z2 = decode_z_inst(self, spc)
+                            if not z2:
+                                break
+                            if z2.op == "read_char":
+                                ok = True
+                                break
+                            spc = z2.next_pc
+                            if z2.op in ("rtrue", "rfalse", "ret"):
+                                break
+                if ok:
+                    break
+                pc = zi.next_pc
+                if zi.op in ("rtrue", "rfalse", "ret"):
+                    break
+        self._z_wait_key_cache[packed] = ok
+        return ok
+
     def _discover_activity_rulebook_prose_routines(self) -> None:
         """Discover custom activities, custom rulebooks, particular_possession, and adaptive prose routines on Z-code."""
         from uninform.zcode_cfg import decode_z_inst
@@ -5798,8 +5968,19 @@ class ZCodeLifter:
                     parts.append("[current action]")
                 elif b0 == 0xcf and data[pc+1] == 0x1f and data[pc+4] == 0x0a:
                     parts.append("[the current subject]")
-                elif b0 == 0xda and data[pc+1] == 0x2f and data[pc+4] == 0x35:
-                    parts.append("[time of day]")
+                elif b0 == 0xda and data[pc+1] == 0x2f:
+                    v_sb = data[pc+4]
+                    if v_sb == 0x35 or v_sb == getattr(self, "the_time_var", 0x35):
+                        parts.append("[time of day]")
+                    elif v_sb in (getattr(self, "location_var", 0x3c), 0x3c, 0x3d, 0x1e):
+                        parts.append("[location]")
+                elif b0 == 0x2d and pc + 2 < len(data) and data[pc+1] in (0x1c, 0x20, 0x21, 0x23):
+                    # store say__n, var (e.g. score=55, turns=52/56)
+                    v_n = data[pc+2]
+                    if v_n == getattr(self, "score_var", 55) or v_n == 55:
+                        parts.append("[score]")
+                    elif v_n == getattr(self, "turns_var", 52) or v_n in (52, 56):
+                        parts.append("[turn count]")
                 elif b0 == 0xda and data[pc+1] == 0x1f:
                     o_sb = self.resolve_object_name(data[pc+4])
                     if o_sb:
@@ -8863,7 +9044,7 @@ class ZCodeLifter:
                     has_richer_cfg = any(
                         tok in lc
                         for lc in cfg_lines
-                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "stop the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ", "persuasion succeeds", "persuasion fails", "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely", "reject the player's command", "place ", "try silently ", "[the number understood]", "[the topic understood]", "story viewpoint", "story tense", "particular possession", "carry out the ", "abide by the ", "follow the ", "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails")
+                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "stop the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ", "persuasion succeeds", "persuasion fails", "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely", "reject the player's command", "place ", "try silently ", "[the number understood]", "[the topic understood]", "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ", "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails")
                     )
                     if (
                         (self.scale == 4)

@@ -126,3 +126,75 @@ def test_parse_blorb_error_handling():
         parse_blorb(empty_blorb)
 
 
+
+
+def test_batch11_blorb_metadata_roundtrip():
+    """Batch 11 (#8): Verify Blorb IFmd metadata (title, author, headline, genre, release, description, IFID) emits cleanly."""
+    import struct
+    from uninform.analyzer import StoryAnalyzer
+    from uninform.codegen import decompile_to_source
+    from uninform.glulx import GlulxStory
+
+    xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<ifindex version="1.0" xmlns="http://babel.ifarchive.org/protocol/iFiction/">'
+        b'<story>'
+        b'<identification><ifid>12345678-1234-1234-1234-1234567890AB</ifid></identification>'
+        b'<bibliographic>'
+        b'<title>Blorb Odyssey</title>'
+        b'<author>Krazy</author>'
+        b'<headline>A Blorb Metadata Test</headline>'
+        b'<genre>Sci-Fi</genre>'
+        b'<description>Verifies Treaty of Babel metadata roundtripping.</description>'
+        b'</bibliographic>'
+        b'<releases><attached><release><version>4</version></release></attached></releases>'
+        b'</story>'
+        b'</ifindex>'
+    )
+    # Build minimal Glulx executable chunk with release_number = 4 at offset 0x34
+    glul_payload = bytearray(0x40)
+    glul_payload[0:4] = b"Glul"
+    struct.pack_into(">H", glul_payload, 0x34, 4)
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        pad = b"\x00" if len(payload) % 2 == 1 else b""
+        return tag + struct.pack(">I", len(payload)) + payload + pad
+
+    ridx_payload = struct.pack(">I", 1) + b"Exec" + struct.pack(">II", 0, 12 + 8 + 16)
+    body = b"IFRS" + _chunk(b"RIdx", ridx_payload) + _chunk(b"GLUL", bytes(glul_payload)) + _chunk(b"IFmd", xml)
+    blorb_bytes = b"FORM" + struct.pack(">I", len(body)) + body
+
+    blorb = parse_blorb(blorb_bytes)
+    assert blorb.metadata.get("title") == "Blorb Odyssey"
+    assert blorb.metadata.get("author") == "Krazy"
+    assert blorb.metadata.get("headline") == "A Blorb Metadata Test"
+    assert blorb.metadata.get("genre") == "Sci-Fi"
+    assert blorb.metadata.get("ifid") == "12345678-1234-1234-1234-1234567890AB"
+
+    story = GlulxStory(
+        version=0x00030102,
+        ramstart=0x40,
+        extstart=0x40,
+        endmem=0x40,
+        stringtable=0,
+        inform_version="6.36",
+        release=4,
+        serial="261212",
+        objects=[],
+        objects_by_addr={},
+        common_props={},
+        indiv_props={},
+        attribute_names={},
+        action_names={},
+        rule_strings=[],
+        all_strings={},
+        raw_data=bytes(glul_payload),
+    )
+    model = StoryAnalyzer(story, blorb=blorb).analyze()
+    assert model.metadata.release_number == 4
+    src = decompile_to_source(model)
+    assert '"Blorb Odyssey" by Krazy' in src
+    assert 'The story headline is "A Blorb Metadata Test".' in src
+    assert 'The story genre is "Sci-Fi".' in src
+    assert "The release number is 4." in src
+    assert 'The story description is "Verifies Treaty of Babel metadata roundtripping.".' in src

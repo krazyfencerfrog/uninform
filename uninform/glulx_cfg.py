@@ -533,6 +533,17 @@ def _classify_soo_glulx(lifter: Any, fn_addr: int) -> Optional[str]:
 
 def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any]) -> List[str]:
     """Lift a Glulx routine instruction sequence using basic-block CFG, post-dominators, and natural loops."""
+    # Unwrap thin MStack/frame wrapper (e.g. When play begins allocating local text frames and calling inner body)
+    if instructions and len(instructions) <= 12 and not any(i.name in ("streamstr", "streamnum", "streamchar", "streamunichar") for i in instructions):
+        _inner_calls = [
+            i.operands[0].val
+            for i in instructions
+            if i.name == "callf" and len(i.operands) == 2 and i.operands[0].kind == "const" and i.operands[1].kind == "local"
+        ]
+        if len(_inner_calls) == 1 and hasattr(lifter, "disassemble_routine"):
+            _inner_insts = lifter.disassemble_routine(_inner_calls[0], max_instructions=250)
+            if _inner_insts:
+                instructions = _inner_insts
     blocks, order = build_glulx_cfg(instructions)
     if not blocks or not order:
         return []
@@ -700,6 +711,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         src_s = _fmt_op(src, sim_stack)
                         if src.kind == "ram" and src.val in getattr(lifter, "ram_to_var", {}):
                             temp_ram_exprs[dst.val] = lifter.ram_to_var[src.val]
+                        elif src.kind == "const" and src.val not in getattr(lifter.story, "objects_by_addr", {}) and src.val < getattr(lifter, "ramstart", 0x10000):
+                            temp_ram_exprs[dst.val] = str(src.val)
                         elif src_s and not re.fullmatch(r"-?\d+|ram_[0-9a-f]+", src_s):
                             temp_ram_exprs[dst.val] = src_s
                 continue
@@ -707,8 +720,23 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
             if nm == "streamstr" and inst.operands and inst.operands[0].kind == "const":
                 s_ptr = inst.operands[0].val
                 s_val = getattr(lifter.story, "all_strings", {}).get(s_ptr)
-                if s_val and _safe_str(s_val) and not s_val.startswith("["):
+                if s_val == "[":
+                    stmts.append('say "[bracket]"')
+                elif s_val == "]":
+                    stmts.append('say "[close bracket]"')
+                elif s_val and _safe_str(s_val) and not s_val.startswith("["):
                     stmts.append(f'say "{_safe_str(s_val)}"')
+                continue
+
+            if nm == "streamunichar" and inst.operands:
+                u_op = inst.operands[0]
+                u_val = u_op.val if u_op.kind == "const" else None
+                if u_val is None and u_op.kind == "ram":
+                    u_expr = temp_ram_exprs.get(u_op.val)
+                    if u_expr and str(u_expr).isdigit():
+                        u_val = int(u_expr)
+                if u_val is not None:
+                    stmts.append(f'say "[unicode {u_val}]"')
                 continue
 
             if nm == "streamnum" and inst.operands:
@@ -1126,6 +1154,23 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                             src_c = f'"{_safe_str(s_bc)}"'
                     if src_c is None:
                         src_c = _g_str(args[1])
+                    if isinstance(src_c, str) and src_c.startswith("__TXT_BLK__:"):
+                        _ba = int(src_c.split(":", 1)[1])
+                        _rd_b = getattr(lifter, "data", b"")
+                        _rs_b = getattr(lifter, "ramstart", 0)
+                        _resolved_b = None
+                        if _rs_b <= _ba < len(_rd_b) - 8:
+                            _tg_b, _pt_b = int.from_bytes(_rd_b[_ba:_ba+4], "big"), int.from_bytes(_rd_b[_ba+4:_ba+8], "big")
+                            if _tg_b in (0x23, 0x24, 0x60):
+                                _resolved_b = getattr(lifter.story, "all_strings", {}).get(_pt_b)
+                            elif _tg_b == 0x61 and 0x100 <= _pt_b < _rs_b and hasattr(lifter, "disassemble_routine"):
+                                _si_b = lifter.disassemble_routine(_pt_b, max_instructions=60)
+                                if _si_b:
+                                    _sg_b = lift_glulx_routine_via_cfg(lifter, f"{heading}_p10", _si_b)
+                                    from uninform.zcode_cfg import fold_inline_say
+                                    _resolved_b = fold_inline_say(_sg_b)
+                        if _resolved_b is not None:
+                            src_c = f'"{_safe_str(_resolved_b)}"' 
                     if dst_c.startswith("__TBL_ENTRY_PTR__:"):
                         stmts.append(f"now the {dst_c.split(':', 1)[1]} entry is {src_c}")
                     elif dst_c:
@@ -1301,6 +1346,33 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     if r_o:
                         stmts.append(f'say "[regarding {r_o}]"')
                     continue
+                if hasattr(lifter, "is_glk_dispatch_fn") and lifter.is_glk_dispatch_fn(fn_a) and len(args) >= 2 and args[0].kind == "const" and args[0].val == 0x86 and args[1].kind == "const":
+                    _st_m = {0: "[roman type]", 1: "[italic type]", 2: "[fixed letter spacing]", 3: "[bold type]", 4: "[bold type]"}
+                    if args[1].val in _st_m:
+                        stmts.append(f'say "{_st_m[args[1].val]}"')
+                    continue
+                if hasattr(lifter, "is_vm_clear_screen_fn") and lifter.is_vm_clear_screen_fn(fn_a):
+                    c_arg = args[0].val if args and args[0].kind == "const" else 0
+                    if c_arg == 1:
+                        stmts.append("clear only the status line")
+                    elif c_arg == 2:
+                        stmts.append("clear only the main screen")
+                    else:
+                        stmts.append("clear the screen")
+                    continue
+                if hasattr(lifter, "is_wait_for_any_key_fn") and lifter.is_wait_for_any_key_fn(fn_a):
+                    stmts.append("wait for any key")
+                    continue
+                # TEXT_TY_Subst(frame_buf, src_blk) -> push __TXT_BLK__:<addr> for downstream BlkValueCopy
+                if nm == "callfii" and len(args) == 2 and args[1].kind == "const" and dst_o.kind == "stack":
+                    _rd_s = getattr(lifter, "data", b"")
+                    _rs_s = getattr(lifter, "ramstart", 0)
+                    _sb_a = args[1].val
+                    if _rs_s <= _sb_a < len(_rd_s) - 8:
+                        _tg_s, _pt_s = int.from_bytes(_rd_s[_sb_a:_sb_a+4], "big"), int.from_bytes(_rd_s[_sb_a+4:_sb_a+8], "big")
+                        if _tg_s in (0x23, 0x24, 0x60, 0x61) and (_pt_s in getattr(lifter.story, "all_strings", {}) or 0x100 <= _pt_s < _rs_s):
+                            sim_stack.append(f"__TXT_BLK__:{_sb_a}")
+                            continue
                 if fn_a in getattr(lifter, "pronoun_say_addrs", {}):
                     stmts.append(f'say "{lifter.pronoun_say_addrs[fn_a]}"')
                     continue
@@ -1339,18 +1411,39 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     dst_t = _fmt_op(args[0], sim_stack)
                     src_op = args[1]
                     str_cp = None
-                    if src_op.kind == "const":
+                    blk_a_cp = None
+                    if src_op.kind == "stack" and sim_stack:
+                        sv_cp = sim_stack.pop()
+                        if isinstance(sv_cp, str) and sv_cp.startswith("__TXT_BLK__:"):
+                            blk_a_cp = int(sv_cp.split(":", 1)[1])
+                    elif src_op.kind == "const":
+                        blk_a_cp = src_op.val
+                    if blk_a_cp is not None:
                         raw_d = getattr(lifter, "data", b"")
                         ram_s = getattr(lifter, "ramstart", 0)
-                        if ram_s <= src_op.val < len(raw_d) - 8:
-                            tag_t, sp_t = int.from_bytes(raw_d[src_op.val:src_op.val+4], "big"), int.from_bytes(raw_d[src_op.val+4:src_op.val+8], "big")
-                            if tag_t in (0x23, 0x24, 0x60, 0x61):
+                        if ram_s <= blk_a_cp < len(raw_d) - 8:
+                            tag_t, sp_t = int.from_bytes(raw_d[blk_a_cp:blk_a_cp+4], "big"), int.from_bytes(raw_d[blk_a_cp+4:blk_a_cp+8], "big")
+                            if tag_t in (0x23, 0x24, 0x60):
                                 str_cp = getattr(lifter.story, "all_strings", {}).get(sp_t)
+                            elif tag_t == 0x61 and 0x100 <= sp_t < ram_s and hasattr(lifter, "disassemble_routine"):
+                                sub_i_cp = lifter.disassemble_routine(sp_t, max_instructions=60)
+                                if sub_i_cp:
+                                    sub_g_cp = lift_glulx_routine_via_cfg(lifter, f"{heading}_p10", sub_i_cp)
+                                    from uninform.zcode_cfg import fold_inline_say
+                                    str_cp = fold_inline_say(sub_g_cp)
                         if str_cp is None:
-                            str_cp = getattr(lifter.story, "all_strings", {}).get(src_op.val)
+                            str_cp = getattr(lifter.story, "all_strings", {}).get(blk_a_cp)
                     if dst_t and str_cp is not None:
                         stmts.append(f'now {dst_t} is "{_safe_str(str_cp)}"')
                     continue
+                if nm == "callfi" and len(args) == 1 and dst_o.mode == 0 and args[0].kind == "ram":
+                    _rv_g = getattr(lifter, "ram_to_var", {}).get(args[0].val)
+                    if args[0].val == getattr(lifter, "location_addr", None) or _rv_g == "location":
+                        stmts.append('say "[location]"')
+                        continue
+                    if _rv_g == "the time of day":
+                        stmts.append('say "[time of day]"')
+                        continue
                 if fn_a == getattr(lifter, "print_time_of_day_addr", None) and args:
                     from uninform.zcode_cfg import format_say_var_token
                     t_v = _fmt_op(args[0], sim_stack) or "the time of day"

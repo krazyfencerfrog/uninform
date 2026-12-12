@@ -574,7 +574,7 @@ class GlulxParser:
         rule_strings: List[Tuple[int, str]] = []
         rule_prefixes = (
             "Instead of ", "After ", "Before ", "Check ", "Carry out ",
-            "Report ", "Every turn", "When ", "At ", "Rule for ", "For ", "Does the player mean",
+            "Report ", "Every turn", "When ", "At the time when ", "Rule for ", "For ", "Does the player mean",
             "Persuasion ", "A persuasion ", "Unsuccessful attempt", "An unsuccessful attempt"
         )
 
@@ -586,7 +586,7 @@ class GlulxParser:
         for pos in range(scan_start, scan_end):
             if self.data[pos] in (0xE0, 0xE1):
                 s = self.decode_string(pos)
-                if s and any(s.startswith(p) for p in rule_prefixes):
+                if s and (any(s.startswith(p) for p in rule_prefixes) or re.match(r"^At\s+\d{1,2}:\d{2}\s*(?:AM|PM)\b", s, re.IGNORECASE)):
                     if "\n" in s or len(s) > 140:
                         continue
                     # Genuine Inform 7 rule headings in Glulx binaries never end with a period or punctuation
