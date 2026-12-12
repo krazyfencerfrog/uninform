@@ -723,3 +723,68 @@ def test_batch13_glulx_indirect_calls_gestalt_streams_catch_throw():
     assert "apply " in joined and " to 5, 9" in joined
     assert 'say "Glulx stream ok."' in joined
     assert "stop the action" in joined
+
+
+def test_batch14_mstack_action_variables_missing_noun_and_codegen():
+    """Verify Batch 14 pure-Python lifting: Z-code & Glulx MStack action variables, missing-noun object stores, and codegen declarations."""
+    from types import SimpleNamespace
+    from uninform.bytecode import ZCodeLifter
+    from uninform.zcode_cfg import lift_routine_via_cfg
+    from uninform.glulx_cfg import lift_glulx_routine_via_cfg
+    from uninform.bytecode import GlulxInstruction, GlulxOperand
+    from uninform.model import WorldModel, Rule, UnderstandDirective
+    from uninform.codegen import decompile_to_source
+
+    # 1. Glulx MStack read/write (aload/astore) + var_noun_addr copy
+    op = lambda kind, val, mode=1: GlulxOperand(kind=kind, val=val, mode=mode)
+    dummy_obj = SimpleNamespace(short_name="pocket scanner", addr=0x85E25)
+    dummy_story = SimpleNamespace(
+        all_strings={0x300: "Rating: "},
+        objects=[dummy_obj],
+        objects_by_addr={0x85E25: dummy_obj},
+    )
+    model_g = WorldModel()
+    dummy_lifter = SimpleNamespace(
+        story=dummy_story,
+        model=model_g,
+        data=b"\x00" * 0x400,
+        ramstart=0x200,
+        mstvo_addr=0x248ED,
+        var_noun_addr=0x70E1C,
+        resolve_object_name=lambda o, h="": "the pocket scanner" if getattr(o, "val", o) == 0x85E25 else None,
+    )
+    insts_set = [
+        GlulxInstruction(0x100, 0x162, "callfii", [op("const", 0x248ED), op("const", 20012), op("const", 1), op("stack", 0)]),
+        GlulxInstruction(0x10C, 0x49, "astore", [op("const", 0x7668B), op("stack", 0), op("const", 7)]),
+        GlulxInstruction(0x114, 0x31, "return", [op("const", 0)]),
+    ]
+    lines_set = lift_glulx_routine_via_cfg(dummy_lifter, "Setting action variables for examining", insts_set)
+    assert any("now act var 20012 1 is 7" in ln for ln in lines_set)
+    assert all("__MSTACK_" not in ln for ln in lines_set)
+    assert ("examining", "act var 20012 1", "number") in model_g.action_variables
+
+    insts_read = [
+        GlulxInstruction(0x120, 0x72, "streamstr", [op("const", 0x300)]),
+        GlulxInstruction(0x126, 0x162, "callfii", [op("const", 0x248ED), op("const", 20012), op("const", 1), op("stack", 0)]),
+        GlulxInstruction(0x132, 0x48, "aload", [op("const", 0x7668B), op("stack", 0), op("ram", 0x70D78)]),
+        GlulxInstruction(0x13A, 0x71, "streamnum", [op("ram", 0x70D78)]),
+        GlulxInstruction(0x140, 0x31, "return", [op("const", 1)]),
+    ]
+    lines_read = lift_glulx_routine_via_cfg(dummy_lifter, "After examining something", insts_read)
+    assert any("[act var 20012 1]" in ln for ln in lines_read)
+    assert all("__MSTACK_" not in ln for ln in lines_read)
+
+    insts_mn = [
+        GlulxInstruction(0x150, 0x40, "copy", [op("const", 0x85E25), op("ram", 0x70E1C)]),
+        GlulxInstruction(0x158, 0x31, "return", [op("const", 1)]),
+    ]
+    lines_mn = lift_glulx_routine_via_cfg(dummy_lifter, "Rule for supplying a missing noun while zapping", insts_mn)
+    assert any("now the noun is the pocket scanner" in ln for ln in lines_mn)
+
+    # 2. Codegen: emits action variable declaration & retains 0-noun Understand pattern for missing-noun actions
+    model_g.custom_actions.append(("zapping", "one thing"))
+    model_g.rules.append(Rule(heading="Rule for supplying a missing noun while zapping", multiline_body=["now the noun is the pocket scanner;"]))
+    model_g.understand_directives.append(UnderstandDirective(patterns=["zap", "zap [something]"], target="zapping"))
+    src_out = decompile_to_source(model_g)
+    assert "The examining action has a number called act var 20012 1." in src_out
+    assert 'Understand "zap" or "zap [something]" as zapping.' in src_out

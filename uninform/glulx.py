@@ -575,7 +575,8 @@ class GlulxParser:
         rule_prefixes = (
             "Instead of ", "After ", "Before ", "Check ", "Carry out ",
             "Report ", "Every turn", "When ", "At the time when ", "Rule for ", "For ", "Does the player mean",
-            "Persuasion ", "A persuasion ", "Unsuccessful attempt", "An unsuccessful attempt"
+            "Persuasion ", "A persuasion ", "Unsuccessful attempt", "An unsuccessful attempt",
+            "Setting action variables "
         )
 
         # Glulx strings area typically ends at ramstart
@@ -929,11 +930,14 @@ class GlulxParser:
                         flags = self.data[line_ptr + 2]
                         tok_ptr = line_ptr + 3
                         tokens = []
+                        prev_was_alt = False
+                        has_slash_gpr = False
                         cond_room = None
                         mistake_tok_info = None
                         raw_act_name_pre = self.action_names[act].lstrip("#") if act < len(self.action_names) else ""
                         while tok_ptr + 5 <= len(self.data) and self.data[tok_ptr] != 0x0f:
-                            ttype = self.data[tok_ptr] & 0x0f
+                            raw_tt = self.data[tok_ptr]
+                            ttype = raw_tt & 0x0f
                             tdata = struct.unpack(">I", self.data[tok_ptr+1:tok_ptr+5])[0]
                             if ttype == 0:
                                 tokens.append("[something]")
@@ -951,7 +955,11 @@ class GlulxParser:
                             elif ttype == 2:
                                 w = dict_words.get(tdata, "")
                                 if w:
-                                    tokens.append(w)
+                                    if (prev_was_alt or (raw_tt & 0x10)) and tokens and not tokens[-1].startswith("["):
+                                        tokens[-1] = f"{tokens[-1]}/{w}"
+                                    else:
+                                        tokens.append(w)
+                                prev_was_alt = bool(raw_tt & 0x20)
                             elif ttype == 3:
                                 matched_kind = None
                                 if 0x100 <= tdata < self.ramstart and ram_classes:
@@ -1006,6 +1014,20 @@ class GlulxParser:
                                                             if m_val > 0:
                                                                 mistake_tok_info = (m_val, m_ram)
                                                                 break
+                                        # Check SlashGPR_* (e.g. "up/--"): compares NextWordStopped() against dict word(s) and returns GPR_PREPOSITION (-1)
+                                        if cond_room is None and mistake_tok_info is None and raw_act_name_pre != "MistakeAction":
+                                            gpr_w = self.data[tdata : min(tdata + 96, len(self.data))]
+                                            if b"\x31\x00" in gpr_w or b"\x31\x01\xff" in gpr_w:
+                                                slash_words: List[str] = []
+                                                for gp_i in range(0, len(gpr_w) - 4):
+                                                    dw_cand = struct.unpack(">I", gpr_w[gp_i : gp_i + 4])[0]
+                                                    dw_s = dict_words.get(dw_cand, "")
+                                                    if dw_s and dw_s not in slash_words and not dw_s.startswith("//"):
+                                                        slash_words.append(dw_s)
+                                                if slash_words:
+                                                    tokens.append("/".join(slash_words) + "/--")
+                                                    has_slash_gpr = True
+                                prev_was_alt = False
                             elif ttype == 7:
                                 tokens.append("[someone]")
                             elif ttype in (8, 10):
@@ -1034,7 +1056,7 @@ class GlulxParser:
                                 raw_act_name = self.action_names[act].lstrip("#") if act < len(self.action_names) else ""
                                 is_standard = (raw_act_name in STANDARD_ACT_NAMES)
                                 is_custom_v = (vnum >= 78) and (raw_act_name not in ("NotifyOn", "NotifyOff", "Pronouns", "ScriptOn", "ScriptOff"))
-                                is_custom_phrase = (vnum == 37 and tokens == ["ah"]) or (cond_room is not None)
+                                is_custom_phrase = (vnum == 37 and tokens == ["ah"]) or (cond_room is not None) or has_slash_gpr
                                 is_custom_act = not is_standard and ((act >= 78) or ("_" in raw_act_name))
                                 if raw_act_name == "MistakeAction" and mistake_tok_info is not None:
                                     m_id, m_ram = mistake_tok_info
@@ -1074,7 +1096,7 @@ class GlulxParser:
                                         scan_p = hit + 2
                                     if m_text:
                                         grammar_directives.append((phrase, f'a mistake ("{m_text}")', cond_room))
-                                elif is_custom_phrase or is_custom_act or (is_custom_v and not is_standard):
+                                elif is_custom_phrase or is_custom_act or is_custom_v:
                                     rev_cond = "(with nouns reversed)" if (flags & 1) else cond_room
                                     grammar_directives.append((phrase, target_action, rev_cond))
 

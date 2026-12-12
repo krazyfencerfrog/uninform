@@ -672,7 +672,10 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     sim_stack.append(f"__TBL__:{local_tables[src.val].ram_address}")
                     continue
                 if dst.kind == "stack":
-                    sim_stack.append(src)
+                    if src.kind == "ram" and src.val in temp_ram_exprs:
+                        sim_stack.append(temp_ram_exprs[src.val])
+                    else:
+                        sim_stack.append(src)
                 elif dst.kind == "local":
                     val_loc = _fmt_op(src, sim_stack)
                     if dst.val == 0 and called_var_name and val_loc == "the noun":
@@ -704,6 +707,14 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                             stmts.append(f'end the story {"finally " if is_fin else ""}saying "{es_txt.strip().replace(chr(34), chr(39))}"')
                         else:
                             stmts.append("end the story finally" if is_fin else "end the story")
+                    elif dst.val == getattr(lifter, "var_noun_addr", -1):
+                        v_o = _res_obj(src) or _fmt_op(src, sim_stack)
+                        if v_o and not v_o.startswith(("ram_", "__")):
+                            stmts.append(f"now the noun is {v_o}")
+                    elif dst.val == getattr(lifter, "var_second_addr", -1):
+                        v_o = _res_obj(src) or _fmt_op(src, sim_stack)
+                        if v_o and not v_o.startswith(("ram_", "__")):
+                            stmts.append(f"now the second noun is {v_o}")
                     elif dst.val in getattr(lifter, "ram_to_var", {}):
                         vname = lifter.ram_to_var[dst.val]
                         stmts.append(f"now {vname} is {_fmt_op(src, sim_stack)}")
@@ -712,6 +723,10 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         src_s = _fmt_op(src, sim_stack)
                         if src.kind == "ram" and src.val in getattr(lifter, "ram_to_var", {}):
                             temp_ram_exprs[dst.val] = lifter.ram_to_var[src.val]
+                        elif src.kind == "const" and src.val in getattr(lifter.story, "objects_by_addr", {}):
+                            _ro_c = _res_obj(src)
+                            if _ro_c:
+                                temp_ram_exprs[dst.val] = _ro_c
                         elif src.kind == "const" and src.val not in getattr(lifter.story, "objects_by_addr", {}) and src.val < getattr(lifter, "ramstart", 0x10000):
                             temp_ram_exprs[dst.val] = str(src.val)
                         elif src_s and not re.fullmatch(r"-?\d+|ram_[0-9a-f]+", src_s):
@@ -741,8 +756,15 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 continue
 
             if nm == "streamnum" and inst.operands:
-                from uninform.zcode_cfg import format_say_var_token
-                snum_v = _fmt_op(inst.operands[0], sim_stack)
+                from uninform.zcode_cfg import format_say_var_token, register_action_variable
+                if inst.operands[0].kind == "ram" and inst.operands[0].val in temp_ram_exprs:
+                    snum_v = temp_ram_exprs[inst.operands[0].val]
+                else:
+                    snum_v = _fmt_op(inst.operands[0], sim_stack)
+                if snum_v.startswith("__MSTACK_VAL__:"):
+                    pm_s = snum_v.split(":")
+                    if len(pm_s) == 3 and pm_s[1].isdigit() and pm_s[2].isdigit():
+                        snum_v = register_action_variable(getattr(lifter, "model", None), heading, int(pm_s[1]), int(pm_s[2]), "number")
                 if snum_v.startswith("ram_"):
                     snum_v = "the number understood"
                 if snum_v.startswith("[") and snum_v.endswith("]"):
@@ -941,6 +963,37 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         if o_n:
                             sim_stack.append(f"{c_tag}:{o_n}")
                         continue
+                if getattr(lifter, "mstvo_addr", None) and fn_a == lifter.mstvo_addr and len(args) >= 2 and args[0].kind == "const" and args[1].kind == "const":
+                    ms_tok = f"__MSTACK_PARAM__:{args[0].val}:{args[1].val}"
+                    if dst_o.kind == "stack":
+                        sim_stack.append(ms_tok)
+                    elif dst_o.kind == "ram":
+                        temp_ram_exprs[dst_o.val] = ms_tok
+                    elif dst_o.kind == "local":
+                        local_exprs[dst_o.val] = ms_tok
+                    continue
+                # RT__ChLDW(MStack, __MSTACK_PARAM__:fid:off) -> dst
+                if len(args) == 2 and args[1].kind == "stack" and sim_stack and isinstance(sim_stack[-1], str) and sim_stack[-1].startswith("__MSTACK_PARAM__:"):
+                    ms_val_tok = sim_stack.pop().replace("__MSTACK_PARAM__", "__MSTACK_VAL__", 1)
+                    if dst_o.kind == "stack":
+                        sim_stack.append(ms_val_tok)
+                    elif dst_o.kind == "ram":
+                        temp_ram_exprs[dst_o.val] = ms_val_tok
+                    elif dst_o.kind == "local":
+                        local_exprs[dst_o.val] = ms_val_tok
+                    continue
+                # RT__ChSTW(MStack, __MSTACK_PARAM__:fid:off, val)
+                if len(args) == 3 and args[1].kind == "stack" and sim_stack and isinstance(sim_stack[-1], str) and sim_stack[-1].startswith("__MSTACK_PARAM__:"):
+                    from uninform.zcode_cfg import register_action_variable
+                    ms_p_tok = sim_stack.pop()
+                    parts_gmw = ms_p_tok.split(":")
+                    if len(parts_gmw) == 3 and parts_gmw[1].isdigit() and parts_gmw[2].isdigit():
+                        vs_gmw = _res_obj(args[2]) or _fmt_op(args[2], sim_stack)
+                        if vs_gmw and not vs_gmw.startswith(("__", "ram_")):
+                            av_k = "number" if re.fullmatch(r"-?\d+", vs_gmw) else "object"
+                            av_nm = register_action_variable(getattr(lifter, "model", None), heading, int(parts_gmw[1]), int(parts_gmw[2]), av_k)
+                            stmts.append(f"now {av_nm} is {vs_gmw}")
+                    continue
                 read_gprops = getattr(lifter, "read_gproperty_addrs", None) or (
                     {lifter.read_gproperty_addr} if getattr(lifter, "read_gproperty_addr", None) else set()
                 )
@@ -956,7 +1009,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         if o_n and prop_id == 8:
                             if dst_o.kind == "stack":
                                 sim_stack.append(f"__COMP_PARENT__:{o_n}")
-                        elif o_n and dst_o.kind in ("stack", "local"):
+                        elif o_n and dst_o.kind in ("stack", "local", "ram"):
                             p_nm = (
                                 getattr(lifter, "prop_id_to_name", {}).get(prop_id)
                                 or re.sub(r"^p\d+_", "", (getattr(lifter.story, "indiv_props", {}).get(prop_id) or getattr(lifter.story, "common_props", {}).get(prop_id) or f"property {prop_id}")).replace("_", " ").strip()
@@ -964,6 +1017,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                             expr_p = f"the {p_nm} of {o_n}"
                             if dst_o.kind == "stack":
                                 sim_stack.append(expr_p)
+                            elif dst_o.kind == "ram":
+                                temp_ram_exprs[dst_o.val] = expr_p
                             else:
                                 local_exprs[dst_o.val] = expr_p
                         continue
@@ -1725,6 +1780,15 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
 
             if nm == "aload" and len(inst.operands) >= 3:
                 b_op, s_op, d_op = inst.operands[0], inst.operands[1], inst.operands[2]
+                if s_op.kind == "stack" and sim_stack and isinstance(sim_stack[-1], str) and sim_stack[-1].startswith("__MSTACK_PARAM__:"):
+                    ms_val_tok = sim_stack.pop().replace("__MSTACK_PARAM__", "__MSTACK_VAL__", 1)
+                    if d_op.kind == "stack":
+                        sim_stack.append(ms_val_tok)
+                    elif d_op.kind == "ram":
+                        temp_ram_exprs[d_op.val] = ms_val_tok
+                    elif d_op.kind == "local":
+                        local_exprs[d_op.val] = ms_val_tok
+                    continue
                 tbl_map = getattr(lifter, "table_to_var", {})
                 if (
                     b_op.kind == "const"
@@ -1748,6 +1812,17 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
 
             if nm == "astore" and len(inst.operands) >= 3:
                 b_op, s_op, v_op = inst.operands[0], inst.operands[1], inst.operands[2]
+                if s_op.kind == "stack" and sim_stack and isinstance(sim_stack[-1], str) and sim_stack[-1].startswith("__MSTACK_PARAM__:"):
+                    from uninform.zcode_cfg import register_action_variable
+                    ms_p_tok = sim_stack.pop()
+                    parts_gmw = ms_p_tok.split(":")
+                    if len(parts_gmw) == 3 and parts_gmw[1].isdigit() and parts_gmw[2].isdigit():
+                        vs_gmw = _res_obj(v_op) or _fmt_op(v_op, sim_stack)
+                        if vs_gmw and not vs_gmw.startswith(("__", "ram_")):
+                            av_k = "number" if re.fullmatch(r"-?\d+", vs_gmw) else "object"
+                            av_nm = register_action_variable(getattr(lifter, "model", None), heading, int(parts_gmw[1]), int(parts_gmw[2]), av_k)
+                            stmts.append(f"now {av_nm} is {vs_gmw}")
+                    continue
                 if b_op.kind == "const" and s_op.kind == "const" and (b_op.val, s_op.val) in getattr(lifter, "table_to_var", {}):
                     vn_a = lifter.table_to_var[(b_op.val, s_op.val)]
                     vs_a = _fmt_op(v_op, sim_stack)
@@ -1875,6 +1950,10 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                             else:
                                 cond = f"{v0} is not 0"
                 elif nm in ("jeq", "jne", "jlt", "jgt", "jle", "jge") and len(inst.operands) >= 3:
+                    _va_addr = getattr(lifter, "var_action_addr", None)
+                    if nm in ("jeq", "jne") and _va_addr and inst.operands[0].kind == "ram" and inst.operands[0].val == _va_addr and inst.operands[1].kind == "const":
+                        cond = "__DEBUG_RULES_ZERO__" if nm == "jeq" else "__DEBUG_RULES_FALSE__"
+                        continue
                     td_g = getattr(lifter, "thedark_addr", None)
                     if nm in ("jeq", "jne") and td_g and (
                         (inst.operands[0].kind == "const" and inst.operands[0].val == td_g)
@@ -2160,6 +2239,14 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
             out.extend(stmts)
 
             if blk.true_target is not None or blk.false_target is not None:
+                if cond == "__DEBUG_RULES_ZERO__":
+                    carry_stack = out_stack
+                    curr = blk.true_target
+                    continue
+                if cond == "__DEBUG_RULES_FALSE__":
+                    carry_stack = out_stack
+                    curr = blk.false_target
+                    continue
                 merge = ipdom.get(curr)
                 if merge == curr:
                     merge = stop

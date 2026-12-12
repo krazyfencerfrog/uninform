@@ -519,6 +519,8 @@ class GlulxLifter:
         self.var_actor_addr: Optional[int] = None
         self.var_noun_addr: Optional[int] = None
         self.var_second_addr: Optional[int] = None
+        self.var_action_addr: Optional[int] = None
+        self.mstvo_addr: Optional[int] = None
         self.var_score_addr: Optional[int] = None
         self.score_ram_addr: Optional[int] = None
         self.var_location_addr: Optional[int] = None
@@ -548,6 +550,33 @@ class GlulxLifter:
 
         # Variable, table & property lifter symbols
         self.ram_to_var: Dict[int, str] = {}
+        # Discover MstVO(frame_id, offset) routine: called as callfii <fn>, const(20007=0x4e27), const(0..4)
+        _mstvo_votes: Dict[int, int] = {}
+        _pat_20007 = b"\x4e\x27"
+        _ms_p = 0
+        while _ms_p < self.ramstart:
+            _ms_p = self.data.find(_pat_20007, _ms_p, self.ramstart)
+            if _ms_p == -1:
+                break
+            # callfii opcode 0x81 0x62 (or 0x162): 2-byte op + 2-byte modes + 4-byte fn_addr + 2-byte 0x4e27
+            if _ms_p >= 8 and self.data[_ms_p - 8 : _ms_p - 6] == b"\x81\x62":
+                _fn_cand = struct.unpack(">I", self.data[_ms_p - 4 : _ms_p])[0]
+                if 0x100 <= _fn_cand < self.ramstart:
+                    _mstvo_votes[_fn_cand] = _mstvo_votes.get(_fn_cand, 0) + 1
+            _ms_p += 2
+        if _mstvo_votes:
+            self.mstvo_addr = max(_mstvo_votes, key=_mstvo_votes.get)
+        # Discover var_action_addr from first jne <ram>, const(<action_id>) across rule_routines
+        _act_ram_votes: Dict[int, int] = {}
+        for _rh, _ra in list(self.story.rule_routines.items())[:80]:
+            if any(_rh.startswith(px) for px in ("Instead of ", "After ", "Before ", "Check ", "Carry out ", "Report ", "Setting action variables ", "Rule for supplying a missing ")):
+                _ins_a = self.disassemble_routine(_ra, max_instructions=3, strict_return=False)
+                if _ins_a and _ins_a[0].name in ("jne", "jeq") and len(_ins_a[0].operands) >= 2:
+                    _o0, _o1 = _ins_a[0].operands[0], _ins_a[0].operands[1]
+                    if _o0.kind == "ram" and _o1.kind == "const" and 0 <= _o1.val < 500:
+                        _act_ram_votes[_o0.val] = _act_ram_votes.get(_o0.val, 0) + 1
+        if _act_ram_votes:
+            self.var_action_addr = max(_act_ram_votes, key=_act_ram_votes.get)
         self.table_to_var: Dict[Tuple[int, int], str] = {}
         self.var_types: Dict[str, str] = {}
         self.quip_to_name: Dict[int, str] = {}
@@ -3265,9 +3294,15 @@ class GlulxLifter:
                 a for a in (self.print_time_of_day_addr, self.write_gproperty_addr) if a
             } | set(self.read_gproperty_addrs) | set(self.kov_printer_map.keys()) | set(self.kov_unit_map.keys())
             batch6_rams = {a for a in (self.var_score_addr, self.turns_ram_addr, self.time_ram_addr) if a}
-            has_batch6_op = any(
-                (op.kind == "const" and op.val in batch6_fns) or (op.kind == "ram" and op.val in batch6_rams)
-                for ins in body_insts for op in ins.operands
+            if getattr(self, "mstvo_addr", None):
+                batch6_fns.add(self.mstvo_addr)
+            has_batch6_op = (
+                "supplying a missing" in heading.lower()
+                or heading.lower().startswith("setting action variables")
+                or any(
+                    (op.kind == "const" and op.val in batch6_fns) or (op.kind == "ram" and op.val in batch6_rams)
+                    for ins in body_insts for op in ins.operands
+                )
             )
             _VALID_DTPM = ("it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely")
             has_phrase_or_math = bool(
@@ -9112,8 +9147,13 @@ class ZCodeLifter:
             or getattr(self, "story_viewpoint_var", 0)
             or getattr(self, "particular_possession_var", 0)
         )
+        has_batch14_op = (
+            "supplying a missing" in heading.lower()
+            or heading.lower().startswith("setting action variables")
+            or (getattr(self, "mstack_fn", None) is not None and struct.pack(">H", self.mstack_fn) in self.data[rw:r_end])
+        )
         r_hdr_end = rw + 1 + (2 * self.data[rw] if self.parser.version <= 4 else 0)
-        if (self.player_var == 0x31 or self.scale in (2, 4)) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or has_route_fn or has_dark_check or has_batch6_op or has_batch7_op or has_batch8_op or has_batch10_op or (not statements and not cond_rule):
+        if (self.player_var == 0x31 or self.scale in (2, 4)) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or has_route_fn or has_dark_check or has_batch6_op or has_batch7_op or has_batch8_op or has_batch10_op or has_batch14_op or (not statements and not cond_rule):
             try:
                 from uninform.zcode_cfg import lift_routine_via_cfg
                 cfg_start = r_hdr_end if body_start_pc <= rw else body_start_pc
@@ -9128,7 +9168,7 @@ class ZCodeLifter:
                     has_richer_cfg = any(
                         tok in lc
                         for lc in cfg_lines
-                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "stop the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ", "persuasion succeeds", "persuasion fails", "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely", "reject the player's command", "place ", "try silently ", "[the number understood]", "[the topic understood]", "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ", "display the Figure of ", "play the sound of ", "switch the story transcript ", "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails")
+                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "stop the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ", "persuasion succeeds", "persuasion fails", "it is very likely", "it is likely", "it is possible", "it is unlikely", "it is very unlikely", "reject the player's command", "place ", "try silently ", "[the number understood]", "[the topic understood]", "story viewpoint", "story tense", "particular possession", "carry out the ", "clear the screen", "clear only the ", "wait for any key", "[unicode ", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "left hand status line", "right hand status line", "abide by the ", "follow the ", "display the Figure of ", "play the sound of ", "switch the story transcript ", "act var ", "[We]", "[we]", "[our]", "[Our]", "[us]", "[Us]", "[They]", "[they]", "[regarding ", "[are]", "[have]", "[look]", "[see]", "rule fails")
                     )
                     if (
                         (self.scale == 4)

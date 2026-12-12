@@ -35,7 +35,8 @@ STANDARD_RULES = {
     "switch score notification on rule", "standard report switching score notification on rule",
     "switch score notification off rule", "standard report switching score notification off rule",
     "announce the pronoun meanings rule", "a first turn sequence rule", "a last turn sequence rule",
-    "last specific action-processing rule", "setting action variables for exiting"
+    "last specific action-processing rule", "setting action variables for exiting",
+    "setting action variables for looking"
 }
 
 STANDARD_ADJS = {
@@ -2331,22 +2332,75 @@ class StoryAnalyzer:
                     or p_nm in model.player_properties
                 ):
                     continue
-                if re.search(
-                    rf"\bthe\s+{re.escape(p_nm.lower())}\s+of\s+[^:\n]+?\s+(?:is(?:\s+not)?|is greater than|is less than|is at least|is at most)\s+-?\d+\b",
+                is_num_ref = bool(re.search(
+                    rf"\bthe\s+{re.escape(p_nm.lower())}\s+of\b",
                     rule_blob,
-                ):
+                ))
+                num_vals_found: List[Tuple[int, int]] = []
+                non_num_val = False
+                for t_o in raw_things:
+                    if t_o.addr in things_dict and pid in t_o.properties and t_o.properties[pid].words:
+                        wv = t_o.properties[pid].words[0]
+                        sv = wv - (word_mask + 1) if (wv & word_sign_bit) else wv
+                        if sv in self.objects_by_addr or sv in self.story.all_strings:
+                            non_num_val = True
+                        elif -32000 <= sv <= 32000 and sv != 0:
+                            num_vals_found.append((t_o.addr, sv))
+                if (is_num_ref and not non_num_val) or (num_vals_found and not non_num_val):
                     model.thing_properties.append(p_nm)
-                    for t_o in raw_things:
-                        if t_o.addr in things_dict and pid in t_o.properties and t_o.properties[pid].words:
-                            wv = t_o.properties[pid].words[0]
-                            sv = wv - (word_mask + 1) if (wv & word_sign_bit) else wv
-                            if sv != 0:
-                                things_dict[t_o.addr].kov_properties[p_nm] = str(sv)
+                    for t_addr_n, sv in num_vals_found:
+                        things_dict[t_addr_n].kov_properties[p_nm] = str(sv)
 
         # Extract SceneQuestions triggers and helper decision phrases in Z-code stories
         if is_zcode and self.story.raw_data:
             try:
                 z_lifter = ZCodeLifter(self.story, model)
+                _z_rule_blob = "\n".join(
+                    (r.heading or "") + " " + (r.body_text or "") + " " + " ".join(r.multiline_body or []) + " " + " ".join(r.code_actions or [])
+                    for r in model.rules
+                ).lower()
+                for _zpid, _zpnm in getattr(z_lifter, "prop_id_to_name", {}).items():
+                    if (
+                        not _zpnm
+                        or _zpnm.lower() in {"name", "description", "initial", "short name", "plural", "printed name", "printed plural name", "indefinite article", "carrying capacity", "matching key", "list together", "article", "parse name", "before", "after", "life", "react before", "react after", "describe", "invent", "add to scope", "with key", "door to", "door dir", "found in", "capacity", "time left", "time out", "each turn", "map region", "specification", "regional found in", "printed name", "description", "initial appearance", "matching key", "carrying capacity"}
+                        or _zpnm in model.thing_properties
+                        or _zpnm in model.thing_kov_properties
+                        or _zpnm in model.thing_object_properties
+                        or _zpnm in model.player_properties
+                    ):
+                        continue
+                    _z_is_ref = bool(re.search(rf"\bthe\s+{re.escape(_zpnm.lower())}\s+of\b", _z_rule_blob))
+                    _z_vals: List[Tuple[int, int]] = []
+                    _z_non_num = False
+                    for _to_z in raw_things:
+                        if _to_z.addr not in things_dict:
+                            continue
+                        _wv_z = None
+                        if _zpid in _to_z.properties and _to_z.properties[_zpid].words:
+                            _wv_z = _to_z.properties[_zpid].words[0]
+                        elif _zpid >= 64 and 3 in _to_z.properties and _to_z.properties[3].words:
+                            # Z-code individual property table at prop 3
+                            _ipt = _to_z.properties[3].words[0]
+                            _rd_z = self.story.raw_data
+                            while _rd_z and 0 < _ipt < len(_rd_z) - 3:
+                                _ip_id = (_rd_z[_ipt] << 8) | _rd_z[_ipt + 1]
+                                if _ip_id == 0:
+                                    break
+                                _ip_len = _rd_z[_ipt + 2]
+                                if _ip_id == _zpid and _ip_len >= 2 and _ipt + 5 <= len(_rd_z):
+                                    _wv_z = (_rd_z[_ipt + 3] << 8) | _rd_z[_ipt + 4]
+                                    break
+                                _ipt += 3 + _ip_len
+                        if _wv_z is not None:
+                            _sv_z = _wv_z - 0x10000 if (_wv_z & 0x8000) else _wv_z
+                            if _sv_z in self.story.all_strings:
+                                _z_non_num = True
+                            elif -32000 <= _sv_z <= 32000 and _sv_z != 0:
+                                _z_vals.append((_to_z.addr, _sv_z))
+                    if (_z_is_ref and not _z_non_num) or (_z_vals and not _z_non_num):
+                        model.thing_properties.append(_zpnm)
+                        for _tza, _sv_z in _z_vals:
+                            things_dict[_tza].kov_properties[_zpnm] = str(_sv_z)
                 sc_triggers, sc_phrases = z_lifter.extract_scene_triggers()
                 model.scene_triggers = sc_triggers
                 if getattr(z_lifter, "recurring_scenes", None):
@@ -3203,10 +3257,26 @@ class StoryAnalyzer:
                         return True
             return False
 
-        # Check custom kinds first
-        for custom_k, _ in self.story.custom_kinds:
-            if inherits(custom_k.replace(" ", "_").replace("-", "_")):
-                return custom_k
+        # Check custom kinds first, preferring the most specific (deepest) sub-kind
+        matched_ck = [
+            custom_k
+            for custom_k, _ in self.story.custom_kinds
+            if inherits(custom_k.replace(" ", "_").replace("-", "_"))
+        ]
+        if matched_ck:
+            if len(matched_ck) == 1:
+                return matched_ck[0]
+            parent_map = {ck.lower(): pk.lower() for ck, pk in self.story.custom_kinds}
+            ancestors_of_matched: Set[str] = set()
+            for mk in matched_ck:
+                cur_k = parent_map.get(mk.lower())
+                seen_k: Set[str] = set()
+                while cur_k and cur_k not in seen_k:
+                    seen_k.add(cur_k)
+                    ancestors_of_matched.add(cur_k)
+                    cur_k = parent_map.get(cur_k)
+            leaves = [mk for mk in matched_ck if mk.lower() not in ancestors_of_matched]
+            return leaves[-1] if leaves else matched_ck[-1]
 
         if inherits("vehicle"):
             return "vehicle"

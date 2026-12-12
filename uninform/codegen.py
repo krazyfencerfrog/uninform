@@ -200,6 +200,7 @@ class Inform7CodeGenerator:
         # 1b. Custom kinds, actions, variables, active flags, quips, scenes, custom directions
         has_decls = bool(
             self.model.custom_kinds or self.model.custom_actions or
+            getattr(self.model, "action_variables", None) or
             self.model.has_rating_property or self.model.player_properties or
             self.model.thing_properties or self.model.either_or_properties or
             self.model.kind_either_or_properties or
@@ -323,6 +324,12 @@ class Inform7CodeGenerator:
                 self.lines.append(f"{cap_ca} something is an activity on {ca_domain}.")
             else:
                 self.lines.append(f"{cap_ca} is an activity.")
+            has_decls = True
+
+        # Action variables (MStack-backed per-action variables)
+        for av_act, av_name, av_kind in getattr(self.model, "action_variables", []):
+            art = "an" if av_kind[:1].lower() in "aeiou" else "a"
+            self.lines.append(f"The {av_act} action has {art} {av_kind} called {av_name}.")
             has_decls = True
 
         # Custom rulebooks
@@ -1521,7 +1528,12 @@ class Inform7CodeGenerator:
                         continue
                     refined_patterns.append(p.replace("[something]", "[text]"))
                 else:
-                    if target_arity != "" and "[" not in p:
+                    has_missing_noun_rule = any(
+                        ("supplying a missing noun" in r.heading.lower() or "supplying a missing second noun" in r.heading.lower())
+                        and (target_name.lower() in r.heading.lower() or "while " not in r.heading.lower())
+                        for r in self.model.rules
+                    )
+                    if target_arity != "" and "[" not in p and not has_missing_noun_rule:
                         continue
                     refined_patterns.append(p)
             if not refined_patterns:

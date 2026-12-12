@@ -116,6 +116,29 @@ def try_format_kov_comparison(lifter: Any, lhs: str, sym: str, rhs: str) -> Opti
     return None
 
 
+def register_action_variable(model: Any, heading: str, fid: int, off: int, kind: str = "number") -> str:
+    """Register an MStack-backed action variable on model and return its deterministic I7 name."""
+    vname = f"act var {fid} {off}"
+    if model is None or not hasattr(model, "action_variables"):
+        return vname
+    h_clean = heading.strip()
+    m = re.match(
+        r"^(?:Setting action variables for|After|Before|Instead of|Check|Carry out|Report)\s+(?:trying\s+)?([a-zA-Z0-9_\-]+)",
+        h_clean,
+        re.IGNORECASE,
+    )
+    act_name = m.group(1).lower() if m else ""
+    if not act_name:
+        return vname
+    for idx_av, (ea, ev, ek) in enumerate(model.action_variables):
+        if ev == vname:
+            if not ea and act_name:
+                model.action_variables[idx_av] = (act_name, ev, ek)
+            return vname
+    model.action_variables.append((act_name, vname, kind))
+    return vname
+
+
 def format_say_var_token(v_s: str) -> str:
     """Normalize runtime variable names inside '[...]' say substitutions."""
     if v_s in ("the score", "score"):
@@ -1267,6 +1290,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
 
             if op == "print_num" and zi.ops:
                 v_s = str(zi.ops[0]) if isinstance(zi.ops[0], int) else (_res_val(zi.ops[0], stack) or str(zi.ops[0]))
+                if v_s.startswith("__MSTACK_VAL__:"):
+                    parts_mv = v_s.split(":")
+                    if len(parts_mv) == 3 and parts_mv[1].isdigit() and parts_mv[2].isdigit():
+                        v_s = register_action_variable(getattr(lifter, "model", None), heading, int(parts_mv[1]), int(parts_mv[2]), "number")
                 if v_s.startswith("[") and v_s.endswith("]"):
                     v_s = v_s[1:-1]
                 stmts.append(f'say "[{format_say_var_token(v_s)}]"')
@@ -1569,6 +1596,16 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 continue
 
             if op in ("call_vn", "call_vn2") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
+                if len(zi.ops) == 4 and zi.ops[2] == ("var", 0) and stack and isinstance(stack[-1], str) and stack[-1].startswith("__MSTACK_PARAM__:"):
+                    ms_pw = stack.pop()
+                    parts_mw2 = ms_pw.split(":")
+                    if len(parts_mw2) == 3 and parts_mw2[1].isdigit() and parts_mw2[2].isdigit():
+                        vs_mw2 = str(zi.ops[3]) if isinstance(zi.ops[3], int) else (_res_val(zi.ops[3], stack) or str(zi.ops[3]))
+                        if vs_mw2 and not vs_mw2.startswith("__"):
+                            av_k2 = "number" if re.fullmatch(r"-?\d+", vs_mw2) else "object"
+                            av_nm2 = register_action_variable(getattr(lifter, "model", None), heading, int(parts_mw2[1]), int(parts_mw2[2]), av_k2)
+                            stmts.append(f"now {av_nm2} is {vs_mw2}")
+                    continue
                 fn = zi.ops[0]
                 if fn == getattr(lifter, "db_rule_fn", None):
                     continue
@@ -2034,9 +2071,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                                 door_opt = ", using even locked doors"
                         stmts.append(f"let {r_var} be the best route from {r1} to {r2}{door_opt}")
                         _store_val(store_t, r_var)
+                elif len(c_args) == 2 and c_args[1] == ("var", 0) and stack and isinstance(stack[-1], str) and stack[-1].startswith("__MSTACK_PARAM__:"):
+                    ms_val_v = stack.pop().replace("__MSTACK_PARAM__", "__MSTACK_VAL__", 1)
+                    _store_val(store_t, ms_val_v)
                 elif fn == getattr(lifter, "mstack_fn", None) or fn in getattr(lifter, "mstack_fns", ()):
-                    _res_val(c_args[0], stack)
-                    _store_val(store_t, "__MSTACK_PARAM__")
+                    if len(c_args) >= 2 and isinstance(c_args[0], int) and isinstance(c_args[1], int):
+                        _store_val(store_t, f"__MSTACK_PARAM__:{c_args[0]}:{c_args[1]}")
+                    else:
+                        _res_val(c_args[0], stack)
+                        _store_val(store_t, "__MSTACK_PARAM__")
                 elif fn == getattr(lifter, "time_normalise_fn", None):
                     t_norm = _res_val(c_args[0], stack) or "0"
                     _store_val(store_t, t_norm)
@@ -2135,9 +2178,12 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             if op == "loadw" and len(zi.ops) >= 2 and zi.store is not None:
                 gv_b = getattr(lifter, "gv_base", None)
                 gv_slots = getattr(lifter, "gv_slot_names", {})
-                if zi.store == 0 and zi.ops[1] == ("var", 0) and stack and stack[-1] == "__MSTACK_PARAM__":
-                    stack.pop()
-                    stack.append("__MSTACK_VAL__")
+                idx_ms = stack[-1] if (zi.ops[1] == ("var", 0) and stack) else (local_exprs.get(zi.ops[1][1], "") if isinstance(zi.ops[1], tuple) and zi.ops[1][0] == "var" else "")
+                if isinstance(idx_ms, str) and idx_ms.startswith("__MSTACK_PARAM__"):
+                    if zi.ops[1] == ("var", 0) and stack:
+                        stack.pop()
+                    val_ms = idx_ms.replace("__MSTACK_PARAM__", "__MSTACK_VAL__", 1)
+                    _store_val(zi.store, val_ms)
                 elif gv_b is not None and zi.ops[0] == gv_b and isinstance(zi.ops[1], int) and zi.ops[1] in gv_slots:
                     _store_val(zi.store, gv_slots[zi.ops[1]])
                 elif zi.store > 0:
@@ -2145,6 +2191,19 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 continue
 
             if op == "storew" and len(zi.ops) >= 3:
+                idx_ms_w = stack[-1] if (zi.ops[1] == ("var", 0) and stack) else (local_exprs.get(zi.ops[1][1], "") if isinstance(zi.ops[1], tuple) and zi.ops[1][0] == "var" else "")
+                if isinstance(idx_ms_w, str) and idx_ms_w.startswith("__MSTACK_PARAM__:"):
+                    if zi.ops[1] == ("var", 0) and stack:
+                        stack.pop()
+                    parts_mw = idx_ms_w.split(":")
+                    if len(parts_mw) == 3 and parts_mw[1].isdigit() and parts_mw[2].isdigit():
+                        fid_w, off_w = int(parts_mw[1]), int(parts_mw[2])
+                        vs_mw = str(zi.ops[2]) if isinstance(zi.ops[2], int) else (_res_val(zi.ops[2], stack) or str(zi.ops[2]))
+                        if vs_mw and not vs_mw.startswith("__"):
+                            av_kind = "number" if re.fullmatch(r"-?\d+", vs_mw) else "object"
+                            av_nm = register_action_variable(getattr(lifter, "model", None), heading, fid_w, off_w, av_kind)
+                            stmts.append(f"now {av_nm} is {vs_mw}")
+                    continue
                 gv_b = getattr(lifter, "gv_base", None)
                 gv_slots = getattr(lifter, "gv_slot_names", {})
                 if gv_b is not None and zi.ops[0] == gv_b and isinstance(zi.ops[1], int) and zi.ops[1] in gv_slots:
@@ -2215,6 +2274,11 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     if vs_sw:
                         sw_aliases[255] = vs_sw
                 elif vn and isinstance(val_op, int):
+                    if vn in ("the noun", "the second noun", "the player", "the location"):
+                        o_nm = lifter.resolve_object_name(val_op)
+                        if o_nm:
+                            stmts.append(f"now {vn} is {o_nm}")
+                            continue
                     stmts.append(f"now {vn} is {val_op}")
                 elif not vn and isinstance(v_num, int):
                     vs_tmp = _res_val(val_op, stack)
@@ -2339,9 +2403,18 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                                     cond_expr = "__DEBUG_RULES_ZERO__"
                             elif len(act_names) == 1:
                                 cond_expr = f"we are {act_names[0]}"
-                    elif zi.ops[0] == ("var", 0) and stack and stack[-1] == "__MSTACK_VAL__":
-                        stack.pop()
-                        cond_expr = "__DEBUG_RULES_ZERO__"
+                    elif zi.ops[0] == ("var", 0) and stack and isinstance(stack[-1], str) and stack[-1].startswith("__MSTACK_VAL__"):
+                        ms_tok = stack.pop()
+                        if ms_tok.startswith("__MSTACK_VAL__:") and not any(w in heading.lower() for w in ("going", "looking")):
+                            pm = ms_tok.split(":")
+                            if len(pm) == 3 and pm[1].isdigit() and pm[2].isdigit():
+                                rhs_m = str(zi.ops[1]) if isinstance(zi.ops[1], int) else (_res_val(zi.ops[1], stack) or str(zi.ops[1]))
+                                av_m = register_action_variable(getattr(lifter, "model", None), heading, int(pm[1]), int(pm[2]), "number")
+                                cond_expr = f"{av_m} is {rhs_m}"
+                            else:
+                                cond_expr = "__DEBUG_RULES_ZERO__"
+                        else:
+                            cond_expr = "__DEBUG_RULES_ZERO__"
                     elif (
                         isinstance(zi.ops[0], tuple)
                         and zi.ops[0][0] == "var"
@@ -2468,7 +2541,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         cond_expr = "__DEBUG_RULES_ZERO__" if zi.ops[0] == 0 else "__DEBUG_RULES_FALSE__"
                     else:
                         v1 = _res_val(zi.ops[0], stack)
-                        if v1 == "__MSTACK_VAL__":
+                        if isinstance(v1, str) and v1.startswith("__MSTACK_VAL__"):
                             cond_expr = "__DEBUG_RULES_FALSE__" if (blk.true_target is not None and blk.false_target is not None and blk.true_target > blk.false_target) else "__DEBUG_RULES_ZERO__"
                         elif v1:
                             # jz branches when value == 0 (false), so true_target means value == 0

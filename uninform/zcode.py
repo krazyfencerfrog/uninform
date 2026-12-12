@@ -640,7 +640,8 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                 "Instead of", "Instead", "Before", "After", "Check", "Carry out", "Report",
                 "When play begins", "Every turn", "Does the player mean", "When ",
                 "Rule for ", "For ", "At ", "Persuasion ", "A persuasion ",
-                "Unsuccessful attempt", "An unsuccessful attempt"
+                "Unsuccessful attempt", "An unsuccessful attempt",
+                "Setting action variables "
             ))
             or heading.endswith(" reaction rule")
             or (
@@ -1085,6 +1086,42 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                         curr_d = next_c
 
                 custom_action_ids = set(action_id_to_name.keys())
+                # Also map common standard actions (without adding them to custom_action_ids)
+                std_action_id_to_name: Dict[int, str] = {}
+                EXTRA_STD_VERB_TO_ACTION = {
+                    "take": (1, "taking"), "examine": (1, "examining"), "drop": (1, "dropping"),
+                    "open": (1, "opening"), "close": (1, "closing"), "push": (1, "pushing"),
+                    "pull": (1, "pulling"), "turn": (1, "turning"), "eat": (1, "eating"),
+                    "wear": (1, "wearing"), "look": (0, "looking"), "wait": (0, "waiting"),
+                    "jump": (0, "jumping"), "listen": (0, "listening to"), "smell": (0, "smelling"),
+                    "touch": (1, "touching"), "kiss": (1, "kissing"),
+                    "ask": (3, "asking it about"), "tell": (3, "telling it about"),
+                    "answer": (3, "answering it that"), "give": (3, "giving it to"),
+                }
+                for vn_s2, ws_s2 in verb_map.items():
+                    for canon_v2, (exp_toks2, std_act_name2) in EXTRA_STD_VERB_TO_ACTION.items():
+                        if canon_v2 in ws_s2:
+                            vp_s2 = struct.unpack(">H", data[parser.static_mem + vn_s2 * 2 : parser.static_mem + vn_s2 * 2 + 2])[0]
+                            if 0 < vp_s2 < len(data):
+                                nl_s2 = data[vp_s2]
+                                p_s2 = vp_s2 + 1
+                                for _ in range(nl_s2):
+                                    if p_s2 + 2 > len(data):
+                                        break
+                                    aw_s2 = struct.unpack(">H", data[p_s2:p_s2+2])[0]
+                                    anum_s2 = aw_s2 & 0x03FF
+                                    p_s2 += 2
+                                    t_cnt2 = 0
+                                    first_tt2 = None
+                                    while p_s2 < len(data) and data[p_s2] != 15:
+                                        if first_tt2 is None:
+                                            first_tt2 = data[p_s2] & 0x0F
+                                        t_cnt2 += 1
+                                        p_s2 += 3
+                                    p_s2 += 1
+                                    if t_cnt2 == exp_toks2 and (exp_toks2 == 0 or first_tt2 != 2) and anum_s2 not in std_action_id_to_name:
+                                        std_action_id_to_name[anum_s2] = std_act_name2
+                                        break
                 mistake_idx = 0
                 for v_num, words in sorted(verb_map.items()):
                     v_ptr_addr = parser.static_mem + v_num * 2
@@ -1107,18 +1144,25 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                         is_mistake = (action_num == 8)
                         is_custom_act = action_num in custom_action_ids
                         non_std_words = [w for w in words if w not in STANDARD_VERBS and w not in ("transcrip", "superbrie")]
+                        # Peek ahead to check if this standard-verb line contains a SlashGPR_* optional token (tt==6)
+                        has_gpr_peek = False
                         if not is_mistake and not is_custom_act and not non_std_words:
-                            # Skip non-mistake standard library verbs with no custom verb synonyms
-                            while pos < len(data):
-                                tt = data[pos]
-                                pos += 1
-                                if tt == 15:
+                            peek_p = pos
+                            while peek_p < len(data):
+                                ptt = data[peek_p]
+                                peek_p += 1
+                                if ptt == 15:
                                     break
-                                pos += 2
-                            continue
+                                if (ptt & 0x0F) == 6:
+                                    has_gpr_peek = True
+                                peek_p += 2
+                            if not has_gpr_peek:
+                                pos = peek_p
+                                continue
 
                         tokens: List[str] = []
                         prev_was_alt = False
+                        has_slash_gpr_z = False
                         cond_room: Optional[str] = None
                         while pos < len(data):
                             token_type = data[pos]
@@ -1190,20 +1234,45 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                                     gpr_slice = data[gpr_addr : min(gpr_addr + 120, len(data))]
                                     if data[gpr_addr] >= 8 and b"\x27\x10" in gpr_slice:
                                         tokens.append("[number]")
-                                    elif data[gpr_addr] == 0:
-                                        # Check for Cond_Token_*: tiny routine testing real_location == room_id -> ret 0xffff
-                                        small_gpr = data[gpr_addr : min(gpr_addr + 16, len(data))]
-                                        if b"\x8b\xff\xff" in small_gpr:
+                                    else:
+                                        # Check for Cond_Token_* (0 locals) or SlashGPR_* (1+ locals, e.g. "up/--")
+                                        small_gpr = data[gpr_addr : min(gpr_addr + 80, len(data))]
+                                        if data[gpr_addr] == 0 and b"\x8b\xff\xff" in small_gpr[:16]:
                                             room_num_map = {r.addr: r.short_name for r in room_objs}
-                                            for bi in range(1, len(small_gpr) - 3):
+                                            for bi in range(1, min(16, len(small_gpr)) - 3):
                                                 if small_gpr[bi] == 0x41 and small_gpr[bi + 2] in room_num_map:
                                                     cond_room = room_num_map[small_gpr[bi + 2]]
                                                     break
-                                                elif small_gpr[bi] == 0xc1 and bi + 5 <= len(small_gpr):
+                                                elif small_gpr[bi] == 0xc1 and bi + 5 <= min(16, len(small_gpr)):
                                                     cid = (small_gpr[bi + 3] << 8) | small_gpr[bi + 4]
                                                     if cid in room_num_map:
                                                         cond_room = room_num_map[cid]
                                                         break
+                                        if cond_room is None and data[gpr_addr] == 1 and b"\xb1" in small_gpr[:40]:
+                                            # SlashGPR_*: compares NextWordStopped() against dict word(s) and returns GPR_PREPOSITION (-1)
+                                            slash_words_z: List[str] = []
+                                            rfalse_end = small_gpr.find(b"\xb1")
+                                            gpr_body = small_gpr[:rfalse_end] if rfalse_end != -1 else small_gpr
+                                            for bi in range(1, len(gpr_body) - 4):
+                                                if gpr_body[bi : bi + 3] != b"\xc1\x8f\x00":
+                                                    continue
+                                                w_cand = (gpr_body[bi + 3] << 8) | gpr_body[bi + 4]
+                                                if parser.dict_addr <= w_cand < parser.high_mem:
+                                                    # Verify alignment on dictionary entry boundary
+                                                    d_seps = data[parser.dict_addr]
+                                                    d_entry_len = data[parser.dict_addr + 1 + d_seps]
+                                                    d_start = parser.dict_addr + 1 + d_seps + 3
+                                                    if d_entry_len > 0 and w_cand >= d_start and (w_cand - d_start) % d_entry_len == 0:
+                                                        try:
+                                                            dw_s, _ = parser.decode_zstring(w_cand)
+                                                            dw_c = dw_s.strip().lower()
+                                                            if dw_c and dw_c not in slash_words_z and not dw_c.startswith("//"):
+                                                                slash_words_z.append(dw_c)
+                                                        except Exception:
+                                                            pass
+                                            if slash_words_z:
+                                                tokens.append("/".join(slash_words_z) + "/--")
+                                                has_slash_gpr_z = True
                             elif tt != 6 and parser.dict_addr <= token_data < parser.high_mem:
                                 try:
                                     word_s, _ = parser.decode_zstring(token_data)
@@ -1227,7 +1296,9 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                                     if directive not in grammar_directives:
                                         grammar_directives.append(directive)
                         else:
-                            act_name = action_id_to_name.get(action_num)
+                            if not is_custom_act and not non_std_words and not has_slash_gpr_z and cond_room is None:
+                                continue
+                            act_name = action_id_to_name.get(action_num) or std_action_id_to_name.get(action_num)
                             if not act_name:
                                 for act in action_names:
                                     parts = act.split("_", 1)
@@ -1246,7 +1317,7 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                                             break
                             if act_name:
                                 tok_str = " ".join(tokens)
-                                iter_words = words if (is_custom_act or is_mistake) else non_std_words
+                                iter_words = words if (is_custom_act or is_mistake or has_slash_gpr_z or cond_room is not None) else non_std_words
                                 for w in iter_words:
                                     clean_v = w
                                     if len(clean_v) == 9 and act_name.endswith("ing"):

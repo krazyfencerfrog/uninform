@@ -2967,3 +2967,128 @@ Instead of pushing the brass meter:
     )
     rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
     assert rep.matches, f"Batch 13 differential mismatch ({fmt}): {rep.summary}"
+
+
+@pytest.mark.skipif(
+    not (NI_BIN and I6_BIN and GLULXE_BIN and DFROTZ_BIN),
+    reason="Inform 7 compiler or interpreters not available",
+)
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch14_mstack_subkinds_missing_noun_and_complex_grammar_differential(tmp_path, fmt):
+    """Batch 14: verify MStack action variables, multi-level sub-kinds/assemblies, missing-noun recovery, turn-ordinal/negated guards, and complex grammar."""
+    runner_bin = DFROTZ_BIN if fmt == "z8" else GLULXE_BIN
+    if not runner_bin:
+        pytest.skip(f"{fmt} interpreter missing")
+
+    src = """
+"Batch 14 Lab" by "Tester"
+
+A gadget is a kind of container. A gadget has a number called power level. The power level of a gadget is usually 5.
+A pocket gadget is a kind of gadget. A pocket gadget is usually portable.
+A dial is a kind of thing. A dial is part of every gadget.
+A badge is a kind of thing. Every person carries a badge.
+
+The Workshop is a room. "A busy workshop."
+The Workbench is a supporter in the Workshop.
+The pocket scanner is a pocket gadget on the Workbench. The power level of the pocket scanner is 9.
+The Inspector is a man in the Workshop. "The Inspector watches closely."
+
+The examining action has a number called scrutiny score.
+Setting action variables for examining:
+	now scrutiny score is 3;
+	if the noun is the pocket scanner:
+		now scrutiny score is 7.
+
+After examining something:
+	say "Scrutiny rating: [scrutiny score].".
+
+Zapping is an action applying to one visible thing.
+Understand "zap [something]" or "zap" as zapping.
+Rule for supplying a missing noun while zapping:
+	now the noun is the pocket scanner.
+Carry out zapping:
+	say "You zap [the noun] with power [power level of the pocket scanner].".
+
+Understand "grab [things] quickly/now" or "snatch [things]" as taking.
+Understand "pick [things] up/--" as taking.
+
+Instead of asking the Inspector about "badge":
+	say "He taps his badge proudly.".
+
+Instead of telling the Inspector about "scanner":
+	say "He nods at the scanner.".
+
+Instead of answering the Inspector that "hello":
+	say "He says hello back.".
+
+Instead of jumping in the presence of the Inspector for the second time:
+	say "The Inspector frowns at your second jump.".
+
+Instead of waiting for the third turn:
+	say "Third turn wait triggered.".
+
+Instead of doing something other than examining to the Workbench:
+	say "Restricted action.".
+"""
+    orig_dir = tmp_path / f"orig_{fmt}"
+    orig_dir.mkdir()
+    orig_bin = compile_source(src, target_format=fmt, build_dir=orig_dir)
+    raw = orig_bin.read_bytes()
+    model = parse_zcode(raw) if fmt == "z8" else StoryAnalyzer(parse_glulx(raw)).analyze()
+    decomp_src = decompile_to_source(model)
+
+    # Structural assertions on decompiled source
+    assert "__MSTACK_PARAM__" not in decomp_src and "__MSTACK_VAL__" not in decomp_src
+    assert "The examining action has a number called act var " in decomp_src
+    assert "Setting action variables for examining:" in decomp_src
+    assert "The Pocket scanner is a pocket gadget on the Workbench." in decomp_src
+    assert "The power level of the pocket scanner is 9." in decomp_src
+    assert 'Understand "zap" or "zap [something]" as zapping.' in decomp_src
+    assert "quickly/now" in decomp_src
+    assert "up/--" in decomp_src
+
+    recomp_dir = tmp_path / f"recomp_{fmt}"
+    recomp_dir.mkdir()
+    recomp_bin = compile_source(decomp_src, target_format=fmt, build_dir=recomp_dir)
+
+    cmds = [
+        "examine workbench",
+        "examine pocket scanner",
+        "wait",
+        "wait",
+        "wait",
+        "zap",
+        "grab pocket scanner quickly",
+        "drop pocket scanner",
+        "pick pocket scanner",
+        "ask inspector about badge",
+        "tell inspector about scanner",
+        "answer hello to inspector",
+        "jump",
+        "jump",
+        "push workbench",
+    ]
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name=f"batch14_{fmt}",
+        description="Verify Batch 14 MStack, sub-kinds, missing noun, guards, and complex grammar parity",
+        goal_type="explore",
+        commands=cmds,
+    )
+    rep = DifferentialTester(runner).compare(orig_bin, recomp_bin, wt)
+    assert rep.matches, f"Batch 14 differential mismatch ({fmt}): {rep.summary}"
+    orig_full = runner.run(orig_bin, cmds).raw_output.lower()
+    recomp_full = runner.run(recomp_bin, cmds).raw_output.lower()
+    for phrase in [
+        "scrutiny rating: 3.",
+        "scrutiny rating: 7.",
+        "third turn wait triggered.",
+        "you zap the pocket scanner with power 9",
+        "he taps his badge proudly.",
+        "he nods at the scanner.",
+        "he says hello back.",
+        "the inspector frowns at your second jump.",
+        "restricted action.",
+    ]:
+        assert phrase in orig_full, f"Missing {phrase!r} in orig {fmt}"
+        assert phrase in recomp_full, f"Missing {phrase!r} in recomp {fmt}"
