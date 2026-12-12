@@ -540,6 +540,318 @@ def _is_i6_debug_trace(s: str) -> bool:
     )
 
 
+def _pluralize_kind(kind_name: str) -> str:
+    kl = kind_name.strip().lower()
+    if kl == "person":
+        return "people"
+    if kl.endswith(("s", "x", "z", "ch", "sh")):
+        return kl + "es"
+    if len(kl) >= 2 and kl.endswith("y") and kl[-2] not in "aeiou":
+        return kl[:-1] + "ies"
+    return kl + "s"
+
+
+def _classify_prop_helper_zcode(lifter: Any, fn_packed: int) -> Optional[Tuple[str, str]]:
+    """Detect Inform 7 Prop_* containment count / universal quantifier / iterator routines in Z-code."""
+    cache = getattr(lifter, "_prop_helper_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._prop_helper_cache = cache
+    if fn_packed in cache:
+        return cache[fn_packed]
+    addr = fn_packed * lifter.scale
+    res: Optional[Tuple[str, str]] = None
+    if lifter.parser.high_mem <= addr < len(lifter.data) - 4:
+        pc = addr + 1
+        end = min(pc + 180, len(lifter.data))
+        insts = []
+        max_fwd = pc
+        while pc < end and len(insts) < 45:
+            zi = decode_z_inst(lifter, pc)
+            if not zi:
+                break
+            insts.append(zi)
+            if zi.branch_target and zi.branch_target > max_fwd:
+                max_fwd = zi.branch_target
+            pc = zi.next_pc
+            if zi.op in ("ret", "ret_popped", "rtrue", "rfalse") and pc > max_fwd and len(insts) >= 5:
+                break
+        # Find TestContainmentRange(C) + TestContainmentRange(C, x)
+        one_arg_calls: Dict[int, int] = {}
+        container_obj: Optional[str] = None
+        for zi in insts:
+            if zi.op in ("call_2s", "call_vs", "call_vs2") and len(zi.ops) == 2 and isinstance(zi.ops[0], int) and isinstance(zi.ops[1], int):
+                one_arg_calls[zi.ops[0]] = zi.ops[1]
+            elif zi.op in ("call_vs", "call_vs2") and len(zi.ops) == 3 and isinstance(zi.ops[0], int) and isinstance(zi.ops[1], int):
+                if zi.ops[0] in one_arg_calls and one_arg_calls[zi.ops[0]] == zi.ops[1]:
+                    cn = lifter.resolve_object_name(zi.ops[1])
+                    if cn:
+                        container_obj = cn
+                        break
+        if container_obj:
+            kind_name = "thing"
+            of_cls_fn = getattr(lifter, "of_class_fn", None)
+            kind_map = getattr(lifter, "kind_id_to_name", {})
+            adj_name: Optional[str] = None
+            attr_setters = getattr(lifter, "test_attr_setters", {})
+            inc_count = 0
+            has_rtrue = False
+            has_rfalse = False
+            ret_local1 = False
+            ret_other_local = False
+            for zi in insts:
+                if zi.op in ("call_vs", "call_vs2", "call_2s") and len(zi.ops) >= 3 and zi.ops[0] == of_cls_fn and isinstance(zi.ops[2], int):
+                    if zi.ops[2] in kind_map:
+                        kind_name = kind_map[zi.ops[2]]
+                elif zi.op in ("call_2s", "call_vs") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int) and zi.ops[0] in attr_setters:
+                    adj_name = attr_setters[zi.ops[0]]
+                elif zi.op == "test_attr" and len(zi.ops) >= 2 and isinstance(zi.ops[1], int):
+                    an = lifter.resolve_attr_name(zi.ops[1])
+                    if an:
+                        adj_name = an
+                elif zi.op == "inc":
+                    inc_count += 1
+                elif zi.op == "rtrue":
+                    has_rtrue = True
+                elif zi.op == "rfalse":
+                    has_rfalse = True
+                elif zi.op == "ret" and zi.ops:
+                    if zi.ops[0] == ("var", 1):
+                        ret_local1 = True
+                    elif isinstance(zi.ops[0], tuple) and zi.ops[0][0] == "var" and zi.ops[0][1] > 1:
+                        ret_other_local = True
+            if ret_local1 and has_rfalse and inc_count == 0:
+                res = ("iter", f"{_pluralize_kind(kind_name)} in {container_obj}")
+            elif inc_count == 1 and ret_other_local and not has_rtrue:
+                res = ("count", f"the number of {_pluralize_kind(kind_name)} in {container_obj}")
+            elif inc_count >= 2 and has_rtrue and has_rfalse and adj_name:
+                res = ("every", f"every {kind_name} in {container_obj} is {adj_name}")
+    cache[fn_packed] = res
+    return res
+
+
+def _is_integer_remainder_zcode(lifter: Any, fn_packed: int) -> bool:
+    """Detect Inform 7 IntegerRemainder(A, B) helper in Z-code."""
+    cache = getattr(lifter, "_int_rem_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._int_rem_cache = cache
+    if fn_packed in cache:
+        return cache[fn_packed]
+    addr = fn_packed * lifter.scale
+    res = False
+    if lifter.parser.high_mem <= addr < len(lifter.data) - 4:
+        pc = addr + 1
+        end = min(pc + 48, len(lifter.data))
+        has_mod = False
+        has_print = False
+        count = 0
+        while pc < end and count < 12:
+            zi = decode_z_inst(lifter, pc)
+            if not zi:
+                break
+            count += 1
+            if zi.op == "mod":
+                has_mod = True
+            elif zi.op in ("print", "print_ret"):
+                has_print = True
+            pc = zi.next_pc
+            if zi.op in ("ret", "ret_popped", "rtrue", "rfalse") and has_mod:
+                break
+        res = has_mod and not has_print and count <= 10
+    cache[fn_packed] = res
+    return res
+
+
+def _is_random_range_zcode(lifter: Any, fn_packed: int, _depth: int = 0) -> bool:
+    """Detect Inform 7 GenerateRandomNumber(A, B) / R_DecimalNumber(A, B) in Z-code."""
+    cache = getattr(lifter, "_rand_range_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._rand_range_cache = cache
+    if fn_packed in cache:
+        return cache[fn_packed]
+    addr = fn_packed * lifter.scale
+    res = False
+    if _depth <= 2 and lifter.parser.high_mem <= addr < len(lifter.data) - 4:
+        pc = addr + 1
+        end = min(pc + 80, len(lifter.data))
+        count = 0
+        has_print = False
+        sub_calls = []
+        max_fwd = pc
+        while pc < end and count < 22:
+            zi = decode_z_inst(lifter, pc)
+            if not zi:
+                break
+            count += 1
+            if zi.branch_target and zi.branch_target > max_fwd:
+                max_fwd = zi.branch_target
+            if zi.op == "random":
+                res = True
+            elif zi.op in ("print", "print_ret"):
+                has_print = True
+            elif zi.op in ("call_2s", "call_vs", "call_vs2") and zi.ops and isinstance(zi.ops[0], int):
+                sub_calls.append(zi.ops[0])
+            pc = zi.next_pc
+            if zi.op in ("ret", "ret_popped", "rtrue", "rfalse") and pc > max_fwd:
+                break
+        if has_print:
+            res = False
+        elif not res and count <= 8 and len(sub_calls) == 1 and sub_calls[0] != fn_packed:
+            res = _is_random_range_zcode(lifter, sub_calls[0], _depth + 1)
+    cache[fn_packed] = res
+    return res
+
+
+def _classify_soo_zcode(lifter: Any, fn_packed: int) -> Optional[str]:
+    """Classify Inform 7 I7_SOO_* say-one-of helper routines in Z-code."""
+    cache = getattr(lifter, "_soo_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._soo_cache = cache
+    if fn_packed in cache:
+        return cache[fn_packed]
+    addr = fn_packed * lifter.scale
+    res: Optional[str] = None
+    if lifter.parser.high_mem <= addr < len(lifter.data) - 4:
+        pc = addr + 1
+        end = min(pc + 140, len(lifter.data))
+        insts = []
+        while pc < end and len(insts) < 35:
+            zi = decode_z_inst(lifter, pc)
+            if not zi:
+                break
+            insts.append(zi)
+            pc = zi.next_pc
+            if zi.op in ("ret", "ret_popped", "rtrue", "rfalse") and len(insts) >= 3:
+                if not any(z.branch_target and z.branch_target >= pc for z in insts):
+                    break
+        ops = [z.op for z in insts]
+        if any(z.op in ("print", "print_ret") for z in insts):
+            res = None
+        elif len(insts) <= 6 and "inc" in ops and "jg" in ops and "random" not in ops:
+            if any(z.op == "store" and len(z.ops) == 2 and z.ops[1] == 1 for z in insts):
+                res = "cycling"
+            elif any(z.op == "store" and len(z.ops) == 2 and z.ops[1] == ("var", 2) for z in insts):
+                res = "stopping"
+        elif any(any(o == 31973 for o in z.ops) for z in insts):
+            res = "in random order"
+        elif "random" in ops and len(insts) <= 18 and not any(o in ("add", "sub", "dec") for o in ops):
+            has_back = any(
+                (z.branch_target is not None and z.branch_target < z.pc)
+                or (z.op == "jump" and z.ops and isinstance(z.ops[0], int) and z.ops[0] < 0)
+                for z in insts
+            )
+            res = "at random" if has_back else "purely at random"
+    cache[fn_packed] = res
+    return res
+
+
+def collapse_say_one_of(lines: List[str]) -> List[str]:
+    """Collapse I7_ST_say_one_of switch chains and __SOO_MODE__ markers into [one of]...[or]...[<mode>]."""
+    if not any("__SOO_MODE__:" in ln or "(remainder after dividing " in ln for ln in lines):
+        return lines
+
+    def _indent_of(ln: str) -> int:
+        return len(ln) - len(ln.lstrip("\t"))
+
+    def _extract_switch(start_i: int, base_ind: int) -> Optional[Tuple[int, List[str]]]:
+        arms: Dict[int, str] = {}
+        cur = start_i
+        cur_ind = base_ind
+        n = len(lines)
+        while cur < n:
+            s = lines[cur].strip()
+            ind = _indent_of(lines[cur])
+            m_arm = re.match(r"^if\s+\(\(remainder after dividing .+? by (\d+)\)\s*-\s*1\)\s+is\s+(\d+):$", s)
+            if not m_arm or ind != cur_ind:
+                break
+            arm_idx = int(m_arm.group(2))
+            cur += 1
+            body_chunks: List[str] = []
+            while cur < n and _indent_of(lines[cur]) > cur_ind:
+                bs = lines[cur].strip()
+                m_say = re.match(r'^say\s+"(.*)"$', bs)
+                if m_say:
+                    body_chunks.append(m_say.group(1))
+                elif bs in ("say line break", "say paragraph break"):
+                    pass
+                else:
+                    return None
+                cur += 1
+            arms[arm_idx] = "".join(body_chunks)
+            if cur < n and _indent_of(lines[cur]) == cur_ind and lines[cur].strip() == "otherwise:":
+                cur += 1
+                cur_ind += 1
+                continue
+            break
+        if len(arms) < 2:
+            return None
+        ordered = [arms[k] for k in sorted(arms)]
+        return cur, ordered
+
+    out: List[str] = []
+    n = len(lines)
+    i = 0
+    pending_mode: Optional[str] = None
+    while i < n:
+        ln = lines[i]
+        s = ln.strip()
+        ind = _indent_of(ln)
+        if s.startswith("if ") and s.endswith(":"):
+            j = i + 1
+            found_mode: Optional[str] = None
+            while j < n and _indent_of(lines[j]) > ind:
+                if "__SOO_MODE__:" in lines[j]:
+                    m_m = re.search(r"__SOO_MODE__:([a-z ]+)", lines[j])
+                    if m_m:
+                        found_mode = m_m.group(1).strip()
+                j += 1
+            if found_mode:
+                pending_mode = found_mode
+                i = j
+                if i < n and _indent_of(lines[i]) == ind and re.match(r"^if\s+(?:global_\d+|ram_[0-9a-f]+)\s+is\s+0:$", lines[i].strip()):
+                    k = i + 1
+                    only_phrase = True
+                    while k < n and _indent_of(lines[k]) > ind:
+                        if not lines[k].strip().startswith("run phrase_"):
+                            only_phrase = False
+                        k += 1
+                    if only_phrase and k > i + 1:
+                        i = k
+                continue
+        if "__SOO_MODE__:" in s:
+            m_m = re.search(r"__SOO_MODE__:([a-z ]+)", s)
+            if m_m:
+                pending_mode = m_m.group(1).strip()
+            i += 1
+            continue
+        parsed = _extract_switch(i, ind)
+        if parsed is not None:
+            next_i, arm_texts = parsed
+            mode = pending_mode or "cycling"
+            pending_mode = None
+            joined = "[or]".join(arm_texts)
+            out.append("\t" * ind + f'say "[one of]{joined}[{mode}]"')
+            i = next_i
+            continue
+        out.append(ln)
+        i += 1
+    return out
+
+
+def _rewrite_random_chance(cond_s: str) -> str:
+    """Rewrite `(a random number from 1 to K) is at most N` into `a random chance of N in K succeeds`."""
+    m_le = re.fullmatch(r"\(?a random number from 1 to (\d+)\)?\s+is\s+at\s+most\s+(\d+)", cond_s.strip())
+    if m_le:
+        return f"a random chance of {m_le.group(2)} in {m_le.group(1)} succeeds"
+    m_gt = re.fullmatch(r"\(?a random number from 1 to (\d+)\)?\s+is\s+greater\s+than\s+(\d+)", cond_s.strip())
+    if m_gt:
+        return f"a random chance of {m_gt.group(2)} in {m_gt.group(1)} fails"
+    return cond_s
+
+
 def lift_routine_via_cfg(lifter: Any, heading: str, start_pc: int, end_pc: int, _text_depth: int = 0) -> List[str]:
     """Lift a Z-code routine body [start_pc, end_pc) using its basic-block CFG and post-dominators."""
     prev_locals = dict(getattr(lifter, "_active_local_names", {}))
@@ -570,6 +882,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
     temp_var_exprs: Dict[int, str] = {}
     route_vars: Set[str] = set()
     route_counter = [0]
+    loop_counter = [0]
+    active_loop_locals: Set[int] = set()
 
     def _res_val(op: Any, stack: List[str]) -> Optional[str]:
         if isinstance(op, tuple) and op[0] == "var":
@@ -771,13 +1085,23 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 continue
 
             if op == "rtrue":
-                if heading.strip().lower().startswith("before ") and stmts and "stop the action" not in stmts and not any("end the story" in s for s in stmts):
+                h_low = heading.strip().lower()
+                if h_low.startswith("to decide whether"):
+                    stmts.append("decide yes")
+                elif h_low.startswith("to decide "):
+                    stmts.append("decide on 1")
+                elif h_low.startswith("before ") and stmts and "stop the action" not in stmts and not any("end the story" in s for s in stmts):
                     stmts.append("stop the action")
                 continue
 
             if op == "rfalse":
-                if (
-                    heading.strip().lower().startswith("instead ")
+                h_low = heading.strip().lower()
+                if h_low.startswith("to decide whether"):
+                    stmts.append("decide no")
+                elif h_low.startswith("to decide "):
+                    stmts.append("decide on 0")
+                elif (
+                    h_low.startswith("instead ")
                     and "continue the action" not in stmts
                     and not any("end the story" in s for s in stmts)
                     and not any(
@@ -787,6 +1111,19 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     and (stmts or blk.start > start_pc)
                 ):
                     stmts.append("continue the action")
+                continue
+
+            if op in ("ret", "ret_popped"):
+                h_low = heading.strip().lower()
+                if h_low.startswith("to decide "):
+                    if op == "ret_popped":
+                        rv = stack.pop() if stack else "0"
+                    else:
+                        rv = (_res_val(zi.ops[0], stack) if zi.ops else None) or (str(zi.ops[0]) if (zi.ops and not isinstance(zi.ops[0], tuple)) else "0")
+                    if h_low.startswith("to decide whether"):
+                        stmts.append("decide yes" if rv == "1" else "decide no")
+                    else:
+                        stmts.append(f"decide on {rv}")
                 continue
 
             if op == "quit":
@@ -991,6 +1328,16 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 elif getattr(lifter, "place_in_scope_fn", None) and fn == lifter.place_in_scope_fn:
                     sc_o = lifter.resolve_object_name(zi.ops[1]) or ("0" if isinstance(zi.ops[1], tuple) else str(zi.ops[1]))
                     stmts.append(f"place {sc_o} in scope")
+                elif fn in getattr(lifter, "rel_assert_fns", {}) and len(zi.ops) >= 3:
+                    a1 = _res_val(zi.ops[1], stack)
+                    a2 = _res_val(zi.ops[2], stack)
+                    if a1 and a2:
+                        stmts.append(f"now {a1} {lifter.rel_assert_fns[fn]} {a2}")
+                elif fn in getattr(lifter, "rel_deassert_fns", {}) and len(zi.ops) >= 3:
+                    a1 = _res_val(zi.ops[1], stack)
+                    a2 = _res_val(zi.ops[2], stack)
+                    if a1 and a2:
+                        stmts.append(f"now {a1} does not {lifter.rel_deassert_fns[fn]} {a2}")
                 elif lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     arg_strs = [_res_val(a, stack) or ("0" if isinstance(a, tuple) else str(a)) for a in zi.ops[1:]]
                     if not any("__" in a_s for a_s in arg_strs):
@@ -1064,11 +1411,16 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     if o1:
                         art = "an" if kn[0] in "aeiou" else "a"
                         _store_val(store_t, f"{o1} is {art} {kn}")
+                elif fn in getattr(lifter, "rel_follow_fns", {}) and len(c_args) >= 1:
+                    o1 = _res_val(c_args[0], stack)
+                    if o1:
+                        _, v3s_rf = lifter.rel_follow_fns[fn]
+                        _store_val(store_t, f"__REL_FOLLOW__:{v3s_rf}:{o1}")
                 elif fn in getattr(lifter, "rel_test_fns", {}) and len(c_args) >= 2:
                     o1 = _res_val(c_args[0], stack)
                     o2 = _res_val(c_args[1], stack)
                     if o1 and o2:
-                        _store_val(store_t, f"{o1} {lifter.rel_test_fns[fn]} {o2}")
+                        _store_val(store_t, f"__BOOL__:{o1} {lifter.rel_test_fns[fn]} {o2}")
                 elif fn == getattr(lifter, "test_scope_fn", None) and len(c_args) >= 2:
                     o1 = _res_val(c_args[0], stack)
                     o2 = _res_val(c_args[1], stack)
@@ -1121,9 +1473,34 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 elif fn == getattr(lifter, "time_normalise_fn", None):
                     t_norm = _res_val(c_args[0], stack) or "0"
                     _store_val(store_t, t_norm)
+                elif _is_integer_remainder_zcode(lifter, fn) and len(c_args) >= 2:
+                    a_r = _res_val(c_args[0], stack) or str(c_args[0])
+                    b_r = _res_val(c_args[1], stack) or str(c_args[1])
+                    _store_val(store_t, f"(remainder after dividing {a_r} by {b_r})")
+                elif _classify_prop_helper_zcode(lifter, fn):
+                    p_info = _classify_prop_helper_zcode(lifter, fn)
+                    if p_info[0] == "iter":
+                        if store_t not in active_loop_locals:
+                            _store_val(store_t, f"__ITER__:{p_info[1]}")
+                    else:
+                        _store_val(store_t, p_info[1])
+                elif _classify_soo_zcode(lifter, fn):
+                    soo_mode = _classify_soo_zcode(lifter, fn)
+                    stmts.append(f"__SOO_MODE__:{soo_mode}")
+                    _store_val(store_t, "0")
+                elif _is_random_range_zcode(lifter, fn) and len(c_args) >= 2:
+                    a_r = _res_val(c_args[0], stack) or str(c_args[0])
+                    b_r = _res_val(c_args[1], stack) or str(c_args[1])
+                    _store_val(store_t, f"(a random number from {a_r} to {b_r})")
                 else:
                     o1 = _res_val(c_args[0], stack) or "0"
                     _store_val(store_t, f"(result of fn_{fn:x} for {o1})")
+
+            if op == "call_1s" and zi.ops and isinstance(zi.ops[0], int):
+                p_info = _classify_prop_helper_zcode(lifter, zi.ops[0])
+                if p_info and p_info[0] in ("count", "every"):
+                    _store_val(zi.store, p_info[1])
+                continue
 
             if op in ("call_2s", "call_vs", "call_vs2") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
                 _handle_value_call(zi.ops[0], zi.ops[1:], zi.store)
@@ -1244,7 +1621,11 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     stmts.append(f"now {vn} is {val_op}")
                 elif not vn and isinstance(v_num, int):
                     vs_tmp = _res_val(val_op, stack)
-                    if v_num >= 0x60 and v_num not in (0xc5, 0xfb, getattr(lifter, "debug_rules_var", -1)):
+                    sw_aliases.pop(v_num, None)
+                    if 1 <= v_num <= 15:
+                        if vs_tmp and v_num not in active_loop_locals:
+                            local_exprs[v_num] = vs_tmp
+                    elif v_num >= 0x60 and v_num not in (0xc5, 0xfb, getattr(lifter, "debug_rules_var", -1)):
                         if vs_tmp:
                             stmts.append(f"now global_{v_num} is {vs_tmp}")
                     elif vs_tmp and v_num >= 0x10 and v_num not in (
@@ -1256,6 +1637,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         getattr(lifter, "second_var", -1),
                         getattr(lifter, "debug_rules_var", -1),
                     ):
+                        local_exprs[v_num] = vs_tmp
                         temp_var_exprs[v_num] = vs_tmp
                 continue
 
@@ -1278,14 +1660,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         sw_aliases.pop(255, None)
                 continue
 
-            if op in ("add", "sub", "mul", "div", "mod") and len(zi.ops) == 2 and zi.store == 0:
+            if op in ("add", "sub", "mul", "div", "mod") and len(zi.ops) == 2 and zi.store is not None and zi.store <= 15:
                 a_s = str(zi.ops[0]) if isinstance(zi.ops[0], int) else (_res_val(zi.ops[0], stack) or str(zi.ops[0]))
                 b_s = str(zi.ops[1]) if isinstance(zi.ops[1], int) else (_res_val(zi.ops[1], stack) or str(zi.ops[1]))
                 if op == "mod":
-                    stack.append(f"(remainder after dividing {a_s} by {b_s})")
+                    expr_a = f"(remainder after dividing {a_s} by {b_s})"
                 else:
                     sym = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[op]
-                    stack.append(f"({a_s} {sym} {b_s})")
+                    expr_a = f"({a_s} {sym} {b_s})"
+                _store_val(zi.store, expr_a)
                 continue
 
             if op in ("add", "sub") and len(zi.ops) == 2 and zi.store is not None and zi.store >= 0x10:
@@ -1390,6 +1773,14 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     else:
                         v1 = _res_val(zi.ops[0], stack)
                         v2 = _res_val(zi.ops[1], stack)
+                        if v2 and v2.startswith("__REL_FOLLOW__:") and v1:
+                            _, v3s_rf, r_obj = v2.split(":", 2)
+                            cond_expr = f"{v1} {v3s_rf} {r_obj}"
+                            continue
+                        if v1 and v1.startswith("__REL_FOLLOW__:") and v2:
+                            _, v3s_rf, r_obj = v1.split(":", 2)
+                            cond_expr = f"{v2} {v3s_rf} {r_obj}"
+                            continue
                         _gv_info = getattr(lifter, "gv_var_info", {})
                         def _is_num_expr(expr: Optional[str]) -> bool:
                             if not expr:
@@ -1540,34 +1931,90 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 loop_nodes = natural_loops[curr]
                 visited_region.add(curr)
                 hdr_blk = blocks[curr]
-                hdr_stmts, hdr_cond, _ = _lift_block_insts(hdr_blk, carry_stack)
-                carry_stack = []
-                # Find exit block (successor outside loop_nodes) and body entry (successor inside loop_nodes)
                 exit_blk = next((s for s in hdr_blk.succs if s not in loop_nodes), None)
                 body_entry = next((s for s in hdr_blk.succs if s in loop_nodes and s != curr), None)
-                # Also check if any node in loop_nodes has an exit edge
                 if exit_blk is None:
                     for ln_pc in sorted(loop_nodes):
                         ex = next((s for s in blocks[ln_pc].succs if s not in loop_nodes), None)
                         if ex is not None:
                             exit_blk = ex
                             break
+
+                # Detect counted `for (L=A; L<=B; L++)` or `__ITER__` object loop before lifting body
+                counted_hdr: Optional[str] = None
+                iter_hdr: Optional[str] = None
+                bound_local: Optional[int] = None
+                last_h = hdr_blk.insts[-1] if hdr_blk.insts else None
+                if (
+                    last_h is not None
+                    and last_h.op == "jg"
+                    and len(last_h.ops) == 2
+                    and isinstance(last_h.ops[0], tuple)
+                    and last_h.ops[0][0] == "var"
+                    and 1 <= last_h.ops[0][1] <= 15
+                    and hdr_blk.true_target == exit_blk
+                ):
+                    lv = last_h.ops[0][1]
+                    has_inc_lv = any(
+                        zi.op == "inc" and zi.ops and zi.ops[0] == lv
+                        for ln_pc in loop_nodes
+                        for zi in blocks[ln_pc].insts
+                    )
+                    if has_inc_lv:
+                        a_init = local_exprs.get(lv, "1")
+                        b_end = str(last_h.ops[1]) if isinstance(last_h.ops[1], int) else (_res_val(last_h.ops[1], []) or str(last_h.ops[1]))
+                        loop_counter[0] += 1
+                        v_nm = f"n_{loop_counter[0]}"
+                        bound_local = lv
+                        local_exprs[lv] = v_nm
+                        active_loop_locals.add(lv)
+                        counted_hdr = f"repeat with {v_nm} running from {a_init} to {b_end}:"
+                elif (
+                    last_h is not None
+                    and last_h.op == "jz"
+                    and last_h.ops
+                    and isinstance(last_h.ops[0], tuple)
+                    and last_h.ops[0][0] == "var"
+                    and 1 <= last_h.ops[0][1] <= 15
+                    and hdr_blk.true_target == exit_blk
+                ):
+                    lv = last_h.ops[0][1]
+                    if local_exprs.get(lv, "").startswith("__ITER__:"):
+                        iter_desc = local_exprs[lv].split(":", 1)[1]
+                        bound_local = lv
+                        local_exprs[lv] = "item"
+                        active_loop_locals.add(lv)
+                        iter_hdr = f"repeat with item running through {iter_desc}:"
+
+                hdr_stmts, hdr_cond, _ = _lift_block_insts(hdr_blk, carry_stack)
+                carry_stack = []
                 body_lines = list(hdr_stmts)
                 if body_entry is not None:
                     body_lines.extend(_lift_region(body_entry, curr, depth + 1))
-                # Determine loop header syntax
+
+                if bound_local is not None:
+                    active_loop_locals.discard(bound_local)
+                    local_exprs.pop(bound_local, None)
+
                 has_tree_iter = any(
                     zi.op in ("get_child", "get_sibling")
                     for ln_pc in loop_nodes
                     for zi in blocks[ln_pc].insts
                 )
                 if body_lines:
-                    if has_tree_iter:
+                    if counted_hdr:
+                        lines.append(counted_hdr)
+                        for bl in body_lines:
+                            lines.append("\t" + bl)
+                    elif iter_hdr:
+                        lines.append(iter_hdr)
+                        for bl in body_lines:
+                            lines.append("\t" + bl)
+                    elif has_tree_iter:
                         lines.append("repeat with item running through things:")
                         for bl in body_lines:
                             lines.append("\t" + bl)
                     elif hdr_cond and not hdr_cond.startswith("__LOOP_"):
-                        # If true_target exits loop, loop runs while NOT hdr_cond
                         loop_c = _negate_simple(hdr_cond) if hdr_blk.true_target == exit_blk else hdr_cond
                         loop_c = _negate_simple(loop_c[5:-1]) if (loop_c.startswith("not (") and loop_c.endswith(")")) else loop_c
                         if re.match(r"^(?:the\s+)?(?:item|noun)\s+is\s+not\s+0$", loop_c, re.IGNORECASE):
@@ -1674,7 +2121,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 break
         return lines
 
-    raw_lines = _lift_region(start_pc, None)
+    raw_lines = collapse_say_one_of(_lift_region(start_pc, None))
+    raw_lines = [
+        re.sub(
+            r"^(\t*(?:if|while)\s+)(.+):$",
+            lambda m: m.group(1) + _rewrite_random_chance(m.group(2)) + ":",
+            ln,
+        )
+        for ln in raw_lines
+    ]
     # Clean & merge consecutive same-indent say statements / trailing paragraph breaks
     cleaned: List[str] = []
     for ln in raw_lines:
@@ -1685,7 +2140,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             lead = ln[:len(ln) - len(ln.lstrip())]
             kw = "if " if ln.lstrip().startswith("if ") else "while "
             inner = ln.lstrip()[len(kw) + 5 : -2]
-            ln = f"{lead}{kw}{_negate_simple(inner)}:"
+            ln = f"{lead}{kw}{_rewrite_random_chance(_negate_simple(inner))}:"
         m_cur = re.match(r'^(\t*)say "(.*)"$', ln)
         m_prv = re.match(r'^(\t*)say "(.*)"$', cleaned[-1]) if cleaned else None
         if m_cur and m_prv and m_cur.group(1) == m_prv.group(1):

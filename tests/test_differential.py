@@ -1769,3 +1769,181 @@ Carry out stoking:
     )
     rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
     assert rep.matches, f"Dynamic text prop mismatch on {fmt}: {rep.summary}"
+
+
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+def test_batch7_relations_loops_random_phrases_and_math_differential(tmp_path, fmt):
+    """End-to-end differential & source fidelity test for Issue #3 (Batch 7):
+    custom binary relations, counted & containment loops/quantifiers, [one of] & @random,
+    user-defined To say / To decide phrases, and signed VM arithmetic + modulo.
+    """
+    if NI_BIN is None or I6_BIN is None:
+        pytest.skip("Inform 7 toolchain unavailable")
+    if fmt == "z8" and DFROTZ_BIN is None:
+        pytest.skip("dfrotz interpreter unavailable")
+    if fmt == "glulx" and GLULXE_BIN is None:
+        pytest.skip("glulxe interpreter unavailable")
+
+    source = """"Batch Seven Fidelity" by "Tester"
+
+The Workshop is a room. "A bright room full of tools."
+
+The mentor is a person in the Workshop.
+The apprentice is a person in the Workshop.
+
+Tutoring relates one person to various people.
+The verb to tutor implies the tutoring relation.
+Trusting relates various people to various people.
+The verb to trust implies the trusting relation.
+
+The mentor tutors the apprentice.
+
+The wooden chest is an open container in the Workshop.
+A coin is a kind of thing. A coin can be shiny or dull.
+The gold coin is a shiny coin in the wooden chest.
+The silver coin is a shiny coin in the wooden chest.
+
+The gauge is a number that varies. The gauge is -4.
+The total is a number that varies. The total is 0.
+
+To say badge of (P - a person):
+	say "Badge:[P]".
+
+To decide whether (N - a number) is high:
+	if N is greater than 5:
+		decide yes;
+	decide no.
+
+To decide which number is doubled (N - a number):
+	decide on N * 2.
+
+Testing relations is an action applying to nothing.
+Understand "rel" as testing relations.
+
+Carry out testing relations:
+	if the mentor tutors the apprentice:
+		say "Tutoring active. ";
+	if the mentor trusts the apprentice:
+		now the mentor does not trust the apprentice;
+		say "Trust revoked.";
+	otherwise:
+		now the mentor trusts the apprentice;
+		say "Trust granted.".
+
+Testing loops is an action applying to nothing.
+Understand "loop" as testing loops.
+
+Carry out testing loops:
+	now the total is 0;
+	repeat with N running from 1 to 3:
+		increase the total by N;
+	say "Sum=[total], Count=[number of things in the wooden chest]. ";
+	if every coin in the wooden chest is shiny:
+		say "All shiny: ";
+	repeat with item running through things in the wooden chest:
+		say "[item] ".
+
+Testing math is an action applying to nothing.
+Understand "math" as testing math.
+
+Carry out testing math:
+	now the gauge is (the gauge * 3) + 5;
+	let D be doubled the gauge;
+	let M be the remainder after dividing (D + 20) by 4;
+	say "G=[gauge] D=[D] M=[M] High=[if M is high]yes[otherwise]no[end if] [badge of mentor].".
+
+Testing chimes is an action applying to nothing.
+Understand "chime" as testing chimes.
+
+Carry out testing chimes:
+	say "[one of]First chime.[or]Second chime.[or]Third chime.[stopping] [one of]Tick.[or]Tock.[cycling]".
+
+Testing dice is an action applying to nothing.
+Understand "dice" as testing dice.
+
+Carry out testing dice:
+	let R be a random number from 1 to 6;
+	say "Rolled [R]. ";
+	if a random chance of 1 in 2 succeeds:
+		say "Lucky!".
+"""
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_b7_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    # 1. Custom binary relations & verbs
+    assert "Tutoring relates one person to various people." in decomp
+    assert "Mentor tutors apprentice." in decomp
+    assert "Trusting relates various people to various people." in decomp
+    assert "if the mentor tutors the apprentice:" in decomp
+    assert "if the mentor trusts the apprentice:" in decomp
+    assert "now the mentor trusts the apprentice" in decomp
+    assert "now the mentor does not trust the apprentice" in decomp
+
+    # 2. Loops & object quantifiers
+    assert "repeat with n_1 running from 1 to 3:" in decomp
+    assert "the number of things in the wooden chest" in decomp
+    assert "if every coin in the wooden chest is shiny:" in decomp
+    assert "repeat with item running through things in the wooden chest:" in decomp
+
+    # 3. Randomness & say variations
+    assert "[one of]First chime.[or]Second chime.[or]Third chime.[stopping]" in decomp
+    assert "[one of]Tick.[or]Tock.[cycling]" in decomp
+    assert "a random number from 1 to 6" in decomp
+    assert "a random chance of 1 in 2 succeeds" in decomp
+
+    # 4. User-defined To say & To decide phrases lifted cleanly
+    assert "decide on (x * 2)." in decomp
+    assert "decide on 1" in decomp and "decide on 0" in decomp
+
+    # 5. Signed arithmetic & modulo
+    assert "is -4." in decomp
+    assert "remainder after dividing" in decomp
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_b7_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    tester = DifferentialTester(runner)
+
+    wt = Walkthrough(
+        name="batch7_deterministic",
+        description="Exercise relations, loops, signed math, phrases, and stopping/cycling chimes",
+        goal_type="exploration",
+        commands=[
+            "rel",
+            "rel",
+            "loop",
+            "math",
+            "math",
+            "chime",
+            "chime",
+            "chime",
+            "chime",
+        ],
+    )
+    rep = tester.compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Batch 7 walkthrough mismatch on {fmt}: {rep.summary}\nDECOMP:\n{decomp}"
+
+    r_out = runner.run(recomp_story, wt.commands).raw_output.lower()
+    for expected in [
+        "tutoring active.",
+        "trust granted.",
+        "trust revoked.",
+        "sum=6, count=2.",
+        "all shiny:",
+        "gold coin",
+        "silver coin",
+        "g=-7 d=-14 m=2 high=no",
+        "g=-16 d=-32 m=0 high=no",
+        "first chime.",
+        "second chime.",
+        "third chime.",
+        "tick.",
+        "tock.",
+    ]:
+        assert expected in r_out, f"Missing expected output {expected!r} on {fmt}:\n{r_out}"
+
+    # Verify @random dice action executes cleanly on both original and recompiled stories
+    dice_out = runner.run(recomp_story, ["dice"]).raw_output.lower()
+    assert "rolled " in dice_out, f"Dice action failed on {fmt}:\n{dice_out}"

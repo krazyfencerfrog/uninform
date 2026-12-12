@@ -2011,7 +2011,10 @@ class StoryAnalyzer:
                                     rhs_name = self.objects_by_addr[rhs_id].short_name or self.objects_by_addr[rhs_id].hardware_name
                                     lhs_name = o.short_name or o.hardware_name
                                     if lhs_name and rhs_name and rhs_name.lower() != "blank":
-                                        edges.append((lhs_name, rhs_name))
+                                        if re.search(r"\brelates\s+one\b.+?\bto\s+various\b", decl_str, re.I):
+                                            edges.append((rhs_name, lhs_name))
+                                        else:
+                                            edges.append((lhs_name, rhs_name))
                     elif data_addr >= 256 and data_addr + 14 < len(raw_b):
                         ik_prop = struct.unpack(">H", raw_b[data_addr:data_addr+2])[0]
                         ik2_prop = struct.unpack(">H", raw_b[data_addr+2:data_addr+4])[0]
@@ -2040,6 +2043,59 @@ class StoryAnalyzer:
                         model.custom_relations.append((rel_name, decl_str, edges))
                 rel_idx += 1
                 r_pos += 22
+
+        elif not is_zcode and self.story.raw_data and self.story.raw_data.startswith(b"Glul"):
+            raw_b = self.story.raw_data
+            rel_sig_g = struct.pack(">IIIII", 0x060D0000, 0x1E, 0x7FFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+            r_pos = self.story.ramstart
+            rel_idx = 0
+            while True:
+                r_pos = raw_b.find(rel_sig_g, r_pos)
+                if r_pos == -1 or r_pos + 44 > len(raw_b):
+                    break
+                if rel_idx >= 17:
+                    name_p, _perms, data_addr, _kd, _handler, decl_p = struct.unpack(">IIIIII", raw_b[r_pos+20:r_pos+44])
+                    rel_name = self.story.all_strings.get(name_p, "")
+                    decl_str = self.story.all_strings.get(decl_p, "")
+                    edges_g: List[Tuple[str, str]] = []
+                    if 0 < data_addr < 0x1000:
+                        for o in self.story.objects:
+                            if data_addr in o.properties and o.properties[data_addr].words:
+                                rhs_id = o.properties[data_addr].words[0]
+                                if rhs_id in self.objects_by_addr:
+                                    rhs_name = self.objects_by_addr[rhs_id].short_name or self.objects_by_addr[rhs_id].hardware_name
+                                    lhs_name = o.short_name or o.hardware_name
+                                    if lhs_name and rhs_name and rhs_name.lower() != "blank":
+                                        if re.search(r"\brelates\s+one\b.+?\bto\s+various\b", decl_str, re.I):
+                                            edges_g.append((rhs_name, lhs_name))
+                                        else:
+                                            edges_g.append((lhs_name, rhs_name))
+                    elif self.story.ramstart <= data_addr < len(raw_b) - 32:
+                        ik_prop, ik2_prop, dom1, dom2 = struct.unpack(">IIII", raw_b[data_addr:data_addr+16])
+                        if 0 < dom1 <= 512 and 0 < dom2 <= 512:
+                            idx1_to_obj = {}
+                            idx2_to_obj = {}
+                            for o in self.story.objects:
+                                if ik_prop in o.properties and o.properties[ik_prop].words:
+                                    idx1_to_obj[o.properties[ik_prop].words[0]] = o.short_name or o.hardware_name
+                                if ik2_prop in o.properties and o.properties[ik2_prop].words:
+                                    idx2_to_obj[o.properties[ik2_prop].words[0]] = o.short_name or o.hardware_name
+                            is_sym = "each other" in decl_str.lower()
+                            for i1 in range(dom1):
+                                for i2 in range((i1 + 1) if is_sym else 0, dom2):
+                                    bit_num = i1 * dom2 + i2
+                                    w_off = data_addr + 32 + (bit_num // 32) * 4
+                                    if w_off + 4 <= len(raw_b):
+                                        w_val = struct.unpack(">I", raw_b[w_off:w_off+4])[0]
+                                        if w_val & (1 << (bit_num % 32)):
+                                            if i1 in idx1_to_obj and i2 in idx2_to_obj:
+                                                l_n = "the player" if idx1_to_obj[i1] == "yourself" else idx1_to_obj[i1]
+                                                r_n = "the player" if idx2_to_obj[i2] == "yourself" else idx2_to_obj[i2]
+                                                edges_g.append((l_n, r_n))
+                    if decl_str:
+                        model.custom_relations.append((rel_name, decl_str, edges_g))
+                rel_idx += 1
+                r_pos += 44
 
         # Sync upgraded Z-code room/door/thing names onto story.objects before rule lifting
         if is_zcode and (room_rename_map or obj_rename_map):
@@ -2598,6 +2654,8 @@ class StoryAnalyzer:
             def _scan_lines(lines_to_scan: List[str]) -> None:
                 for ln in lines_to_scan:
                     no_q_ln = re.sub(r'"[^"]*"', '""', ln)
+                    interp_ln = " ".join(re.findall(r"\[[^\]]+\]", ln))
+                    fn_scan_ln = no_q_ln + " " + interp_ln
                     for m_e in re.finditer(r"\bevent_([0-9a-f]+)\s+triggers\s+in\b", no_q_ln):
                         ref_events.add(int(m_e.group(1), 16))
                     for m_p in re.finditer(r"\bphrase_([0-9a-f]+)\b", no_q_ln):
@@ -2609,7 +2667,7 @@ class StoryAnalyzer:
                         else:
                             arity = 0
                         ref_phrases.add((p_hex, arity))
-                    for m_f in re.finditer(r"\bfn_([0-9a-f]+)\b", no_q_ln):
+                    for m_f in re.finditer(r"\bfn_([0-9a-f]+)\b", fn_scan_ln):
                         fid = int(m_f.group(1), 16)
                         ref_fns.add(fid)
                         if fid not in ref_fn_types:
@@ -2709,7 +2767,32 @@ class StoryAnalyzer:
             for f_packed in sorted(ref_fns):
                 f_head, f_body = _fn_decl(f_packed)
                 if f_head not in existing_headings:
-                    model.rules.append(Rule(heading=f_head, multiline_body=[f_body]))
+                    f_lines: List[str] = []
+                    f_addr = f_packed * lifter.scale
+                    if lifter.parser.high_mem <= f_addr < len(lifter.data) - 4:
+                        try:
+                            cand_f = lift_routine_via_cfg(lifter, f_head, f_addr + 1, min(f_addr + 320, len(lifter.data)))
+                            is_kit_f = bool(
+                                cand_f and any(
+                                    "*** Fatal programming error" in ln or "[stopped:" in ln
+                                    for ln in cand_f
+                                )
+                            )
+                            has_decide = bool(cand_f and any("decide on " in ln or "decide yes" in ln or "decide no" in ln for ln in cand_f))
+                            has_bad_f = bool(cand_f and any("__" in ln or "local_" in ln or "('var'" in ln or "(\"var\"" in ln for ln in cand_f))
+                            if cand_f and len(cand_f) <= 35 and has_decide and not is_kit_f and not has_bad_f:
+                                f_lines = cand_f
+                        except Exception:
+                            pass
+                    if f_lines:
+                        out_f = [
+                            lf if lf.rstrip().endswith((":", ";", ".")) else (f"{lf}." if idx_f == len(f_lines) - 1 else f"{lf};")
+                            for idx_f, lf in enumerate(f_lines)
+                        ]
+                        _scan_lines(out_f)
+                    else:
+                        out_f = [f_body]
+                    model.rules.append(Rule(heading=f_head, multiline_body=out_f))
                     existing_headings.add(f_head)
 
             # 3. Emit named rule declarations for every referenced rule_<hex>
@@ -2903,6 +2986,79 @@ class StoryAnalyzer:
                     vt_g, vi_g = gv_info_g.get(gv_name, ("number that varies", "0"))
                     model.variables.append((gv_name, vt_g, vi_g))
                     existing_vars_g.add(gv_name)
+
+            # Lift referenced Glulx phrase_<hex> and fn_<hex> user helper routines
+            from uninform.glulx_cfg import lift_glulx_routine_via_cfg
+            existing_headings_g = {r.heading for r in model.rules}
+            ref_phrases_g: set[tuple[int, int]] = set()
+            ref_fns_g: set[int] = set()
+
+            def _scan_glx_lines(lines_g: List[str]) -> None:
+                for ln in lines_g:
+                    no_q = re.sub(r'"[^"]*"', '""', ln)
+                    interp = " ".join(re.findall(r"\[[^\]]+\]", ln))
+                    for m_p in re.finditer(r"\bphrase_([0-9a-f]+)\b", no_q):
+                        p_addr = int(m_p.group(1), 16)
+                        m_w = re.search(rf"\bphrase_{m_p.group(1)}\s+with\s+([^;.:]+)", no_q)
+                        arity = len([x for x in re.split(r"\s+and\s+|,", m_w.group(1)) if x.strip()]) if m_w else 0
+                        ref_phrases_g.add((p_addr, arity))
+                    for m_f in re.finditer(r"\bfn_([0-9a-f]+)\b", no_q + " " + interp):
+                        ref_fns_g.add(int(m_f.group(1), 16))
+
+            for r in model.rules:
+                _scan_glx_lines(list(r.code_actions or []) + list(r.multiline_body or []))
+
+            for p_addr, arity in sorted(ref_phrases_g):
+                if arity == 0:
+                    p_head = f"To run phrase_{p_addr:x}"
+                else:
+                    args_decl = " and ".join(f"(a{k} - a value)" for k in range(1, arity + 1))
+                    p_head = f"To run phrase_{p_addr:x} with {args_decl}"
+                if p_head in existing_headings_g:
+                    continue
+                p_lines_g: List[str] = []
+                if 0x100 <= p_addr < glx_lifter.ramstart:
+                    try:
+                        sub_i = glx_lifter.disassemble_routine(p_addr, max_instructions=80, strict_return=False)
+                        cand_g = lift_glulx_routine_via_cfg(glx_lifter, p_head, sub_i)
+                        if cand_g and len(cand_g) <= 35 and not any("ram_" in ln or "local_" in ln or "__" in ln for ln in cand_g):
+                            p_lines_g = cand_g
+                    except Exception:
+                        pass
+                if p_lines_g:
+                    out_pg = [
+                        lp if lp.rstrip().endswith((":", ";", ".")) else (f"{lp}." if idx_p == len(p_lines_g) - 1 else f"{lp};")
+                        for idx_p, lp in enumerate(p_lines_g)
+                    ]
+                    _scan_glx_lines(out_pg)
+                else:
+                    out_pg = ["do nothing."]
+                model.rules.append(Rule(heading=p_head, multiline_body=out_pg))
+                existing_headings_g.add(p_head)
+
+            for f_addr in sorted(ref_fns_g):
+                f_head = f"To decide which number is result of fn_{f_addr:x} for (x - a value)"
+                if f_head in existing_headings_g:
+                    continue
+                f_lines_g: List[str] = []
+                if 0x100 <= f_addr < glx_lifter.ramstart:
+                    try:
+                        sub_i = glx_lifter.disassemble_routine(f_addr, max_instructions=80, strict_return=False)
+                        cand_fg = lift_glulx_routine_via_cfg(glx_lifter, f_head, sub_i)
+                        has_dec = bool(cand_fg and any("decide on " in ln for ln in cand_fg))
+                        if cand_fg and len(cand_fg) <= 35 and has_dec and not any("ram_" in ln or "local_" in ln or "__" in ln for ln in cand_fg):
+                            f_lines_g = cand_fg
+                    except Exception:
+                        pass
+                if f_lines_g:
+                    out_fg = [
+                        lf if lf.rstrip().endswith((":", ";", ".")) else (f"{lf}." if idx_f == len(f_lines_g) - 1 else f"{lf};")
+                        for idx_f, lf in enumerate(f_lines_g)
+                    ]
+                else:
+                    out_fg = ["decide on 0."]
+                model.rules.append(Rule(heading=f_head, multiline_body=out_fg))
+                existing_headings_g.add(f_head)
 
         return model
 

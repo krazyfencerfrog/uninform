@@ -233,6 +233,240 @@ def _classify_containment_helper(lifter: Any, fn_addr: int) -> Optional[str]:
     return res
 
 
+def _classify_rguard_glulx(lifter: Any, fn_addr: int) -> Optional[Tuple[str, str, str]]:
+    """Classify Inform 7 RGuard_f0_* / RGuard_T_* / RGuard_MT_* / RGuard_MF_* routines in Glulx."""
+    cache = getattr(lifter, "_rguard_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._rguard_cache = cache
+    if fn_addr in cache:
+        return cache[fn_addr]
+    ram_s = getattr(lifter, "ramstart", 0)
+    rel_props = getattr(lifter, "rel_prop_to_verb", {})
+    rel_recs = getattr(lifter, "rel_rec_to_verb", {})
+    res: Optional[Tuple[str, str, str]] = None
+    if (rel_props or rel_recs) and 0x100 <= fn_addr < ram_s and hasattr(lifter, "disassemble_routine"):
+        sub = lifter.disassemble_routine(fn_addr, max_instructions=25, strict_return=False)
+        of_cls = getattr(lifter, "of_class_addr", None)
+        has_of_class = any(si.name == "callfii" and si.operands and si.operands[0].kind == "const" and si.operands[0].val == of_cls for si in sub)
+        if has_of_class:
+            # 1. RGuard_f0_*: reads relation storage property ID
+            for si in sub:
+                if si.name == "callfii" and len(si.operands) >= 3 and si.operands[2].kind == "const" and si.operands[2].val in rel_props:
+                    vi, v3 = rel_props[si.operands[2].val]
+                    res = ("follow", vi, v3)
+                    break
+            # 2. RGuard_T_* / RGuard_MT_* / RGuard_MF_*: passes Rel_Record addr to Relation_*VtoV
+            if res is None:
+                found_rec: Optional[Tuple[str, str]] = None
+                has_rtp = False
+                inner_call: Optional[int] = None
+                for si in sub:
+                    if si.name == "copy" and len(si.operands) >= 2 and si.operands[0].kind == "const":
+                        if si.operands[0].val in rel_recs:
+                            found_rec = rel_recs[si.operands[0].val]
+                        elif si.operands[0].val == 62:
+                            has_rtp = True
+                    elif si.name == "call" and len(si.operands) >= 3 and si.operands[0].kind == "const" and si.operands[1].kind == "const" and si.operands[1].val == 4:
+                        if inner_call is None:
+                            inner_call = si.operands[0].val
+                if found_rec is not None:
+                    vi, v3 = found_rec
+                    if not has_rtp:
+                        res = ("test", vi, v3)
+                    elif inner_call is not None:
+                        inner_sub = lifter.disassemble_routine(inner_call, max_instructions=60, strict_return=False)
+                        has_bitor = any(ik.name == "bitor" for ik in inner_sub)
+                        res = ("assert", vi, v3) if has_bitor else ("deassert", vi, v3)
+    cache[fn_addr] = res
+    return res
+
+
+def _classify_prop_helper_glulx(lifter: Any, fn_addr: int) -> Optional[Tuple[str, str]]:
+    """Detect Inform 7 Prop_* containment count / universal quantifier / iterator routines in Glulx."""
+    cache = getattr(lifter, "_prop_helper_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._prop_helper_cache = cache
+    if fn_addr in cache:
+        return cache[fn_addr]
+    ram_s = getattr(lifter, "ramstart", 0)
+    res: Optional[Tuple[str, str]] = None
+    if 0x100 <= fn_addr < ram_s and hasattr(lifter, "disassemble_routine"):
+        sub = lifter.disassemble_routine(fn_addr, max_instructions=45, strict_return=False)
+        objs_by_addr = getattr(lifter.story, "objects_by_addr", {})
+        one_arg: Dict[int, int] = {}
+        container_obj: Optional[str] = None
+        for si in sub:
+            if si.name == "callfi" and len(si.operands) >= 3 and si.operands[0].kind == "const" and si.operands[1].kind == "const":
+                one_arg[si.operands[0].val] = si.operands[1].val
+            elif si.name == "callfii" and len(si.operands) >= 4 and si.operands[0].kind == "const" and si.operands[1].kind == "const":
+                if si.operands[0].val in one_arg and one_arg[si.operands[0].val] == si.operands[1].val:
+                    c_addr = si.operands[1].val
+                    if c_addr in objs_by_addr:
+                        sn = (objs_by_addr[c_addr].short_name or "").strip()
+                        if sn:
+                            container_obj = f"the {sn.lower()}" if not sn.lower().startswith(("the ", "a ", "an ")) else sn.lower()
+                            break
+        if container_obj:
+            from uninform.model import canonical_kind_name
+            from uninform.zcode_cfg import _pluralize_kind
+            kind_name = "thing"
+            of_cls = getattr(lifter, "of_class_addr", None)
+            adj_name: Optional[str] = None
+            attr_helpers = getattr(lifter, "test_attr_helpers", {})
+            inc_count = 0
+            ret_const_1 = False
+            ret_const_0 = False
+            ret_loc0 = False
+            ret_other_loc = False
+            for si in sub:
+                if si.name == "callfii" and len(si.operands) >= 3 and si.operands[0].kind == "const" and si.operands[0].val == of_cls and si.operands[2].kind == "const":
+                    cls_obj = objs_by_addr.get(si.operands[2].val)
+                    if cls_obj and cls_obj.short_name:
+                        raw_k = re.sub(r"^K\d+_", "", cls_obj.short_name)
+                        kind_name = canonical_kind_name(raw_k, getattr(lifter.model, "custom_kinds", ()) if getattr(lifter, "model", None) else ())
+                elif si.name == "callfi" and len(si.operands) >= 2 and si.operands[0].kind == "const" and si.operands[0].val in attr_helpers:
+                    aid = attr_helpers[si.operands[0].val]
+                    an = getattr(lifter, "attr_id_to_name", {}).get(aid, "")
+                    if an:
+                        adj_name = an
+                elif si.name == "add" and len(si.operands) >= 3 and si.operands[0].kind == "local" and si.operands[1].kind == "const" and si.operands[1].val == 1 and si.operands[2].kind == "local" and si.operands[2].val == si.operands[0].val:
+                    inc_count += 1
+                elif si.name == "return" and si.operands:
+                    rop = si.operands[0]
+                    if rop.kind == "const" and rop.val == 1:
+                        ret_const_1 = True
+                    elif rop.kind == "const" and rop.val == 0:
+                        ret_const_0 = True
+                    elif rop.kind == "local" and rop.val == 0:
+                        ret_loc0 = True
+                    elif rop.kind == "local" and rop.val > 0:
+                        ret_other_loc = True
+            if ret_loc0 and ret_const_0 and inc_count == 0:
+                res = ("iter", f"{_pluralize_kind(kind_name)} in {container_obj}")
+            elif inc_count == 1 and ret_other_loc and not ret_const_1:
+                res = ("count", f"the number of {_pluralize_kind(kind_name)} in {container_obj}")
+            elif inc_count >= 2 and ret_const_1 and ret_const_0 and adj_name:
+                res = ("every", f"every {kind_name} in {container_obj} is {adj_name}")
+    cache[fn_addr] = res
+    return res
+
+
+def _is_integer_remainder_glulx(lifter: Any, fn_addr: int) -> bool:
+    """Detect Inform 7 IntegerRemainder(A, B) helper in Glulx."""
+    cache = getattr(lifter, "_int_rem_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._int_rem_cache = cache
+    if fn_addr in cache:
+        return cache[fn_addr]
+    ram_s = getattr(lifter, "ramstart", 0)
+    res = False
+    if 0x100 <= fn_addr < ram_s and hasattr(lifter, "disassemble_routine"):
+        sub = lifter.disassemble_routine(fn_addr, max_instructions=15, strict_return=False)
+        has_mod = any(
+            si.name == "mod" and not (len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 1440)
+            for si in sub
+        )
+        has_str = any(si.name in ("streamstr", "streamchar") for si in sub)
+        res = has_mod and not has_str and len(sub) <= 12
+    cache[fn_addr] = res
+    return res
+
+
+def _is_glulx_user_phrase(lifter: Any, fn_addr: int) -> bool:
+    """Return True if fn_addr looks like a user-defined To say / To phrase rather than kit/debug boilerplate."""
+    cache = getattr(lifter, "_user_phrase_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._user_phrase_cache = cache
+    if fn_addr in cache:
+        return cache[fn_addr]
+    ram_s = getattr(lifter, "ramstart", 0)
+    res = False
+    if 0x100 <= fn_addr < ram_s and hasattr(lifter, "disassemble_routine"):
+        sub = lifter.disassemble_routine(fn_addr, max_instructions=25, strict_return=False)
+        if sub:
+            strs = [
+                getattr(lifter.story, "all_strings", {}).get(si.operands[0].val, "")
+                for si in sub
+                if si.name == "streamstr" and si.operands and si.operands[0].kind == "const"
+            ]
+            is_debug_or_rtp = any(
+                s.startswith(("[Rule ", "*** Run-time problem", "*** Fatal"))
+                for s in strs
+            )
+            has_visible_effect = any(
+                si.name in ("streamstr", "streamnum", "streamchar", "astore")
+                for si in sub
+            )
+            res = has_visible_effect and not is_debug_or_rtp
+    cache[fn_addr] = res
+    return res
+
+
+def _is_random_range_glulx(lifter: Any, fn_addr: int, _depth: int = 0) -> bool:
+    """Detect Inform 7 GenerateRandomNumber(A, B) / R_DecimalNumber(A, B) in Glulx."""
+    cache = getattr(lifter, "_rand_range_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._rand_range_cache = cache
+    if fn_addr in cache:
+        return cache[fn_addr]
+    ram_s = getattr(lifter, "ramstart", 0)
+    res = False
+    if _depth <= 2 and 0x100 <= fn_addr < ram_s and hasattr(lifter, "disassemble_routine"):
+        sub = lifter.disassemble_routine(fn_addr, max_instructions=22, strict_return=False)
+        has_rand = any(si.name == "random" for si in sub)
+        has_str = any(si.name in ("streamstr", "streamchar") for si in sub)
+        if has_rand and not has_str:
+            res = True
+        elif not has_str and len(sub) <= 8:
+            sub_calls = [
+                si.operands[0].val for si in sub
+                if si.name in ("callf", "callfi", "callfii", "callfiii")
+                and si.operands and si.operands[0].kind == "const" and si.operands[0].val != fn_addr
+            ]
+            if len(sub_calls) == 1:
+                res = _is_random_range_glulx(lifter, sub_calls[0], _depth + 1)
+    cache[fn_addr] = res
+    return res
+
+
+def _classify_soo_glulx(lifter: Any, fn_addr: int) -> Optional[str]:
+    """Classify Inform 7 I7_SOO_* say-one-of helper routines in Glulx."""
+    cache = getattr(lifter, "_soo_cache", None)
+    if cache is None:
+        cache = {}
+        lifter._soo_cache = cache
+    if fn_addr in cache:
+        return cache[fn_addr]
+    ram_s = getattr(lifter, "ramstart", 0)
+    res: Optional[str] = None
+    if 0x100 <= fn_addr < ram_s and hasattr(lifter, "disassemble_routine"):
+        sub = lifter.disassemble_routine(fn_addr, max_instructions=35, strict_return=False)
+        ops = [si.name for si in sub]
+        if any(si.name in ("streamstr", "streamchar") for si in sub):
+            res = None
+        elif len(sub) <= 8 and "add" in ops and ("jle" in ops or "jgt" in ops) and "random" not in ops:
+            if any(si.name == "copy" and len(si.operands) >= 2 and si.operands[0].kind == "const" and si.operands[0].val == 1 and si.operands[1].kind == "local" and si.operands[1].val == 0 for si in sub):
+                res = "cycling"
+            elif any(si.name == "copy" and len(si.operands) >= 2 and si.operands[0].kind == "local" and si.operands[0].val == 4 and si.operands[1].kind == "local" and si.operands[1].val == 0 for si in sub):
+                res = "stopping"
+        elif any(any(o.kind == "const" and o.val == 31973 for o in si.operands) for si in sub):
+            res = "in random order"
+        elif "random" in ops and len(sub) <= 20 and not any(o in ("add", "sub") for o in ops):
+            has_back = any(
+                si.name in ("jeq", "jne", "jlt", "jgt", "jle", "jge", "jz", "jnz", "jump")
+                and si.operands and si.operands[-1].kind == "const" and si.operands[-1].val < 0
+                for si in sub
+            )
+            res = "at random" if has_back else "purely at random"
+    cache[fn_addr] = res
+    return res
+
+
 def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any]) -> List[str]:
     """Lift a Glulx routine instruction sequence using basic-block CFG, post-dominators, and natural loops."""
     blocks, order = build_glulx_cfg(instructions)
@@ -246,8 +480,13 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
     temp_ram_exprs: Dict[int, str] = {}
     route_vars: Set[str] = set()
     route_counter = [0]
+    loop_counter = [0]
+    active_loop_locals: Set[int] = set()
     m_called_hdr = re.search(r"\(\s*called\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)\s*\)", heading, re.I)
     called_var_name = f"the {m_called_hdr.group(1).strip()}" if m_called_hdr else None
+    param_names: Dict[int, str] = {}
+    for idx_mp, m_p in enumerate(re.finditer(r"\(\s*([a-zA-Z0-9_\-]+)\s+-\s+a", heading)):
+        param_names[idx_mp * 4] = m_p.group(1).strip()
 
     def _res_obj(op: Any) -> Optional[str]:
         if isinstance(op, str):
@@ -289,6 +528,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
         if op.kind == "local":
             if op.val in local_exprs:
                 return local_exprs[op.val]
+            if op.val in param_names:
+                return param_names[op.val]
             return f"local_{op.val}"
         return str(op.val)
 
@@ -321,7 +562,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     val_loc = _fmt_op(src, sim_stack)
                     if dst.val == 0 and called_var_name and val_loc == "the noun":
                         val_loc = called_var_name
-                    local_exprs[dst.val] = val_loc
+                    if dst.val not in active_loop_locals:
+                        local_exprs[dst.val] = val_loc
                 elif dst.kind == "ram":
                     df_addr = getattr(lifter, "deadflag_addr", None)
                     if df_addr and dst.val == df_addr + 4:
@@ -400,6 +642,39 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                                     lifter.model.rules.append(Rule(heading=f"To say say_fn_{fn_a:x}", rule_type="To say", multiline_body=cleaned_g))
                                 stmts.append(f'say "[say_fn_{fn_a:x}]"')
                                 continue
+                rg_info = _classify_rguard_glulx(lifter, fn_a)
+                if rg_info:
+                    rg_kind, rg_vi, rg_v3 = rg_info
+                    if rg_kind == "follow" and args:
+                        a0 = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
+                        if a0:
+                            rf_s = f"__REL_FOLLOW__:{rg_v3}:{a0}"
+                            if dst_o.kind == "stack":
+                                sim_stack.append(rf_s)
+                            elif dst_o.kind == "local":
+                                local_exprs[dst_o.val] = rf_s
+                            elif dst_o.kind == "ram":
+                                temp_ram_exprs[dst_o.val] = rf_s
+                    elif rg_kind == "test" and len(args) >= 2:
+                        a0 = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
+                        a1 = _res_obj(args[1]) or _fmt_op(args[1], sim_stack)
+                        if a0 and a1:
+                            rt_s = f"__BOOL__:{a0} {rg_v3} {a1}"
+                            if dst_o.kind == "stack":
+                                sim_stack.append(rt_s)
+                            elif dst_o.kind == "local":
+                                local_exprs[dst_o.val] = rt_s
+                    elif rg_kind == "assert" and len(args) >= 2:
+                        a0 = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
+                        a1 = _res_obj(args[1]) or _fmt_op(args[1], sim_stack)
+                        if a0 and a1:
+                            stmts.append(f"now {a0} {rg_v3} {a1}")
+                    elif rg_kind == "deassert" and len(args) >= 2:
+                        a0 = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
+                        a1 = _res_obj(args[1]) or _fmt_op(args[1], sim_stack)
+                        if a0 and a1:
+                            stmts.append(f"now {a0} does not {rg_vi} {a1}")
+                    continue
                 if fn_a in getattr(lifter, "test_attr_helpers", {}) and args and dst_o.mode != 0:
                     o_n = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
                     aid = lifter.test_attr_helpers[fn_a]
@@ -625,7 +900,23 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         if k_v:
                             stmts.append(f'say "[{k_v}]"')
                     continue
-                if fn_a == getattr(lifter, "time_normalise_addr", None) and args:
+                def _is_time_norm_g(fa: int) -> bool:
+                    if fa == getattr(lifter, "time_normalise_addr", None):
+                        return True
+                    c_tn = getattr(lifter, "_time_norm_cache", None)
+                    if c_tn is None:
+                        c_tn = {}
+                        lifter._time_norm_cache = c_tn
+                    if fa in c_tn:
+                        return c_tn[fa]
+                    rs = getattr(lifter, "ramstart", 0)
+                    ok = False
+                    if 0x100 <= fa < rs and hasattr(lifter, "disassemble_routine"):
+                        sub_tn = lifter.disassemble_routine(fa, max_instructions=15, strict_return=False)
+                        ok = any(si.name == "mod" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 1440 for si in sub_tn)
+                    c_tn[fa] = ok
+                    return ok
+                if _is_time_norm_g(fn_a) and args:
                     t_norm = _fmt_op(args[0], sim_stack)
                     if t_norm and dst_o.kind == "stack":
                         sim_stack.append(t_norm)
@@ -647,6 +938,65 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         else:
                             stmts.append(f'say "{txt_v}"')
                     continue
+                p_info_g = _classify_prop_helper_glulx(lifter, fn_a)
+                if p_info_g:
+                    p_val = f"__ITER__:{p_info_g[1]}" if p_info_g[0] == "iter" else (f"__BOOL__:{p_info_g[1]}" if p_info_g[0] == "every" else p_info_g[1])
+                    if dst_o.kind == "stack":
+                        sim_stack.append(p_val)
+                    elif dst_o.kind == "local":
+                        if dst_o.val not in active_loop_locals:
+                            local_exprs[dst_o.val] = p_val
+                    elif dst_o.kind == "ram":
+                        temp_ram_exprs[dst_o.val] = p_val
+                    continue
+                if _is_integer_remainder_glulx(lifter, fn_a) and len(args) >= 2:
+                    a_r = _fmt_op(args[0], sim_stack)
+                    b_r = _fmt_op(args[1], sim_stack)
+                    rem_e = f"(remainder after dividing {a_r} by {b_r})"
+                    if dst_o.kind == "stack":
+                        sim_stack.append(rem_e)
+                    elif dst_o.kind == "local":
+                        local_exprs[dst_o.val] = rem_e
+                    elif dst_o.kind == "ram":
+                        temp_ram_exprs[dst_o.val] = rem_e
+                    continue
+                if _is_random_range_glulx(lifter, fn_a) and len(args) >= 2:
+                    a_r = _fmt_op(args[0], sim_stack)
+                    b_r = _fmt_op(args[1], sim_stack)
+                    rnd_e = f"(a random number from {a_r} to {b_r})"
+                    if dst_o.kind == "stack":
+                        sim_stack.append(rnd_e)
+                    elif dst_o.kind == "local":
+                        local_exprs[dst_o.val] = rnd_e
+                    elif dst_o.kind == "ram":
+                        temp_ram_exprs[dst_o.val] = rnd_e
+                    continue
+                soo_m = _classify_soo_glulx(lifter, fn_a)
+                if soo_m:
+                    stmts.append(f"__SOO_MODE__:{soo_m}")
+                    if dst_o.kind == "stack":
+                        sim_stack.append("0")
+                    continue
+                ram_s_fb = getattr(lifter, "ramstart", 0)
+                if 0x100 <= fn_a < ram_s_fb:
+                    if dst_o.mode == 0:
+                        if _is_glulx_user_phrase(lifter, fn_a):
+                            arg_strs = [_fmt_op(a, sim_stack) for a in args]
+                            if not any("__" in a_s or "ram_" in a_s for a_s in arg_strs):
+                                if arg_strs:
+                                    stmts.append(f"run phrase_{fn_a:x} with {' and '.join(arg_strs)}")
+                                else:
+                                    stmts.append(f"run phrase_{fn_a:x}")
+                    elif args and not (args[0].kind == "const" and args[0].val >= ram_s_fb):
+                        a0 = _fmt_op(args[0], sim_stack)
+                        if a0 and "__" not in a0 and "ram_" not in a0:
+                            fn_expr = f"(result of fn_{fn_a:x} for {a0})"
+                            if dst_o.kind == "stack":
+                                sim_stack.append(fn_expr)
+                            elif dst_o.kind == "local":
+                                local_exprs[dst_o.val] = fn_expr
+                            elif dst_o.kind == "ram":
+                                temp_ram_exprs[dst_o.val] = fn_expr
                 continue
 
             if nm == "aload" and len(inst.operands) >= 3:
@@ -706,20 +1056,19 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 dst = inst.operands[2]
                 v_lhs = _fmt_op(inst.operands[0], sim_stack)
                 v_rhs = str(inst.operands[1].val) if inst.operands[1].kind == "const" else (_fmt_op(inst.operands[1], sim_stack) or str(inst.operands[1].val))
-                if dst.kind == "stack" and nm in ("add", "sub") and inst.operands[1].kind == "const" and v_lhs in getattr(lifter, "table_to_var", {}).values():
-                    sim_stack.append(f"__MATH__:{nm}:{inst.operands[1].val}")
-                elif dst.kind == "stack":
+                if dst.kind == "stack":
                     if nm == "mod":
                         sim_stack.append(f"(remainder after dividing {v_lhs} by {v_rhs})")
                     else:
                         op_sym = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[nm]
                         sim_stack.append(f"({v_lhs} {op_sym} {v_rhs})")
                 elif dst.kind == "local":
-                    if nm == "mod":
-                        local_exprs[dst.val] = f"(remainder after dividing {v_lhs} by {v_rhs})"
-                    else:
-                        op_sym = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[nm]
-                        local_exprs[dst.val] = f"({v_lhs} {op_sym} {v_rhs})"
+                    if dst.val not in active_loop_locals:
+                        if nm == "mod":
+                            local_exprs[dst.val] = f"(remainder after dividing {v_lhs} by {v_rhs})"
+                        else:
+                            op_sym = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[nm]
+                            local_exprs[dst.val] = f"({v_lhs} {op_sym} {v_rhs})"
                 elif dst.kind == "ram" and dst.val == getattr(lifter, "score_ram_addr", None) and inst.operands[1].kind == "const" and nm in ("add", "sub"):
                     verb = "increase" if nm == "add" else "decrease"
                     stmts.append(f"{verb} the score by {inst.operands[1].val}")
@@ -852,12 +1201,29 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                                 break
                         if matched_containment:
                             continue
+                    if nm in ("jeq", "jne"):
+                        if rhs.startswith("__REL_FOLLOW__:"):
+                            _, v3s_rf, r_obj = rhs.split(":", 2)
+                            cond = f"{lhs} {v3s_rf} {r_obj}" if nm == "jeq" else f"not ({lhs} {v3s_rf} {r_obj})"
+                            continue
+                        if lhs.startswith("__REL_FOLLOW__:"):
+                            _, v3s_rf, r_obj = lhs.split(":", 2)
+                            cond = f"{rhs} {v3s_rf} {r_obj}" if nm == "jeq" else f"not ({rhs} {v3s_rf} {r_obj})"
+                            continue
                     if sym in ("<", ">"):
                         sym = "is less than" if sym == "<" else "is greater than"
                     from uninform.zcode_cfg import try_format_kov_comparison
                     cond = try_format_kov_comparison(lifter, lhs, sym, rhs) or f"{lhs} {sym} {rhs}"
             elif nm == "return" and inst.operands:
                 op_r = inst.operands[0]
+                h_low = heading.strip().lower()
+                if h_low.startswith("to decide "):
+                    rv = _fmt_op(op_r, sim_stack)
+                    if h_low.startswith("to decide whether"):
+                        stmts.append("decide yes" if rv == "1" else "decide no")
+                    else:
+                        stmts.append(f"decide on {rv}")
+                    continue
                 if (
                     op_r.kind == "const"
                     and op_r.val == 0
@@ -936,15 +1302,79 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 loop_nodes = natural_loops[curr]
                 visited.add(curr)
                 hblk = blocks[curr]
-                hstmts, hcond, _ = _lift_block(hblk, carry_stack)
-                carry_stack = []
                 exit_b = next((s for s in hblk.succs if s not in loop_nodes), None)
                 body_b = next((s for s in hblk.succs if s in loop_nodes and s != curr), None)
+                if exit_b is None:
+                    for ln_a in sorted(loop_nodes):
+                        ex = next((s for s in blocks[ln_a].succs if s not in loop_nodes), None)
+                        if ex is not None:
+                            exit_b = ex
+                            break
+
+                counted_hdr_g: Optional[str] = None
+                iter_hdr_g: Optional[str] = None
+                bound_loc_g: Optional[int] = None
+                last_hg = hblk.insts[-1] if hblk.insts else None
+                if (
+                    last_hg is not None
+                    and last_hg.name == "jgt"
+                    and len(last_hg.operands) >= 2
+                    and last_hg.operands[0].kind == "local"
+                    and hblk.true_target == exit_b
+                ):
+                    lv = last_hg.operands[0].val
+                    has_inc_lv = any(
+                        ik.name == "add"
+                        and len(ik.operands) >= 3
+                        and ik.operands[0].kind == "local"
+                        and ik.operands[0].val == lv
+                        and ik.operands[1].kind == "const"
+                        and ik.operands[1].val == 1
+                        and ik.operands[2].kind == "local"
+                        and ik.operands[2].val == lv
+                        for ln_a in loop_nodes
+                        for ik in blocks[ln_a].insts
+                    )
+                    if has_inc_lv:
+                        a_init = local_exprs.get(lv, "1")
+                        b_end = str(last_hg.operands[1].val) if last_hg.operands[1].kind == "const" else _fmt_op(last_hg.operands[1], [])
+                        loop_counter[0] += 1
+                        v_nm = f"n_{loop_counter[0]}"
+                        bound_loc_g = lv
+                        local_exprs[lv] = v_nm
+                        active_loop_locals.add(lv)
+                        counted_hdr_g = f"repeat with {v_nm} running from {a_init} to {b_end}:"
+                elif (
+                    last_hg is not None
+                    and last_hg.name == "jz"
+                    and last_hg.operands
+                    and last_hg.operands[0].kind == "local"
+                    and hblk.true_target == exit_b
+                ):
+                    lv = last_hg.operands[0].val
+                    if local_exprs.get(lv, "").startswith("__ITER__:"):
+                        iter_desc = local_exprs[lv].split(":", 1)[1]
+                        bound_loc_g = lv
+                        local_exprs[lv] = "item"
+                        active_loop_locals.add(lv)
+                        iter_hdr_g = f"repeat with item running through {iter_desc}:"
+
+                hstmts, hcond, _ = _lift_block(hblk, carry_stack)
+                carry_stack = []
                 blines = list(hstmts)
                 if body_b is not None:
                     blines.extend(_lift_region(body_b, curr, depth + 1))
+
+                if bound_loc_g is not None:
+                    active_loop_locals.discard(bound_loc_g)
+                    local_exprs.pop(bound_loc_g, None)
+
                 if blines:
-                    if hcond:
+                    if counted_hdr_g:
+                        out.append(counted_hdr_g)
+                    elif iter_hdr_g:
+                        out.append(iter_hdr_g)
+                    elif hcond:
                         lc = _negate(hcond) if hblk.true_target == exit_b else hcond
                         out.append(f"while {lc}:")
                     else:
@@ -1031,7 +1461,16 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 break
         return out
 
-    raw_out = _lift_region(entry, None)
+    from uninform.zcode_cfg import collapse_say_one_of, _rewrite_random_chance
+    raw_out = collapse_say_one_of(_lift_region(entry, None))
+    raw_out = [
+        re.sub(
+            r"^(\t*(?:if|while)\s+)(.+):$",
+            lambda m: m.group(1) + _rewrite_random_chance(m.group(2)) + ":",
+            ln,
+        )
+        for ln in raw_out
+    ]
     if any(ln != "say line break" and not ln.endswith("line break") for ln in raw_out):
         raw_out = [ln for ln in raw_out if ln.lstrip() != "say line break"]
     # Merge consecutive same-indent say chunks (so e.g. 'say "A="'; 'say "[gvar_10]"'; 'say "."' become one line)

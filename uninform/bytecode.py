@@ -222,8 +222,10 @@ GLULX_OPCODES = {
     0x103: ("mcopy", 3),
     0x104: ("malloc", 2),
     0x105: ("mfree", 1),
-    0x110: ("accelfunc", 2),
-    0x111: ("accelparam", 2),
+    0x110: ("random", 2),
+    0x111: ("setrandom", 1),
+    0x180: ("accelfunc", 2),
+    0x181: ("accelparam", 2),
     0x120: ("numfind", 6),
     0x121: ("stringfind", 6),
     0x130: ("glk", 3),
@@ -1046,8 +1048,10 @@ class GlulxLifter:
                         gv_slots_glx.setdefault(b_op.val, set()).add(s_op.val)
                         if ig.name == "aload" and d_op.kind == "stack" and idx_g + 1 < len(ins_g):
                             ni_g = ins_g[idx_g + 1]
-                            if ni_g.name in ("add", "sub"):
+                            if ni_g.name in ("add", "sub", "mul", "div", "mod"):
                                 if ni_g.name == "add" and len(ni_g.operands) >= 2 and ni_g.operands[1].kind == "const" and ni_g.operands[1].val == 1200:
+                                    time_slots_g.add(s_op.val)
+                                elif ni_g.name == "mod" and len(ni_g.operands) >= 2 and ni_g.operands[1].kind == "const" and ni_g.operands[1].val == 1440:
                                     time_slots_g.add(s_op.val)
                                 else:
                                     math_slots_g.add(s_op.val)
@@ -1075,9 +1079,11 @@ class GlulxLifter:
                                         time_slots_g.add(s_op.val)
                                     elif any(si.name == "streamnum" for si in sub_s):
                                         math_slots_g.add(s_op.val)
-                                    else:
+                                    elif any(si.name in ("streamstr", "streamchar", "glk", "call", "callf", "callfi", "callfii", "callfiii") for si in sub_s):
                                         say_glx[fn_s] = say_glx.get(fn_s, 0) + 1
                                         text_slots_g.add(s_op.val)
+                                    elif any(si.name in ("add", "sub", "mul", "div", "mod", "jgt", "jlt", "jge", "jle") for si in sub_s):
+                                        math_slots_g.add(s_op.val)
                             elif ni_g.name == "mod" and len(ni_g.operands) >= 2 and ni_g.operands[1].val == 1440:
                                 time_slots_g.add(s_op.val)
                         if ig.name in ("callfi", "call") and len(ig.operands) >= 2 and ig.operands[0].kind == "const":
@@ -1123,6 +1129,44 @@ class GlulxLifter:
                 else:
                     s_num = wv_g - 0x100000000 if (wv_g & 0x80000000) else wv_g
                     self.gv_var_info[vname_g] = ("number that varies", str(s_num))
+        # Discover custom Rel_Record structures in Glulx RAM for RGuard_* lifting
+        self.rel_prop_to_verb: Dict[int, Tuple[str, str]] = {}
+        self.rel_rec_to_verb: Dict[int, Tuple[str, str]] = {}
+        _rel_verb_map_g = {
+            "similarity": ("resemble", "resembles"),
+            "reference": ("mention", "mentions"),
+            "underlying": ("underlie", "underlies"),
+            "suggestion": ("suggest", "suggests"),
+        }
+        _rel_sig_glx = struct.pack(">IIIII", 0x060D0000, 0x1E, 0x7FFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+        _rp_g = self.ramstart
+        _ridx_g = 0
+        while True:
+            _rp_g = self.data.find(_rel_sig_glx, _rp_g)
+            if _rp_g == -1 or _rp_g + 44 > len(self.data):
+                break
+            if _ridx_g >= 17:
+                _rec_addr_g = _rp_g - 4
+                _np_g, _pm_g, _da_g, _kd_g, _hd_g, _dp_g = struct.unpack(">IIIIII", self.data[_rp_g+20:_rp_g+44])
+                _rn_g = getattr(self.story, "all_strings", {}).get(_np_g, "")
+                _vr_g = _rn_g.replace(" relation", "").strip().lower()
+                if _vr_g in _rel_verb_map_g:
+                    _vi_g, _v3_g = _rel_verb_map_g[_vr_g]
+                elif _vr_g.endswith("ation"):
+                    _vi_g = _vr_g[:-3] + "e"
+                    _v3_g = _vi_g + "s"
+                elif _vr_g.endswith("ion"):
+                    _vi_g, _v3_g = _vr_g[:-3], _vr_g[:-3] + "s"
+                elif _vr_g.endswith("ing"):
+                    _vi_g, _v3_g = _vr_g[:-3], _vr_g[:-3] + "s"
+                else:
+                    _vi_g, _v3_g = _vr_g, _vr_g + "s"
+                if _vi_g:
+                    self.rel_rec_to_verb[_rec_addr_g] = (_vi_g, _v3_g)
+                    if 0 < _da_g < 0x1000:
+                        self.rel_prop_to_verb[_da_g] = (_vi_g, _v3_g)
+            _ridx_g += 1
+            _rp_g += 44
 
         # Scan for all KOV enumeration tables via <illegal ...> printer routines
         self.kov_enums = {}
@@ -2575,8 +2619,11 @@ class GlulxLifter:
                 (op.kind == "const" and op.val in batch6_fns) or (op.kind == "ram" and op.val in batch6_rams)
                 for ins in body_insts for op in ins.operands
             )
+            has_phrase_or_math = bool(
+                g_cfg and any(tok in l for l in g_cfg for tok in ("phrase_", "fn_", "remainder after dividing", "random ", "[one of]", "repeat with ", "number of ", "every "))
+            )
             has_unresolved = g_cfg and any("ram_" in l or "it is" in l or "__" in l or "local_" in l for l in g_cfg)
-            if (has_ctrl or has_gv_op or has_route_op or has_batch6_op) and not has_unresolved:
+            if (has_ctrl or has_gv_op or has_route_op or has_batch6_op or has_phrase_or_math) and not has_unresolved:
                 is_pure_say = all(l.lstrip().startswith(('say "', "if ", "otherwise:")) for l in g_cfg)
                 if is_text_prop or (is_pure_say and not any(" and " in l for l in g_cfg) and not any(re.search(r"\d+:\d+", l) for l in g_cfg)):
                     folded = fold_inline_say(g_cfg)
@@ -4094,7 +4141,12 @@ class ZCodeLifter:
                 v_root = rel_name.replace(" relation", "").strip().lower()
                 if v_root in REL_VERB_MAP:
                     v_inf, v_3s = REL_VERB_MAP[v_root]
+                elif v_root.endswith("ation"):
+                    v_inf = v_root[:-3] + "e"
+                    v_3s = v_inf + "s"
                 elif v_root.endswith("ion"):
+                    v_inf, v_3s = v_root[:-3], v_root[:-3] + "s"
+                elif v_root.endswith("ing"):
                     v_inf, v_3s = v_root[:-3], v_root[:-3] + "s"
                 else:
                     v_inf, v_3s = v_root, v_root + "s"
@@ -7731,7 +7783,8 @@ class ZCodeLifter:
             or any(fn_k.to_bytes(2, "big") in data[rw:r_end] for fn_k in (set(self.kov_printer_map.keys()) | set(self.kov_unit_map.keys())))
             or any(gv is not None and gv in data[rw:r_end] for gv in (self.score_var, self.turns_var, self.time_var))
         )
-        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or has_route_fn or has_dark_check or has_batch6_op or (not statements and not cond_rule):
+        has_batch7_op = (not heading.lower().startswith("when play begins")) and (b"\xe6\xbf" in data[rw:r_end] or b"\xe6\x7f" in data[rw:r_end] or b"\xe6\x3f" in data[rw:r_end])
+        if (self.player_var == 0x31 or self.scale == 4) or has_timed_ev or has_gv_op or has_move_fn or has_cfg_helper or has_sw_255 or is_text_prop or has_instead_cont or has_route_fn or has_dark_check or has_batch6_op or has_batch7_op or (not statements and not cond_rule):
             try:
                 from uninform.zcode_cfg import lift_routine_via_cfg
                 cfg_start = (rw + 1) if body_start_pc <= rw else body_start_pc
@@ -7746,7 +7799,7 @@ class ZCodeLifter:
                     has_richer_cfg = any(
                         tok in lc
                         for lc in cfg_lines
-                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ")
+                        for tok in ("triggers in ", "run phrase_", "gvar_", "carried by", "is part of", "increase ", "decrease ", "remove ", "carries ", "holder of", "listed in ", " entry]", "continue the action", "now the ", "[time of day]", "[score]", "[turn count]", "is before ", "is after ", "random ", "[one of]", "remainder after dividing", "repeat with ", "number of ", "every ")
                     )
                     if (
                         (self.scale == 4)
