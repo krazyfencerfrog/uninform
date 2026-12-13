@@ -147,6 +147,8 @@ def format_say_var_token(v_s: str) -> str:
         return "time of day"
     if v_s in ("the turn count", "turn count"):
         return "turn count"
+    if v_s.startswith("the ") and v_s.endswith(" entry"):
+        return v_s[4:]
     return v_s
 
 
@@ -1326,8 +1328,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
 
             if op == "print_obj" and zi.ops:
                 o_s = lifter.resolve_object_name(zi.ops[0]) or _res_val(zi.ops[0], stack)
-                if o_s:
-                    stmts.append(f'say "[{o_s}]"')
+                if o_s and not o_s.startswith("__"):
+                    stmts.append(f'say "[{format_say_var_token(o_s)}]"')
                 continue
 
             if op == "show_status":
@@ -1522,21 +1524,22 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     if v_ts:
                         stmts.append(f'say "[{v_ts}]"')
                 elif fn == getattr(lifter, "text_print_fn", None):
-                    txt_arg = _res_val(zi.ops[1], stack)
-                    if txt_arg:
+                    raw_tp_op = zi.ops[1]
+                    if isinstance(raw_tp_op, int):
+                        s_blk = lifter.resolve_string_block(raw_tp_op)
+                        if s_blk is not None:
+                            sc_b = _safe_i7_str(s_blk)
+                            if sc_b:
+                                stmts.append(f'say "{sc_b}"')
+                            continue
+                    txt_arg = _res_val(raw_tp_op, stack)
+                    if txt_arg and not txt_arg.startswith("__"):
                         if txt_arg.startswith('"') and txt_arg.endswith('"'):
                             stmts.append(f"say {txt_arg}")
                         elif txt_arg.startswith("[") and txt_arg.endswith("]"):
                             stmts.append(f'say "{txt_arg}"')
-                        elif (
-                            txt_arg in getattr(lifter, "gv_slot_names", {}).values()
-                            or txt_arg.startswith(("gvar_", "local_", "global_", "word number ", "character number ", "text matching ", "number of "))
-                            or txt_arg.endswith((" in upper case", " in lower case", " in title case", " in sentence case", " entry"))
-                            or (lifter.model and any(v[0] == txt_arg for v in getattr(lifter.model, "variables", [])))
-                        ):
-                            stmts.append(f'say "[{txt_arg}]"')
-                        else:
-                            stmts.append(f'say "{txt_arg}"')
+                        elif not re.fullmatch(r"-?\d+", txt_arg):
+                            stmts.append(f'say "[{format_say_var_token(txt_arg)}]"')
                 elif fn in getattr(lifter, "remove_from_play_fns", ()):
                     o_n = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack)
                     if o_n:
@@ -1905,13 +1908,22 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     if tbl_obj and isinstance(c_args[1], int):
                         from uninform.tables import get_table_col_ids
                         col_m = get_table_col_ids(lifter.story, tbl_obj).get(c_args[1])
+                        if col_m is None and 1 <= c_args[1] <= len(tbl_obj.columns):
+                            col_m = tbl_obj.columns[c_args[1] - 1]
                         if col_m:
                             if len(c_args) >= 4 and c_args[3] == 5:
                                 _store_val(store_t, f"__TBL_ENTRY_PTR__:{col_m.name}")
                                 return
-                            _store_val(store_t, f"[{col_m.name} entry]")
+                            _store_val(store_t, f"the {col_m.name} entry")
                             return
-                    t_name = tbl_obj.name if tbl_obj else (f"Table_{c_args[0]:x}" if isinstance(c_args[0], int) else "the table")
+                    if tbl_obj:
+                        t_name = tbl_obj.name
+                    elif isinstance(c_args[0], int):
+                        t_name = f"Table_{c_args[0]:x}"
+                    elif isinstance(c_args[0], tuple) and c_args[0][0] == "var" and c_args[0][1] != 0:
+                        t_name = _res_val(c_args[0], stack) or "the table"
+                    else:
+                        t_name = "the table"
                     _store_val(store_t, f"entry {col_s} of row {row_s} of {t_name}")
                 elif getattr(lifter, "table_rows_fn", None) and fn == lifter.table_rows_fn and len(c_args) >= 1:
                     tbl_r = _resolve_tbl_arg(c_args[0], stack)
@@ -2251,11 +2263,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             if op == "store" and len(zi.ops) == 2:
                 v_num = zi.ops[0][1] if isinstance(zi.ops[0], tuple) else zi.ops[0]
                 val_op = zi.ops[1]
-                if isinstance(v_num, int) and 1 <= v_num <= 15 and isinstance(val_op, int) and val_op in getattr(lifter, "ram_to_table", {}):
+                if isinstance(v_num, int) and v_num >= 1 and isinstance(val_op, int) and val_op in getattr(lifter, "ram_to_table", {}):
                     local_tables[v_num] = lifter.ram_to_table[val_op]
-                elif isinstance(v_num, int) and 1 <= v_num <= 15 and isinstance(val_op, tuple) and val_op[0] == "var" and val_op[1] in local_tables:
+                    if v_num >= 16 and not lifter.resolve_var_name(v_num):
+                        continue
+                elif isinstance(v_num, int) and v_num >= 1 and isinstance(val_op, tuple) and val_op[0] == "var" and val_op[1] in local_tables:
                     local_tables[v_num] = local_tables[val_op[1]]
                     continue
+                elif isinstance(v_num, int) and v_num in local_tables:
+                    local_tables.pop(v_num, None)
                 if isinstance(v_num, int) and (v_num - 1) in getattr(lifter, "deadflag_vars", set()):
                     continue
                 if isinstance(v_num, int) and getattr(lifter, "story_viewpoint_var", 0) and v_num == lifter.story_viewpoint_var and isinstance(val_op, int):

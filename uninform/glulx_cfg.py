@@ -555,6 +555,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
     ipdom = compute_glulx_postdominators(blocks)
     natural_loops = find_glulx_natural_loops(blocks, entry)
     local_tables: Dict[int, Any] = {}
+    ram_tables: Dict[int, Any] = {}
     local_exprs: Dict[int, str] = {}
     temp_ram_exprs: Dict[int, str] = {}
     route_vars: Set[str] = set()
@@ -665,15 +666,38 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     if dst.kind == "local":
                         local_tables[dst.val] = ram_tbls[src.val]
                         continue
+                    if dst.kind == "ram":
+                        ram_tables[dst.val] = ram_tbls[src.val]
+                        if dst.val not in getattr(lifter, "global_names", {}):
+                            continue
                     if dst.kind == "stack":
                         sim_stack.append(f"__TBL__:{src.val}")
                         continue
-                elif src.kind == "local" and src.val in local_tables and dst.kind == "local":
-                    local_tables[dst.val] = local_tables[src.val]
-                    continue
-                elif src.kind == "local" and src.val in local_tables and dst.kind == "stack":
-                    sim_stack.append(f"__TBL__:{local_tables[src.val].ram_address}")
-                    continue
+                elif src.kind == "local" and src.val in local_tables:
+                    if dst.kind == "local":
+                        local_tables[dst.val] = local_tables[src.val]
+                        continue
+                    if dst.kind == "ram":
+                        ram_tables[dst.val] = local_tables[src.val]
+                        continue
+                    if dst.kind == "stack":
+                        sim_stack.append(f"__TBL__:{local_tables[src.val].ram_address}")
+                        continue
+                elif src.kind == "ram" and src.val in ram_tables:
+                    if dst.kind == "local":
+                        local_tables[dst.val] = ram_tables[src.val]
+                        continue
+                    if dst.kind == "ram":
+                        ram_tables[dst.val] = ram_tables[src.val]
+                        continue
+                    if dst.kind == "stack":
+                        sim_stack.append(f"__TBL__:{ram_tables[src.val].ram_address}")
+                        continue
+                else:
+                    if dst.kind == "local":
+                        local_tables.pop(dst.val, None)
+                    elif dst.kind == "ram":
+                        ram_tables.pop(dst.val, None)
                 if dst.kind == "stack":
                     if src.kind == "ram" and src.val in temp_ram_exprs:
                         sim_stack.append(temp_ram_exprs[src.val])
@@ -1131,6 +1155,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         tbl_obj = ram_tbls.get(t_arg.val)
                     elif t_arg.kind == "local" and t_arg.val in local_tables:
                         tbl_obj = local_tables[t_arg.val]
+                    elif t_arg.kind == "ram" and t_arg.val in ram_tables:
+                        tbl_obj = ram_tables[t_arg.val]
                     elif t_arg.kind == "stack" and sim_stack:
                         top_t = sim_stack.pop()
                         if isinstance(top_t, str) and top_t.startswith("__TBL__:"):
@@ -1175,6 +1201,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         return ram_tbls_l.get(a.val)
                     if k_a == "local" and a.val in local_tables:
                         return local_tables[a.val]
+                    if k_a == "ram" and a.val in ram_tables:
+                        return ram_tables[a.val]
                     if k_a == "stack" and sim_stack:
                         top_t = sim_stack.pop()
                         if isinstance(top_t, str) and top_t.startswith("__TBL__:"):
@@ -1196,6 +1224,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     if tbl_obj and col_id_g is not None:
                         from uninform.tables import get_table_col_ids
                         col_m = get_table_col_ids(lifter.story, tbl_obj).get(col_id_g)
+                        if col_m is None and 1 <= col_id_g <= len(tbl_obj.columns):
+                            col_m = tbl_obj.columns[col_id_g - 1]
                         if col_m:
                             if len(args) >= 5 and mode_g == 1:
                                 v_w = _g_str(args[4])
@@ -1208,7 +1238,20 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                             elif len(args) >= 4 and mode_g == 5:
                                 _g_put(f"__TBL_ENTRY_PTR__:{col_m.name}")
                             else:
-                                _g_put(f"[{col_m.name} entry]")
+                                _g_put(f"the {col_m.name} entry")
+                            continue
+                    if mode_g != 1:
+                        col_sg = str(col_id_g) if col_id_g is not None else _g_str(args[1])
+                        row_sg = _g_str(args[2])
+                        if tbl_obj:
+                            t_ng = tbl_obj.name
+                        elif getattr(args[0], "kind", None) == "const":
+                            t_ng = f"Table_{args[0].val:x}"
+                        elif getattr(args[0], "kind", None) != "stack":
+                            t_ng = _g_str(args[0]) or "the table"
+                        else:
+                            t_ng = "the table"
+                        _g_put(f"entry {col_sg} of row {row_sg} of {t_ng}")
                     continue
                 if fn_a == getattr(lifter, "table_sort_addr", None) and len(args) >= 3:
                     tbl_s = _g_tbl(args[0])
@@ -1670,21 +1713,22 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         local_exprs[dst_o.val] = rc_tok
                     continue
                 if fn_a == getattr(lifter, "text_ty_say_addr", None) and args:
+                    if getattr(args[0], "kind", None) == "const":
+                        s_blkg = lifter.resolve_string_block(args[0].val) if hasattr(lifter, "resolve_string_block") else None
+                        if s_blkg is not None:
+                            sc_bg = _safe_str(s_blkg)
+                            if sc_bg:
+                                stmts.append(f'say "{sc_bg}"')
+                            continue
                     txt_v = _fmt_op(args[0], sim_stack)
-                    if txt_v:
+                    if txt_v and not txt_v.startswith("__"):
+                        from uninform.zcode_cfg import format_say_var_token
                         if txt_v.startswith('"') and txt_v.endswith('"'):
                             stmts.append(f"say {txt_v}")
                         elif txt_v.startswith("[") and txt_v.endswith("]"):
                             stmts.append(f'say "{txt_v}"')
-                        elif (
-                            txt_v in getattr(lifter, "table_to_var", {}).values()
-                            or txt_v in getattr(lifter, "ram_to_var", {}).values()
-                            or txt_v.startswith(("gvar_", "local_", "word number ", "character number ", "text matching ", "number of "))
-                            or txt_v.endswith((" in upper case", " in lower case", " in title case", " in sentence case", " entry"))
-                        ):
-                            stmts.append(f'say "[{txt_v}]"')
-                        else:
-                            stmts.append(f'say "{txt_v}"')
+                        elif not re.fullmatch(r"-?\d+", txt_v):
+                            stmts.append(f'say "[{format_say_var_token(txt_v)}]"')
                     continue
                 p_info_g = _classify_prop_helper_glulx(lifter, fn_a)
                 if p_info_g:
@@ -2335,6 +2379,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                                         tbl_loop_obj_g = getattr(lifter, "ram_to_table", {}).get(op_t.val)
                                     elif op_t.kind == "local" and op_t.val in local_tables:
                                         tbl_loop_obj_g = local_tables[op_t.val]
+                                    elif op_t.kind == "ram" and op_t.val in ram_tables:
+                                        tbl_loop_obj_g = ram_tables[op_t.val]
                                 elif getattr(lifter, "list_get_length_addr", None) and ih_g.operands[0].val == lifter.list_get_length_addr and len(ih_g.operands) >= 2:
                                     list_loop_var_g = _fmt_op(ih_g.operands[1], [])
                         if tbl_loop_obj_g is not None:
