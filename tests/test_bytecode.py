@@ -109,3 +109,20 @@ Instead of opening the heavy chest:
 
 
 
+
+
+def test_batch16_bytecode_module_split_exports():
+    """Batch 16: verify GlulxLifter, ZCodeLifter, and shared helpers live in dedicated modules with backwards-compatible re-exports."""
+    import uninform.bytecode as bc
+    import uninform.glulx_lifter as gl
+    import uninform.zcode_lifter as zl
+    import uninform.lifter_common as lc
+
+    assert bc.GlulxLifter is gl.GlulxLifter
+    assert bc.GLULX_OPCODES is gl.GLULX_OPCODES
+    assert bc.GlulxInstruction is gl.GlulxInstruction
+    assert bc.GlulxOperand is gl.GlulxOperand
+    assert bc.ZCodeLifter is zl.ZCodeLifter
+    assert bc.get_zcode_op_name is zl.get_zcode_op_name
+    assert bc.LiftedRule is lc.LiftedRule
+    assert bc._conjugate_verb_tag is lc._conjugate_verb_tag
