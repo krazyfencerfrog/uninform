@@ -297,3 +297,117 @@ class TestPrintingVeneers:
         story = parse_glulx(bytes(buf))
         assert story.ramstart == 128
         assert story.compiler_origin is not None
+
+    def test_zcode_defart_with_leading_ofclass_call_vs_not_misclassified(self) -> None:
+        """DefArt calling call_vs OfClass(local_1, 2) before call_vn PrefaceByArticle(local_1, 1) must stay 'the'."""
+        data = bytearray(0x2800)
+        scale = 8
+        ofclass_packed = 0x2280 // scale
+        preface_packed = 0x2200 // scale
+        cdef_packed = 0x2100 // scale
+        def_packed = 0x2120 // scale
+        indef_packed = 0x2140 // scale
+
+        data[0x2280:0x2282] = bytes([2, 0xB0])
+        data[0x2200:0x2202] = bytes([2, 0xB0])
+
+        # CDefArt @ 0x2100: call_vn PrefaceByArticle, local_1, 0; rtrue
+        data[0x2100:0x2108] = bytes([1, 0xF9, 0x27, (preface_packed >> 8) & 0xFF, preface_packed & 0xFF, 1, 0, 0xB0])
+        # DefArt @ 0x2120: call_vs OfClass, local_1, 2 -> sp (0xE0 = call_vs, types 0x27, store=0),
+        #                  call_vn PrefaceByArticle, local_1, 1, rtrue
+        data[0x2120:0x2130] = bytes([
+            1,
+            0xE0, 0x27, (ofclass_packed >> 8) & 0xFF, ofclass_packed & 0xFF, 1, 2, 0,
+            0xF9, 0x27, (preface_packed >> 8) & 0xFF, preface_packed & 0xFF, 1, 1,
+            0xB0,
+        ])
+        # InDefArt @ 0x2140: call_vn PrefaceByArticle, local_1, 2; rtrue
+        data[0x2140:0x2148] = bytes([1, 0xF9, 0x27, (preface_packed >> 8) & 0xFF, preface_packed & 0xFF, 1, 2, 0xB0])
+
+        def _call2n(fn_p: int) -> bytes:
+            return bytes([0xDA, 0x2F, (fn_p >> 8) & 0xFF, fn_p & 0xFF, 1])
+
+        rule_body = bytes([1]) + _call2n(cdef_packed) + _call2n(def_packed) + _call2n(indef_packed) + bytes([0xB0])
+        data[0x2000 : 0x2000 + len(rule_body)] = rule_body
+
+        lifter = _DummyZLifter(data, rule_routines={"test_rule": 0x2000})
+        lifter.discover_printing_veneers()
+
+        assert lifter.preface_by_article_fn == preface_packed
+        assert lifter.article_printer_fns[cdef_packed] == "The"
+        assert lifter.article_printer_fns[def_packed] == "the"
+        assert lifter.article_printer_fns[indef_packed] == "a"
+
+    def test_glulx_ignores_value_returning_calls_and_known_runtime_helpers(self) -> None:
+        """Glulx discover_printing_veneers ignores non-void calls (mode != 0) and excluded runtime helpers."""
+        preface_addr = 0x300
+        helper_addr = 0x380
+        cdef_addr = 0x200
+        def_addr = 0x220
+        text_say_addr = 0x280
+        table_sort_addr = 0x2A0
+        rule_addr = 0x100
+
+        routines: Dict[int, List[GlulxInstruction]] = {
+            cdef_addr: [
+                GlulxInstruction(cdef_addr, 0x162, "callfii", [
+                    GlulxOperand(2, "const", preface_addr),
+                    GlulxOperand(9, "local", 0),
+                    GlulxOperand(1, "const", 0),
+                    GlulxOperand(0, "const", 0),
+                ]),
+                GlulxInstruction(cdef_addr + 4, 0x31, "return", [GlulxOperand(0, "const", 0)]),
+            ],
+            def_addr: [
+                # Leading value-returning call (dest mode=8 stack) must be ignored
+                GlulxInstruction(def_addr, 0x162, "callfii", [
+                    GlulxOperand(2, "const", helper_addr),
+                    GlulxOperand(9, "local", 0),
+                    GlulxOperand(1, "const", 2),
+                    GlulxOperand(8, "stack", 0),
+                ]),
+                GlulxInstruction(def_addr + 4, 0x162, "callfii", [
+                    GlulxOperand(2, "const", preface_addr),
+                    GlulxOperand(9, "local", 0),
+                    GlulxOperand(1, "const", 1),
+                    GlulxOperand(0, "const", 0),
+                ]),
+                GlulxInstruction(def_addr + 8, 0x31, "return", [GlulxOperand(0, "const", 0)]),
+            ],
+            text_say_addr: [
+                GlulxInstruction(text_say_addr, 0x162, "callfii", [
+                    GlulxOperand(2, "const", preface_addr),
+                    GlulxOperand(9, "local", 0),
+                    GlulxOperand(1, "const", 0),
+                    GlulxOperand(0, "const", 0),
+                ]),
+                GlulxInstruction(text_say_addr + 4, 0x31, "return", [GlulxOperand(0, "const", 0)]),
+            ],
+            table_sort_addr: [
+                GlulxInstruction(table_sort_addr, 0x162, "callfii", [
+                    GlulxOperand(2, "const", preface_addr),
+                    GlulxOperand(9, "local", 0),
+                    GlulxOperand(1, "const", 1),
+                    GlulxOperand(0, "const", 0),
+                ]),
+                GlulxInstruction(table_sort_addr + 4, 0x31, "return", [GlulxOperand(0, "const", 0)]),
+            ],
+            rule_addr: [
+                GlulxInstruction(0x100, 0x161, "callfi", [GlulxOperand(2, "const", cdef_addr), GlulxOperand(9, "local", 0), GlulxOperand(0, "const", 0)]),
+                GlulxInstruction(0x104, 0x161, "callfi", [GlulxOperand(2, "const", def_addr), GlulxOperand(9, "local", 0), GlulxOperand(0, "const", 0)]),
+                GlulxInstruction(0x108, 0x161, "callfi", [GlulxOperand(2, "const", text_say_addr), GlulxOperand(9, "local", 0), GlulxOperand(0, "const", 0)]),
+                GlulxInstruction(0x10C, 0x161, "callfi", [GlulxOperand(2, "const", table_sort_addr), GlulxOperand(9, "local", 0), GlulxOperand(0, "const", 0)]),
+                GlulxInstruction(0x110, 0x31, "return", [GlulxOperand(0, "const", 0)]),
+            ],
+        }
+
+        lifter = _DummyGlulxLifter(routines, rule_routines={"test_rule": rule_addr})
+        lifter.text_ty_say_addr = text_say_addr
+        lifter.table_sort_addr = table_sort_addr
+        lifter.discover_printing_veneers()
+
+        assert lifter.preface_by_article_addr == preface_addr
+        assert lifter.article_printer_addrs[cdef_addr] == "The"
+        assert lifter.article_printer_addrs[def_addr] == "the"
+        assert text_say_addr not in lifter.article_printer_addrs
+        assert table_sort_addr not in lifter.article_printer_addrs

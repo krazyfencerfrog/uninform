@@ -88,7 +88,8 @@ class TestZCodeCFGStackAndLoops:
         lines = lift_routine_via_cfg(lifter, "To run test_bit:", 0x2000, 0x2000 + len(code))
         joined = "\n".join(lines)
         assert "if 0 is not 0:" not in joined
-        assert "(global_33 bit-and 2)" in joined
+        assert "bit-and" not in joined
+        assert "__BITOP__" not in joined
         assert "decrease global_33 by 2" in joined
 
     def test_call_1s_pushes_result_to_stack_for_jz(self) -> None:

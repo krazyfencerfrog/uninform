@@ -958,6 +958,50 @@ class RuleStubEntry:
     dropped_opcodes: List[str] = field(default_factory=list)
 
 
+_RAW_PHRASE_RE = re.compile(r"\b(?:run\s+phrase_[0-9a-fA-F]+|phrase_[0-9a-fA-F]+)\b")
+_RAW_FN_RE = re.compile(r"\bfn_[0-9a-fA-F]+\b")
+_RAW_GLOBAL_RE = re.compile(r"\b(?:global_\d+|gvar_\d+|ram_[0-9a-fA-F]+)\b")
+_RAW_LOCAL_RE = re.compile(r"\blocal_\d+\b")
+_TAUTOLOGY_RE = re.compile(r"\bif\s+(0|1|\S+)\s+is\s+(?:not\s+)?\1\s*:", re.IGNORECASE)
+_DEGEN_LOOP_RE = re.compile(
+    r"\brepeat\s+with\s+\S+\s+running\s+from\s+(?:(\d+)\s+to\s+\1|1\s+to\s+0)\s*:",
+    re.IGNORECASE,
+)
+
+
+def _scan_rule_quality(lifted: Any) -> Dict[str, int]:
+    """Count low-level fallback tokens and semantic artifacts in a lifted Rule."""
+    counts = {
+        "raw_phrase_calls": 0,
+        "raw_fn_calls": 0,
+        "raw_globals": 0,
+        "raw_locals": 0,
+        "tautologies": 0,
+        "degenerate_loops": 0,
+    }
+    if not lifted:
+        return counts
+    chunks: List[str] = []
+    if getattr(lifted, "multiline_body", None):
+        chunks.extend(lifted.multiline_body)
+    if getattr(lifted, "body_text", None):
+        chunks.append(lifted.body_text)
+    if getattr(lifted, "code_actions", None):
+        chunks.extend(lifted.code_actions)
+    for line in chunks:
+        if not line:
+            continue
+        counts["raw_phrase_calls"] += len(_RAW_PHRASE_RE.findall(line))
+        counts["raw_fn_calls"] += len(_RAW_FN_RE.findall(line))
+        counts["raw_globals"] += len(_RAW_GLOBAL_RE.findall(line))
+        counts["raw_locals"] += len(_RAW_LOCAL_RE.findall(line))
+        if _TAUTOLOGY_RE.search(line):
+            counts["tautologies"] += 1
+        if _DEGEN_LOOP_RE.search(line):
+            counts["degenerate_loops"] += 1
+    return counts
+
+
 @dataclass
 class RuleStubAuditReport:
     story_format: str
@@ -969,15 +1013,28 @@ class RuleStubAuditReport:
     author_do_nothing_pct: float
     fallback_stub_pct: float
     entries: List[RuleStubEntry]
+    clean_high_level_count: int = 0
+    clean_high_level_pct: float = 0.0
+    partially_lowered_count: int = 0
+    partially_lowered_pct: float = 0.0
+    fallback_token_counts: Dict[str, int] = field(default_factory=dict)
 
     def format_cli(self, show_fallbacks: bool = True) -> str:
         lines = [
             f"=== Rule Stub & Semantic Coverage Audit: {self.story_format} ===",
             f"Total Story Rules:         {self.total_rules:,}",
             f"Substantive Rules:         {self.substantive_count:,} ({self.substantive_pct:.1f}%)",
+            f"  - Clean High-Level:      {self.clean_high_level_count:,} ({self.clean_high_level_pct:.1f}%)",
+            f"  - Partially Lowered:     {self.partially_lowered_count:,} ({self.partially_lowered_pct:.1f}%)",
             f"Author Genuine Do-Nothing: {self.author_do_nothing_count:,} ({self.author_do_nothing_pct:.1f}%)",
             f"Decompiler Fallback Stubs: {self.fallback_stub_count:,} ({self.fallback_stub_pct:.1f}%)",
         ]
+        nonzero_tokens = {k: v for k, v in self.fallback_token_counts.items() if v > 0}
+        if nonzero_tokens:
+            lines.append("")
+            lines.append("Fallback / Semantic Quality Signals:")
+            for k, v in nonzero_tokens.items():
+                lines.append(f"  - {k}: {v:,}")
         if show_fallbacks and self.fallback_stub_count > 0:
             lines.append("")
             lines.append("Flagged Decompiler Fallback Stubs:")
@@ -993,14 +1050,27 @@ class RuleStubAuditReport:
             "",
             f"- **Total Story Rules**: {self.total_rules:,}",
             f"- **Substantive Rules**: {self.substantive_count:,} ({self.substantive_pct:.1f}%)",
+            f"  - **Clean High-Level**: {self.clean_high_level_count:,} ({self.clean_high_level_pct:.1f}%)",
+            f"  - **Partially Lowered**: {self.partially_lowered_count:,} ({self.partially_lowered_pct:.1f}%)",
             f"- **Author Genuine Do-Nothing**: {self.author_do_nothing_count:,} ({self.author_do_nothing_pct:.1f}%)",
             f"- **Decompiler Fallback Stubs**: {self.fallback_stub_count:,} ({self.fallback_stub_pct:.1f}%)",
+        ]
+        nonzero_tokens = {k: v for k, v in self.fallback_token_counts.items() if v > 0}
+        if nonzero_tokens:
+            lines.append("")
+            lines.append("## Fallback & Semantic Quality Signals")
+            lines.append("")
+            lines.append("| Signal | Count |")
+            lines.append("| :--- | :---: |")
+            for k, v in nonzero_tokens.items():
+                lines.append(f"| `{k}` | {v:,} |")
+        lines.extend([
             "",
             "## Flagged Decompiler Fallback Stubs",
             "",
             "| Heading | Address | Status | Inst Count | Dropped Opcodes |",
             "| :--- | :---: | :---: | :---: | :--- |"
-        ]
+        ])
         fallbacks = [e for e in self.entries if e.classification == "fallback_stub"]
         if not fallbacks:
             lines.append("| *None* | - | *Zero Fallback Stubs* | 0 | Clean semantic coverage |")
@@ -1038,8 +1108,18 @@ def audit_rule_stubs(data: bytes, story=None, model=None) -> RuleStubAuditReport
 
         entries: List[RuleStubEntry] = []
         substantive_cnt = 0
+        clean_hl_cnt = 0
+        partial_cnt = 0
         author_dn_cnt = 0
         fallback_stub_cnt = 0
+        token_totals: Dict[str, int] = {
+            "raw_phrase_calls": 0,
+            "raw_fn_calls": 0,
+            "raw_globals": 0,
+            "raw_locals": 0,
+            "tautologies": 0,
+            "degenerate_loops": 0,
+        }
 
         for heading, r_addr in getattr(story_obj, "rule_routines", {}).items():
             if r_addr < story_obj.ramstart and r_addr >= len(data):
@@ -1072,7 +1152,15 @@ def audit_rule_stubs(data: bytes, story=None, model=None) -> RuleStubAuditReport
             if is_substantive:
                 classification = "substantive"
                 substantive_cnt += 1
-                summary = "Lifted semantic statement(s)"
+                q = _scan_rule_quality(lifted)
+                for k, v in q.items():
+                    token_totals[k] += v
+                if any(v > 0 for v in q.values()):
+                    partial_cnt += 1
+                    summary = "Partially lowered rule (contains fallback tokens)"
+                else:
+                    clean_hl_cnt += 1
+                    summary = "Clean high-level semantic statement(s)"
             elif trivial:
                 classification = "author_do_nothing"
                 author_dn_cnt += 1
@@ -1093,6 +1181,8 @@ def audit_rule_stubs(data: bytes, story=None, model=None) -> RuleStubAuditReport
 
         total = len(entries)
         sub_pct = (substantive_cnt / total * 100.0) if total > 0 else 0.0
+        clean_pct = (clean_hl_cnt / total * 100.0) if total > 0 else 0.0
+        part_pct = (partial_cnt / total * 100.0) if total > 0 else 0.0
         adn_pct = (author_dn_cnt / total * 100.0) if total > 0 else 0.0
         fall_pct = (fallback_stub_cnt / total * 100.0) if total > 0 else 0.0
 
@@ -1105,7 +1195,12 @@ def audit_rule_stubs(data: bytes, story=None, model=None) -> RuleStubAuditReport
             substantive_pct=sub_pct,
             author_do_nothing_pct=adn_pct,
             fallback_stub_pct=fall_pct,
-            entries=entries
+            entries=entries,
+            clean_high_level_count=clean_hl_cnt,
+            clean_high_level_pct=clean_pct,
+            partially_lowered_count=partial_cnt,
+            partially_lowered_pct=part_pct,
+            fallback_token_counts=token_totals,
         )
 
     elif is_zcode:
@@ -1120,8 +1215,18 @@ def audit_rule_stubs(data: bytes, story=None, model=None) -> RuleStubAuditReport
 
         entries: List[RuleStubEntry] = []
         substantive_cnt = 0
+        clean_hl_cnt = 0
+        partial_cnt = 0
         author_dn_cnt = 0
         fallback_stub_cnt = 0
+        token_totals: Dict[str, int] = {
+            "raw_phrase_calls": 0,
+            "raw_fn_calls": 0,
+            "raw_globals": 0,
+            "raw_locals": 0,
+            "tautologies": 0,
+            "degenerate_loops": 0,
+        }
 
         from uninform.analyzer import STANDARD_RULES
         for heading, r_addr in getattr(story_obj, "rule_routines", {}).items():
@@ -1177,7 +1282,15 @@ def audit_rule_stubs(data: bytes, story=None, model=None) -> RuleStubAuditReport
             if is_substantive:
                 classification = "substantive"
                 substantive_cnt += 1
-                summary = "Lifted semantic statement(s)"
+                q = _scan_rule_quality(lifted)
+                for k, v in q.items():
+                    token_totals[k] += v
+                if any(v > 0 for v in q.values()):
+                    partial_cnt += 1
+                    summary = "Partially lowered rule (contains fallback tokens)"
+                else:
+                    clean_hl_cnt += 1
+                    summary = "Clean high-level semantic statement(s)"
             elif is_trivial and inst_count <= 2:
                 classification = "author_do_nothing"
                 author_dn_cnt += 1
@@ -1198,6 +1311,8 @@ def audit_rule_stubs(data: bytes, story=None, model=None) -> RuleStubAuditReport
 
         total = len(entries)
         sub_pct = (substantive_cnt / total * 100.0) if total > 0 else 0.0
+        clean_pct = (clean_hl_cnt / total * 100.0) if total > 0 else 0.0
+        part_pct = (partial_cnt / total * 100.0) if total > 0 else 0.0
         adn_pct = (author_dn_cnt / total * 100.0) if total > 0 else 0.0
         fall_pct = (fallback_stub_cnt / total * 100.0) if total > 0 else 0.0
 
@@ -1210,7 +1325,12 @@ def audit_rule_stubs(data: bytes, story=None, model=None) -> RuleStubAuditReport
             substantive_pct=sub_pct,
             author_do_nothing_pct=adn_pct,
             fallback_stub_pct=fall_pct,
-            entries=entries
+            entries=entries,
+            clean_high_level_count=clean_hl_cnt,
+            clean_high_level_pct=clean_pct,
+            partially_lowered_count=partial_cnt,
+            partially_lowered_pct=part_pct,
+            fallback_token_counts=token_totals,
         )
 
     else:

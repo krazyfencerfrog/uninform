@@ -1792,7 +1792,15 @@ class ZCodeLifter:
             getattr(self, "print_str_fn", None),
             getattr(self, "rulebook_succeeds_fn", None),
             getattr(self, "rulebook_fails_fn", None),
-        } | set(getattr(self, "adj_setters", {}).keys())
+            getattr(self, "of_class_fn", None),
+            getattr(self, "table_sort_fn", None),
+            getattr(self, "table_lookup_fn", None),
+            getattr(self, "table_rows_fn", None),
+            getattr(self, "list_sort_fn", None),
+            getattr(self, "list_insert_fn", None),
+            getattr(self, "list_remove_value_fn", None),
+            getattr(self, "move_obj_fn", None),
+        } | set(getattr(self, "adj_setters", {}).keys()) | set(getattr(self, "move_obj_fns", ())) | set(getattr(self, "remove_from_play_fns", ()))
 
         preface_callers: Dict[int, List[Tuple[int, int, int]]] = {}
         for fn in candidates:
@@ -1823,7 +1831,7 @@ class ZCodeLifter:
             matched_preface = False
             for zi in insts:
                 if (
-                    zi.op in ("call_vn", "call_vn2", "call_vs", "call_vs2")
+                    zi.op in ("call_vn", "call_vn2")
                     and len(zi.ops) >= 3
                     and isinstance(zi.ops[0], int)
                     and zi.ops[1] == ("var", 1)

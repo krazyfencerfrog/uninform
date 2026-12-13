@@ -377,6 +377,8 @@ class GlulxLifter:
 
         self._discover_runtime_symbols()
 
+        self.discover_printing_veneers()
+
     def _discover_runtime_symbols(self) -> None:
         """Empirically discover runtime routine addresses and global variable locations."""
         # 1. Discover MoveObject, noun, actor, player from 'standard taking rule'
@@ -820,8 +822,6 @@ class GlulxLifter:
                         sub_i = self.disassemble_routine(fn_c, max_instructions=25)
                         if any(si.name == "aloadbit" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 0x24 for si in sub_i):
                             self.def_art_addrs.add(fn_c)
-
-        self.discover_printing_veneers()
 
         # 9. Discover Variable Table, Offsets, Quips, and Dispatchers
         rule_headings = []
@@ -2388,9 +2388,27 @@ class GlulxLifter:
         excluded = {
             getattr(self, "db_rule_addr", None),
             getattr(self, "text_ty_say_addr", None),
+            getattr(self, "text_ty_copy_addr", None),
             getattr(self, "move_object_addr", None),
             getattr(self, "wear_object_addr", None),
             getattr(self, "make_part_addr", None),
+            getattr(self, "remove_from_play_addr", None),
+            getattr(self, "change_player_addr", None),
+            getattr(self, "of_class_addr", None),
+            getattr(self, "table_sort_addr", None),
+            getattr(self, "table_lookup_addr", None),
+            getattr(self, "table_rows_addr", None),
+            getattr(self, "table_row_corr_addr", None),
+            getattr(self, "table_blank_row_addr", None),
+            getattr(self, "table_blank_out_row_addr", None),
+            getattr(self, "exists_table_lookup_corr_addr", None),
+            getattr(self, "list_sort_addr", None),
+            getattr(self, "list_insert_addr", None),
+            getattr(self, "list_remove_value_addr", None),
+            getattr(self, "list_get_length_addr", None),
+            getattr(self, "list_get_item_addr", None),
+            getattr(self, "blk_value_copy_addr", None),
+            getattr(self, "da_truthstate_addr", None),
         } | set(getattr(self, "adj_helpers", {}).keys()) | set(getattr(self, "test_attr_helpers", {}).keys())
 
         preface_callers: Dict[int, List[Tuple[int, int, int]]] = {}
@@ -2401,7 +2419,7 @@ class GlulxLifter:
             if not sub_i:
                 continue
             for si in sub_i:
-                if si.name in ("callfii", "callfiii") and len(si.operands) >= 4 and si.operands[0].kind == "const":
+                if si.name in ("callfii", "callfiii") and len(si.operands) >= 4 and si.operands[0].kind == "const" and si.operands[-1].mode == 0:
                     tgt = si.operands[0].val
                     a0 = si.operands[1]
                     a1 = si.operands[2]

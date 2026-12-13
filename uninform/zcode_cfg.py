@@ -600,6 +600,7 @@ _INTERNAL_SENTINELS = (
     "__CATCH_FRAME__",
     "__TABLE_ROW_IS_BLANK__",
     "__BOOL__:",
+    "__BITOP__:",
 )
 
 
@@ -2277,7 +2278,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         vinfo = getattr(lifter, "gv_var_info", {}).get(vn_g)
                         if vinfo and "truth state" in vinfo[0] and vs_g in ("0", "1"):
                             vs_g = "true" if vs_g == "1" else "false"
-                        stmts.append(f"now {vn_g} is {vs_g}")
+                        if not _has_internal_sentinel(vs_g):
+                            stmts.append(f"now {vn_g} is {vs_g}")
                 continue
 
             if op == "store" and len(zi.ops) == 2:
@@ -2345,7 +2347,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         if vs_tmp and v_num not in active_loop_locals:
                             local_exprs[v_num] = vs_tmp
                     elif v_num >= 0x60 and v_num not in (0xc5, 0xfb, getattr(lifter, "debug_rules_var", -1)):
-                        if vs_tmp:
+                        if vs_tmp and not _has_internal_sentinel(vs_tmp):
                             stmts.append(f"now global_{v_num} is {vs_tmp}")
                     elif vs_tmp and v_num >= 0x10 and v_num not in (
                         getattr(lifter, "action_var", -1),
@@ -2396,8 +2398,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 if op == "mod":
                     expr_a = f"(remainder after dividing {a_s} by {b_s})"
                 elif op in ("and", "or", "art_shift", "log_shift"):
-                    bit_word = {"and": "bit-and", "or": "bit-or", "art_shift": "shifted by", "log_shift": "shifted by"}[op]
-                    expr_a = f"({a_s} {bit_word} {b_s})"
+                    expr_a = f"__BITOP__:{op}:{a_s}:{b_s}"
                 else:
                     sym = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[op]
                     expr_a = f"({a_s} {sym} {b_s})"
@@ -2406,7 +2407,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
 
             if op == "not" and zi.ops and zi.store is not None and zi.store <= 15:
                 a_s = str(zi.ops[0]) if isinstance(zi.ops[0], int) else (_res_val(zi.ops[0], stack) or str(zi.ops[0]))
-                _store_val(zi.store, f"(bit-not {a_s})")
+                _store_val(zi.store, f"__BITOP__:not:{a_s}")
                 continue
 
             if op in ("add", "sub") and len(zi.ops) == 2 and zi.store is not None and zi.store >= 0x10:

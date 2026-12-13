@@ -28,6 +28,7 @@ if str(_REPO_ROOT) not in sys.path:
 from uninform.blorb import is_blorb, parse_blorb  # noqa: E402
 from uninform.cli import load_model  # noqa: E402
 from uninform.codegen import decompile_to_source  # noqa: E402
+from uninform.lint import validate_i7_source  # noqa: E402
 
 STORY_EXTENSIONS = {".z5", ".z8", ".ulx", ".zblorb", ".gblorb"}
 
@@ -43,6 +44,13 @@ class AuditReport:
     sentinel_leaks: int
     tuple_leaks: int
     odd_quote_lines: int
+    lint_issues: int = 0
+    tautologies: int = 0
+    degenerate_loops: int = 0
+    literal_say_vars: int = 0
+    raw_phrase_calls: int = 0
+    raw_fn_calls: int = 0
+    raw_globals: int = 0
 
     @property
     def clean(self) -> bool:
@@ -51,6 +59,10 @@ class AuditReport:
             and self.tuple_leaks == 0
             and self.odd_quote_lines == 0
         )
+
+    @property
+    def lint_clean(self) -> bool:
+        return self.clean and self.lint_issues == 0
 
 
 @dataclass
@@ -83,11 +95,23 @@ def audit_decompiled_source(source: str) -> AuditReport:
             tuple_leaks += 1
         if line.count('"') % 2 == 1:
             odd_quote_lines += 1
+    lint_rep = validate_i7_source(source)
+    no_q = re.sub(r'"[^"]*"', '""', source)
+    raw_phrase_calls = len(re.findall(r"\brun phrase_[0-9a-f]+\b", no_q))
+    raw_fn_calls = len(re.findall(r"\bresult of fn_[0-9a-f]+\b", no_q))
+    raw_globals = len(re.findall(r"(?m)^\t.*\bglobal_\d+\b", no_q))
     return AuditReport(
         lines=len(lines),
         sentinel_leaks=sentinel_leaks,
         tuple_leaks=tuple_leaks,
         odd_quote_lines=odd_quote_lines,
+        lint_issues=lint_rep.total_issues,
+        tautologies=lint_rep.issue_counts.get("tautological_conditions", 0),
+        degenerate_loops=lint_rep.issue_counts.get("degenerate_loops", 0),
+        literal_say_vars=lint_rep.issue_counts.get("literal_say_vars", 0),
+        raw_phrase_calls=raw_phrase_calls,
+        raw_fn_calls=raw_fn_calls,
+        raw_globals=raw_globals,
     )
 
 
@@ -160,18 +184,19 @@ def collect_story_files(paths: Sequence[Path]) -> List[Path]:
 def format_markdown_table(results: Sequence[BenchmarkResult]) -> str:
     """Format benchmark results as a compact Markdown table."""
     header = (
-        "| Story | Format | Time | Rooms | Things | Rules | Lines | Leaks |\n"
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| Story | Format | Time | Rooms | Things | Rules | Lines | Leaks | Lint | RawCalls |\n"
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     )
     rows = [header]
     for r in results:
         if r.error:
-            rows.append(f"| {r.name} | ERROR | {r.elapsed_seconds:.2f}s | - | - | - | - | {r.error} |")
+            rows.append(f"| {r.name} | ERROR | {r.elapsed_seconds:.2f}s | - | - | - | - | {r.error} | - | - |")
             continue
         leaks = r.audit.sentinel_leaks + r.audit.tuple_leaks + r.audit.odd_quote_lines
+        raw_calls = r.audit.raw_phrase_calls + r.audit.raw_fn_calls
         rows.append(
             f"| {r.name} | {r.story_format} | {r.elapsed_seconds:.2f}s | "
-            f"{r.rooms} | {r.things} | {r.rules} | {r.audit.lines} | {leaks} |"
+            f"{r.rooms} | {r.things} | {r.rules} | {r.audit.lines} | {leaks} | {r.audit.lint_issues} | {raw_calls} |"
         )
     return "\n".join(rows)
 

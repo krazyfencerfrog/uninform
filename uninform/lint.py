@@ -108,6 +108,29 @@ def validate_i7_source(source_text: str, story_name: str = "story.ni") -> LintRe
         if len(re.findall(r"\[if\b", lit, re.IGNORECASE)) != len(re.findall(r"\[end if\]", lit, re.IGNORECASE))
     )
 
+    # 13. Semantic quality & CFG fidelity checks (Issue #34)
+    tautological_conditions = len(
+        re.findall(
+            r"(?m)^\s*(?:if|otherwise if|while)\s+(?:0\s+is\s+(?:not\s+)?0|1\s+is\s+(?:not\s+)?1|0\s+is\s+1|1\s+is\s+0)\b",
+            no_q,
+        )
+    )
+    degenerate_loops = len(
+        re.findall(r"(?m)^\s*repeat\s+with\s+\S+\s+running\s+from\s+1\s+to\s+0:", no_q)
+    )
+    brackets_outside_quotes = len(
+        re.findall(r"(?m)^\s*(?:if|otherwise if|while|now|let|decide on)\b[^\n]*\[[^\]\n]+\]", no_q)
+    )
+    literal_say_vars = len(
+        re.findall(
+            r'\bsay\s+"(?:a\d+|local_\d+|global_\d+|gvar_\d+|entry\s+\d+\s+of\s+row\s+[^"]+)"',
+            source_text,
+        )
+    )
+    self_assignments = len(
+        re.findall(r"(?m)^\s*now\s+([a-zA-Z0-9_ ]+?)\s+is\s+\1\s*[;.]?\s*$", no_q)
+    )
+
     counts = {
         "c_style_fns": c_style_fns,
         "bad_i7_ops": bad_ops,
@@ -126,5 +149,10 @@ def validate_i7_source(source_text: str, story_name: str = "story.ni") -> LintRe
         "unbalanced_file_quotes": unbalanced_file_quotes,
         "blank_lines_in_quotes": blank_lines_in_quotes,
         "unbalanced_inline_ifs": unbalanced_inline_ifs,
+        "tautological_conditions": tautological_conditions,
+        "degenerate_loops": degenerate_loops,
+        "brackets_outside_quotes": brackets_outside_quotes,
+        "literal_say_vars": literal_say_vars,
+        "self_assignments": self_assignments,
     }
     return LintReport(story_name=story_name, issue_counts=counts, total_issues=sum(counts.values()))
