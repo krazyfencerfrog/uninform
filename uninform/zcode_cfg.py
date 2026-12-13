@@ -590,6 +590,22 @@ def find_natural_loops(blocks: Dict[int, BasicBlock], entry: int) -> Dict[int, S
     return loops
 
 
+_INTERNAL_SENTINELS = (
+    "__DEBUG_RULES_",
+    "__HEADER_FLAG__",
+    "__LOOP_",
+    "__CAP__",
+    "__CATCH_FRAME__",
+    "__TABLE_ROW_IS_BLANK__",
+    "__BOOL__:",
+)
+
+
+def _has_internal_sentinel(expr: str) -> bool:
+    """Return True if an expression still contains an internal lifter sentinel."""
+    return any(tok in expr for tok in _INTERNAL_SENTINELS)
+
+
 def _safe_i7_str(s: str) -> str:
     s = s.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
     s = re.sub(r"\n{2,}", "[paragraph break]", s)
@@ -1013,7 +1029,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
     def _res_val(op: Any, stack: List[str]) -> Optional[str]:
         if isinstance(op, tuple) and op[0] == "var":
             if op[1] == 0:
-                return stack.pop() if stack else None
+                return stack.pop() if stack else "0"
             if op[1] in sw_aliases:
                 return sw_aliases[op[1]]
             if op[1] in local_exprs:
@@ -1440,7 +1456,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 elif (fn * scale) in getattr(lifter, "pronoun_say_addrs", {}):
                     stmts.append(f'say "{lifter.pronoun_say_addrs[fn * scale]}"')
                 elif lifter.place_in_scope_fn and fn == lifter.place_in_scope_fn:
-                    sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
+                    sc_o = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack) or "0"
                     stmts.append(f"place {sc_o} in scope")
                 elif fn != getattr(lifter, "db_rule_fn", None) and lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     inlined_say = False
@@ -1557,11 +1573,11 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     (getattr(lifter, "scope_within_fn", None) and fn == lifter.scope_within_fn)
                     or ("deciding the scope" in heading.lower() and lifter.resolve_object_name(zi.ops[1]))
                 ):
-                    sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
+                    sc_o = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack) or "0"
                     lifter.scope_within_fn = fn
                     stmts.append(f"place the contents of {sc_o} in scope")
                 elif getattr(lifter, "place_in_scope_fn", None) and fn == lifter.place_in_scope_fn:
-                    sc_o = lifter.resolve_object_name(zi.ops[1]) or str(zi.ops[1])
+                    sc_o = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack) or "0"
                     stmts.append(f"place {sc_o} in scope")
                 elif _is_print_snippet_z(lifter, fn):
                     pc_v = getattr(lifter, "players_command_var", None)
@@ -2725,7 +2741,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         lines.append("repeat with item running through things:")
                         for bl in body_lines:
                             lines.append("\t" + bl)
-                    elif hdr_cond and not hdr_cond.startswith("__LOOP_"):
+                    elif hdr_cond and not _has_internal_sentinel(hdr_cond):
                         loop_c = _negate_simple(hdr_cond) if hdr_blk.true_target == exit_blk else hdr_cond
                         loop_c = _negate_simple(loop_c[5:-1]) if (loop_c.startswith("not (") and loop_c.endswith(")")) else loop_c
                         if re.match(r"^(?:the\s+)?(?:item|noun)\s+is\s+not\s+0$", loop_c, re.IGNORECASE):
@@ -2802,7 +2818,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 else_lines = _lift_region(f_blk, merge if merge is not None else stop, depth + 1) if (f_blk is not None and f_blk != merge and f_blk != stop) else []
                 visited_region.update(visited_after_then)
 
-                if cond and ("__TABLE_ROW_IS_BLANK__" in cond or "__HEADER_FLAG__" in cond or "__CAP__" in cond or "__CATCH_FRAME__" in cond):
+                if cond and _has_internal_sentinel(cond):
                     lines.extend(then_lines if then_lines else else_lines)
                 elif cond and (then_lines or else_lines):
                     if then_lines and else_lines:

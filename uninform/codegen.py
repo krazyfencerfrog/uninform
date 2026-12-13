@@ -56,8 +56,9 @@ def _safe_i7_string(s: str) -> str:
     """
     if not s:
         return ""
-    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = s.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
     s = re.sub(r"\n{2,}", "[paragraph break]", s)
+    s = s.replace("\n", "[line break]")
     s = s.replace('"', "'")
 
     res = []

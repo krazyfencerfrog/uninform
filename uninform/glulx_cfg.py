@@ -177,6 +177,9 @@ def find_glulx_natural_loops(blocks: Dict[int, GlulxBasicBlock], entry: int) -> 
 
 
 def _safe_str(s: str) -> str:
+    s = s.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    s = re.sub(r"\n{2,}", "[paragraph break]", s)
+    s = s.replace("\n", "[line break]")
     return s.replace('"', "'")
 
 
