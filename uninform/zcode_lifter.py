@@ -1170,7 +1170,7 @@ class ZCodeLifter:
                     if sub_a < len(self.data) - 20 and self.data[sub_a + 11] == 0x23:
                         self.test_attr_setters[pk_fn] = "damning"
                     else:
-                        self.test_attr_setters[pk_fn] = "concealing" 
+                        self.test_attr_setters[pk_fn] = "concealing"
         REL_VERB_MAP = {
             "affecting": ("affect", "affects"),
             "protection": ("protect", "protects"),

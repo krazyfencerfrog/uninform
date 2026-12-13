@@ -13,7 +13,7 @@ import struct
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
-BRANCH_OPS = {"jz", "jnz", "jeq", "jne", "jlt", "jgt", "jle", "jge"}
+BRANCH_OPS = {"jz", "jnz", "jeq", "jne", "jlt", "jgt", "jle", "jge", "jltu", "jgeu", "jgtu", "jleu", "jfeq", "jfne", "jflt", "jfle", "jfgt", "jfge", "jisnan", "jisinf"}
 TERM_OPS = {"return", "tailcall", "quit", "restart", "throw"}
 
 
@@ -1631,6 +1631,38 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     if ts_v:
                         stmts.append(f'say "[{ts_v}]"')
                     continue
+                if fn_a == getattr(lifter, "real_say_addr", None) and args:
+                    from uninform.glulx_lifter import format_ieee754_float
+                    rv_s = format_ieee754_float(args[0].val) if args[0].kind == "const" else _fmt_op(args[0], sim_stack)
+                    if rv_s:
+                        if rv_s[0].isdigit() or rv_s[0] == "-":
+                            stmts.append(f'say "{rv_s}"')
+                        else:
+                            stmts.append(f'say "[{rv_s}]"')
+                    continue
+                if fn_a in getattr(lifter, "real_binop_addrs", {}) and len(args) >= 2:
+                    from uninform.glulx_lifter import format_ieee754_float
+                    sym_rb = lifter.real_binop_addrs[fn_a]
+                    ra0 = format_ieee754_float(args[0].val) if args[0].kind == "const" else (_fmt_op(args[0], sim_stack) or "0.0")
+                    ra1 = format_ieee754_float(args[1].val) if args[1].kind == "const" else (_fmt_op(args[1], sim_stack) or "0.0")
+                    r_expr = f"({ra0} {sym_rb} {ra1})"
+                    if dst_o.kind == "stack":
+                        sim_stack.append(r_expr)
+                    elif dst_o.kind == "local" and dst_o.val not in active_loop_locals:
+                        local_exprs[dst_o.val] = r_expr
+                    elif dst_o.kind == "ram":
+                        temp_ram_exprs[dst_o.val] = r_expr
+                    continue
+                if fn_a == getattr(lifter, "real_cmp_addr", None) and len(args) >= 2:
+                    from uninform.glulx_lifter import format_ieee754_float
+                    ca0 = format_ieee754_float(args[0].val) if args[0].kind == "const" else (_fmt_op(args[0], sim_stack) or "0.0")
+                    ca1 = format_ieee754_float(args[1].val) if args[1].kind == "const" else (_fmt_op(args[1], sim_stack) or "0.0")
+                    rc_tok = f"__REAL_CMP__:{ca0}|{ca1}"
+                    if dst_o.kind == "stack":
+                        sim_stack.append(rc_tok)
+                    elif dst_o.kind == "local" and dst_o.val not in active_loop_locals:
+                        local_exprs[dst_o.val] = rc_tok
+                    continue
                 if fn_a == getattr(lifter, "text_ty_say_addr", None) and args:
                     txt_v = _fmt_op(args[0], sim_stack)
                     if txt_v:
@@ -1876,6 +1908,96 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     stmts.append(f"{verb} {lifter.ram_to_var[dst.val]} by {inst.operands[1].val}")
                 continue
 
+            if nm in ("fadd", "fsub", "fmul", "fdiv", "fmod", "pow", "atan2") and len(inst.operands) >= 3:
+                from uninform.glulx_lifter import format_ieee754_float
+                dst = inst.operands[2]
+                v_lhs = format_ieee754_float(inst.operands[0].val) if inst.operands[0].kind == "const" else (_fmt_op(inst.operands[0], sim_stack) or "0.0")
+                v_rhs = format_ieee754_float(inst.operands[1].val) if inst.operands[1].kind == "const" else (_fmt_op(inst.operands[1], sim_stack) or "0.0")
+                if nm in ("fadd", "fsub", "fmul", "fdiv"):
+                    f_sym = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}[nm]
+                    f_expr = f"({v_lhs} {f_sym} {v_rhs})"
+                elif nm == "fmod":
+                    f_expr = f"(remainder after dividing {v_lhs} by {v_rhs})"
+                elif nm == "pow":
+                    f_expr = f"({v_lhs} to the power {v_rhs})"
+                else:
+                    f_expr = f"({v_lhs})"
+                if dst.kind == "stack":
+                    sim_stack.append(f_expr)
+                elif dst.kind == "local" and dst.val not in active_loop_locals:
+                    local_exprs[dst.val] = f_expr
+                elif dst.kind == "ram":
+                    temp_ram_exprs[dst.val] = f_expr
+                continue
+
+            if nm in ("numtof", "ftonumz", "ftonumn", "ceil", "floor", "sqrt", "exp", "log", "sin", "cos", "tan", "asin", "acos", "atan") and len(inst.operands) >= 2:
+                from uninform.glulx_lifter import format_ieee754_float
+                dst = inst.operands[1]
+                if nm == "numtof":
+                    v_in = f"{inst.operands[0].val}.0" if inst.operands[0].kind == "const" else (_fmt_op(inst.operands[0], sim_stack) or "0.0")
+                    u_expr = v_in
+                else:
+                    v_in = format_ieee754_float(inst.operands[0].val) if inst.operands[0].kind == "const" else (_fmt_op(inst.operands[0], sim_stack) or "0.0")
+                    u_map = {
+                        "ftonumz": f"({v_in} to the nearest whole number)",
+                        "ftonumn": f"({v_in} to the nearest whole number)",
+                        "ceil": f"(ceiling of {v_in})",
+                        "floor": f"(floor of {v_in})",
+                        "sqrt": f"(square root of {v_in})",
+                        "exp": f"(exponential of {v_in})",
+                        "log": f"(logarithm of {v_in})",
+                        "sin": f"(sine of {v_in})",
+                        "cos": f"(cosine of {v_in})",
+                        "tan": f"(tangent of {v_in})",
+                        "asin": f"(arcsine of {v_in})",
+                        "acos": f"(arccosine of {v_in})",
+                        "atan": f"(arctangent of {v_in})",
+                    }
+                    u_expr = u_map.get(nm, v_in)
+                if dst.kind == "stack":
+                    sim_stack.append(u_expr)
+                elif dst.kind == "local" and dst.val not in active_loop_locals:
+                    local_exprs[dst.val] = u_expr
+                elif dst.kind == "ram":
+                    temp_ram_exprs[dst.val] = u_expr
+                continue
+
+            if nm in ("neg", "bitnot", "copyb", "copys", "sexb", "sexs") and len(inst.operands) >= 2:
+                dst = inst.operands[1]
+                v0_u = str(inst.operands[0].val) if inst.operands[0].kind == "const" else (_fmt_op(inst.operands[0], sim_stack) or "0")
+                u_val = f"(0 - {v0_u})" if nm == "neg" else v0_u
+                if dst.kind == "stack":
+                    sim_stack.append(u_val)
+                elif dst.kind == "local" and dst.val not in active_loop_locals:
+                    local_exprs[dst.val] = u_val
+                continue
+
+            if nm in ("bitand", "bitor", "bitxor", "shiftl", "sshiftr", "ushiftr") and len(inst.operands) >= 3:
+                dst = inst.operands[2]
+                v_l = str(inst.operands[0].val) if inst.operands[0].kind == "const" else (_fmt_op(inst.operands[0], sim_stack) or "0")
+                v_r = str(inst.operands[1].val) if inst.operands[1].kind == "const" else (_fmt_op(inst.operands[1], sim_stack) or "0")
+                if dst.kind == "stack":
+                    sim_stack.append(v_l)
+                elif dst.kind == "local" and dst.val not in active_loop_locals:
+                    local_exprs[dst.val] = v_l
+                continue
+
+            if nm in ("aloadb", "aloads", "astoreb", "astores") and len(inst.operands) >= 3:
+                if nm in ("aloadb", "aloads"):
+                    dst = inst.operands[2]
+                    if dst.kind == "stack":
+                        sim_stack.append("0")
+                continue
+
+            if nm in ("quit", "restart", "save", "restore", "saveundo", "restoreundo", "verify", "nop", "stkswap", "stkcount", "stkpeek", "stkroll", "stkcopy", "tailcall"):
+                if nm == "stkswap" and len(sim_stack) >= 2:
+                    sim_stack[-1], sim_stack[-2] = sim_stack[-2], sim_stack[-1]
+                elif nm == "stkpeek" and len(inst.operands) >= 2 and inst.operands[1].kind == "stack":
+                    sim_stack.append(sim_stack[-1] if sim_stack else "0")
+                elif nm in ("stkcount", "save", "restore", "saveundo", "restoreundo", "verify") and inst.operands and inst.operands[-1].kind == "stack":
+                    sim_stack.append("0")
+                continue
+
             if nm == "glk" and len(inst.operands) >= 2 and inst.operands[0].kind == "const":
                 sel = inst.operands[0].val
                 n_args = inst.operands[1].val if inst.operands[1].kind == "const" else 0
@@ -1949,7 +2071,20 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                                 cond = f"{v0} is not nothing"
                             else:
                                 cond = f"{v0} is not 0"
-                elif nm in ("jeq", "jne", "jlt", "jgt", "jle", "jge") and len(inst.operands) >= 3:
+                elif nm in ("jfeq", "jfne", "jflt", "jfle", "jfgt", "jfge") and len(inst.operands) >= 3:
+                    from uninform.glulx_lifter import format_ieee754_float
+                    f_lhs = format_ieee754_float(inst.operands[0].val) if inst.operands[0].kind == "const" else (_fmt_op(inst.operands[0], sim_stack) or "0.0")
+                    f_rhs = format_ieee754_float(inst.operands[1].val) if inst.operands[1].kind == "const" else (_fmt_op(inst.operands[1], sim_stack) or "0.0")
+                    f_sym = {
+                        "jfeq": "is", "jfne": "is not",
+                        "jflt": "is less than", "jfgt": "is greater than",
+                        "jfle": "is at most", "jfge": "is at least",
+                    }[nm]
+                    cond = f"{f_lhs} {f_sym} {f_rhs}"
+                elif nm in ("jisnan", "jisinf") and len(inst.operands) >= 2:
+                    _ = _fmt_op(inst.operands[0], sim_stack)
+                    cond = "__DEBUG_RULES_FALSE__"
+                elif nm in ("jeq", "jne", "jlt", "jgt", "jle", "jge", "jltu", "jgeu", "jgtu", "jleu") and len(inst.operands) >= 3:
                     _va_addr = getattr(lifter, "var_action_addr", None)
                     if nm in ("jeq", "jne") and _va_addr and inst.operands[0].kind == "ram" and inst.operands[0].val == _va_addr and inst.operands[1].kind == "const":
                         cond = "__DEBUG_RULES_ZERO__" if nm == "jeq" else "__DEBUG_RULES_FALSE__"
@@ -1963,7 +2098,20 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         continue
                     lhs = _fmt_op(inst.operands[0], sim_stack)
                     rhs = _fmt_op(inst.operands[1], sim_stack)
-                    sym = {"jeq": "is", "jne": "is not", "jlt": "<", "jgt": ">", "jle": "is at most", "jge": "is at least"}[nm]
+                    sym = {
+                        "jeq": "is", "jne": "is not",
+                        "jlt": "<", "jgt": ">", "jle": "is at most", "jge": "is at least",
+                        "jltu": "<", "jgtu": ">", "jleu": "is at most", "jgeu": "is at least",
+                    }[nm]
+                    if isinstance(lhs, str) and lhs.startswith("__REAL_CMP__:") and rhs == "0":
+                        _rc_a, _rc_b = lhs.split(":", 1)[1].split("|", 1)
+                        _rc_sym = {
+                            "jeq": "is", "jne": "is not",
+                            "jlt": "is less than", "jgt": "is greater than",
+                            "jle": "is at most", "jge": "is at least",
+                        }.get(nm, "is")
+                        cond = f"{_rc_a} {_rc_sym} {_rc_b}"
+                        continue
                     from uninform.zcode_cfg import try_format_time_comparison
                     t_cmp = try_format_time_comparison(lhs, sym, rhs)
                     if t_cmp:

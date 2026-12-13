@@ -3246,3 +3246,47 @@ Instead of examining the scroll:
     )
     rep = DifferentialTester(runner).compare(b_6l38, b_recomp, wt)
     assert rep.matches, f"6L38 cross-version mismatch ({fmt}): {rep.summary}"
+
+
+@pytest.mark.skipif(
+    not (NI_BIN and I6_BIN and GLULXE_BIN),
+    reason="Inform 7 compiler or Glulxe interpreter not available",
+)
+def test_batch17_glulx_real_numbers_and_fp_arithmetic_differential(tmp_path):
+    """Batch 17: verify Glulx IEEE-754 real number globals, arithmetic (+, -, *, /), comparisons, and printing."""
+    src = """"Float Lab" by "Tester"
+
+The Scale Room is a room. "A room with a precision scale."
+The reading is a real number that varies. The reading is 2.5.
+The target is a real number that varies. The target is 5.0.
+
+Instead of waiting:
+	now reading is reading + 1.25;
+	if reading is greater than target:
+		say "Over target: [reading].";
+	otherwise:
+		say "Scale shows [reading].".
+
+Instead of jumping:
+	now reading is reading * 2.0;
+	now reading is reading - 1.5;
+	now reading is reading / 2.0;
+	say "Adjusted: [reading].".
+"""
+    b1 = compile_source(src, target_format="glulx", build_dir=tmp_path / "b17_fp_1")
+    m1 = StoryAnalyzer(parse_glulx(b1.read_bytes())).analyze()
+    d1 = decompile_to_source(m1)
+
+    assert "real number that varies" in d1
+    assert "2.5" in d1 and "5.0" in d1
+    assert "decide on 0." not in d1
+
+    b2 = compile_source(d1, target_format="glulx", build_dir=tmp_path / "b17_fp_2")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    cmds = ["wait", "wait", "wait", "jump"]
+    wt = Walkthrough("b17_fp", "Verify Glulx real number arithmetic parity", "explore", cmds)
+    rep = DifferentialTester(runner).compare(b1, b2, wt)
+    assert rep.matches, f"Batch 17 Glulx real number mismatch: {rep.summary}"
+    recomp_out = runner.run(b2, cmds).raw_output
+    for expected in ("Scale shows 3.75.", "Scale shows 5.0.", "Over target: 6.25.", "Adjusted: 5.5."):
+        assert expected in recomp_out, f"Missing {expected!r} in recomp output"

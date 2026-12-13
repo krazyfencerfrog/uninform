@@ -30,7 +30,7 @@ from uninform.lifter_common import (
 
 
 # Glulx opcodes: (name, operand_count)
-GLULX_OPCODES = {
+GLULX_OPCODES: Dict[int, Tuple[str, int]] = {
     0x00: ("nop", 0),
     0x10: ("add", 3),
     0x11: ("sub", 3),
@@ -76,22 +76,32 @@ GLULX_OPCODES = {
     0x4D: ("astores", 3),
     0x4E: ("astoreb", 3),
     0x4F: ("astorebit", 3),
+    0x50: ("stkcount", 1),
+    0x51: ("stkpeek", 2),
+    0x52: ("stkswap", 0),
+    0x53: ("stkroll", 2),
+    0x54: ("stkcopy", 1),
     0x70: ("streamchar", 1),
     0x71: ("streamnum", 1),
     0x72: ("streamstr", 1),
     0x73: ("streamunichar", 1),
     0x100: ("gestalt", 3),
-    0x101: ("initfind", 4),
-    0x102: ("mzero", 2),
-    0x103: ("mcopy", 3),
-    0x104: ("malloc", 2),
-    0x105: ("mfree", 1),
+    0x101: ("debugtrap", 1),
+    0x102: ("getmemsize", 1),
+    0x103: ("setmemsize", 2),
+    0x104: ("jumpabs", 1),
     0x110: ("random", 2),
     0x111: ("setrandom", 1),
-    0x180: ("accelfunc", 2),
-    0x181: ("accelparam", 2),
-    0x120: ("numfind", 6),
-    0x121: ("stringfind", 6),
+    0x120: ("quit", 0),
+    0x121: ("verify", 1),
+    0x122: ("restart", 0),
+    0x123: ("save", 2),
+    0x124: ("restore", 2),
+    0x125: ("saveundo", 1),
+    0x126: ("restoreundo", 1),
+    0x127: ("protect", 2),
+    0x128: ("hasundo", 1),
+    0x129: ("discardundo", 0),
     0x130: ("glk", 3),
     0x140: ("getstringtbl", 1),
     0x141: ("setstringtbl", 1),
@@ -104,7 +114,58 @@ GLULX_OPCODES = {
     0x161: ("callfi", 3),
     0x162: ("callfii", 4),
     0x163: ("callfiii", 5),
+    0x170: ("mzero", 2),
+    0x171: ("mcopy", 3),
+    0x178: ("malloc", 2),
+    0x179: ("mfree", 1),
+    0x180: ("accelfunc", 2),
+    0x181: ("accelparam", 2),
+    0x190: ("numtof", 2),
+    0x191: ("ftonumz", 2),
+    0x192: ("ftonumn", 2),
+    0x198: ("ceil", 2),
+    0x199: ("floor", 2),
+    0x1A0: ("fadd", 3),
+    0x1A1: ("fsub", 3),
+    0x1A2: ("fmul", 3),
+    0x1A3: ("fdiv", 3),
+    0x1A4: ("fmod", 4),
+    0x1A8: ("sqrt", 2),
+    0x1A9: ("exp", 2),
+    0x1AA: ("log", 2),
+    0x1AB: ("pow", 3),
+    0x1B0: ("sin", 2),
+    0x1B1: ("cos", 2),
+    0x1B2: ("tan", 2),
+    0x1B3: ("asin", 2),
+    0x1B4: ("acos", 2),
+    0x1B5: ("atan", 2),
+    0x1B6: ("atan2", 3),
+    0x1C0: ("jfeq", 4),
+    0x1C1: ("jfne", 4),
+    0x1C2: ("jflt", 3),
+    0x1C3: ("jfle", 3),
+    0x1C4: ("jfgt", 3),
+    0x1C5: ("jfge", 3),
+    0x1C8: ("jisnan", 2),
+    0x1C9: ("jisinf", 2),
 }
+
+
+def format_ieee754_float(u32: int) -> str:
+    """Decode a 32-bit IEEE-754 float bit pattern into a clean Inform 7 real number literal."""
+    import math
+    val = struct.unpack(">f", struct.pack(">I", u32 & 0xFFFFFFFF))[0]
+    if math.isnan(val):
+        return "0.0"
+    if math.isinf(val):
+        return "-999999.0" if val < 0 else "999999.0"
+    if val == 0.0:
+        return "0.0"
+    s = f"{val:.7g}"
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    return s
 
 
 
@@ -297,6 +358,11 @@ class GlulxLifter:
             self.var_action_addr = max(_act_ram_votes, key=_act_ram_votes.get)
         self.table_to_var: Dict[Tuple[int, int], str] = {}
         self.var_types: Dict[str, str] = {}
+        self.real_binop_addrs: Dict[int, str] = {}
+        self.real_cmp_addr: Optional[int] = None
+        self.real_say_addr: Optional[int] = None
+        self.num_to_real_addr: Optional[int] = None
+        self.real_to_num_addr: Optional[int] = None
         self.quip_to_name: Dict[int, str] = {}
         self.quip_dispatcher_addr: Optional[int] = None
         self.quip_avail_addr: Optional[int] = None
@@ -858,6 +924,7 @@ class GlulxLifter:
         truth_slots_g: Set[int] = set()
         math_slots_g: Set[int] = set()
         time_slots_g: Set[int] = set()
+        real_slots_g: Set[int] = set()
         scan_routines_g = [self._unwrap_kernel_routine(a) for a in getattr(self.story, "rule_routines", {}).values()]
         seen_scan_g = set(scan_routines_g)
         for obj_g in getattr(self.story, "objects", []):
@@ -899,12 +966,29 @@ class GlulxLifter:
                                 else:
                                     math_slots_g.add(s_op.val)
                             elif ni_g.name == "callfii" and len(ni_g.operands) >= 4 and ni_g.operands[1].kind == "stack":
-                                txt_cand = ni_g.operands[2]
-                                if txt_cand.kind == "const" and self.ramstart <= txt_cand.val < len(self.data) - 8:
-                                    tag_c = struct.unpack(">I", self.data[txt_cand.val:txt_cand.val+4])[0]
-                                    if tag_c in (0x23, 0x24, 0x60, 0x61):
-                                        copy_glx[ni_g.operands[0].val] = copy_glx.get(ni_g.operands[0].val, 0) + 1
-                                        text_slots_g.add(s_op.val)
+                                fn_f2 = ni_g.operands[0].val if ni_g.operands[0].kind == "const" else 0
+                                sub_f2 = self.disassemble_routine(fn_f2, max_instructions=10, strict_return=False) if 0x100 <= fn_f2 < self.ramstart else []
+                                f2_ops = [si.name for si in sub_f2]
+                                if len(f2_ops) <= 4 and any(op_r in f2_ops for op_r in ("fadd", "fsub", "fmul", "fdiv")):
+                                    for op_r, sym_r in (("fadd", "+"), ("fsub", "-"), ("fmul", "*"), ("fdiv", "/")):
+                                        if op_r in f2_ops:
+                                            self.real_binop_addrs[fn_f2] = sym_r
+                                            break
+                                    real_slots_g.add(s_op.val)
+                                elif any(op_r in f2_ops for op_r in ("jflt", "jfeq", "jfgt", "jfle", "jfge", "jisnan")):
+                                    self.real_cmp_addr = fn_f2
+                                    real_slots_g.add(s_op.val)
+                                    if idx_g >= 1 and ins_g[idx_g - 1].name == "aload" and len(ins_g[idx_g - 1].operands) >= 3:
+                                        pb_op, ps_op, pd_op = ins_g[idx_g - 1].operands[:3]
+                                        if pb_op.kind == "const" and pb_op.val == b_op.val and ps_op.kind == "const" and pd_op.kind == "stack":
+                                            real_slots_g.add(ps_op.val)
+                                else:
+                                    txt_cand = ni_g.operands[2]
+                                    if txt_cand.kind == "const" and self.ramstart <= txt_cand.val < len(self.data) - 8:
+                                        tag_c = struct.unpack(">I", self.data[txt_cand.val:txt_cand.val+4])[0]
+                                        if tag_c in (0x23, 0x24, 0x60, 0x61):
+                                            copy_glx[ni_g.operands[0].val] = copy_glx.get(ni_g.operands[0].val, 0) + 1
+                                            text_slots_g.add(s_op.val)
                             elif ni_g.name == "callfi" and len(ni_g.operands) >= 3 and ni_g.operands[1].kind == "stack":
                                 fn_s = ni_g.operands[0].val
                                 if fn_s not in self.def_art_addrs and fn_s not in self.test_attr_helpers:
@@ -920,6 +1004,23 @@ class GlulxLifter:
                                     elif "<no time>" in strs_s or {"am", "pm"}.issubset(strs_s) or {" am", " pm"}.issubset(strs_s):
                                         self.print_time_of_day_addr = fn_s
                                         time_slots_g.add(s_op.val)
+                                    elif (
+                                        any(si.name in ("jisnan", "jisinf", "ftonumz", "ftonumn", "fadd", "fsub", "fmul", "fdiv") for si in sub_s)
+                                        or (
+                                            len(sub_s) <= 3
+                                            and sub_s
+                                            and sub_s[0].name == "callfi"
+                                            and sub_s[0].operands
+                                            and sub_s[0].operands[0].kind == "const"
+                                            and 0x100 <= sub_s[0].operands[0].val < self.ramstart
+                                            and any(
+                                                si2.name in ("jisnan", "jisinf", "ftonumz", "ftonumn", "fsub", "fmul", "fdiv")
+                                                for si2 in self.disassemble_routine(sub_s[0].operands[0].val, max_instructions=25, strict_return=False)
+                                            )
+                                        )
+                                    ):
+                                        self.real_say_addr = fn_s
+                                        real_slots_g.add(s_op.val)
                                     elif any(si.name == "streamnum" for si in sub_s):
                                         math_slots_g.add(s_op.val)
                                     elif ni_g.operands[2].mode == 0 and any(si.name in ("streamstr", "streamchar", "glk", "call", "callf", "callfi", "callfii", "callfiii") for si in sub_s):
@@ -988,6 +1089,8 @@ class GlulxLifter:
                             init_str = "{" + ", ".join(_vals_g) + "}"
                 if is_list_init:
                     self.gv_var_info[vname_g] = (list_decl_g, init_str)
+                elif sl_g in real_slots_g:
+                    self.gv_var_info[vname_g] = ("real number that varies", format_ieee754_float(wv_g))
                 elif sl_g in time_slots_g:
                     self.gv_var_info[vname_g] = ("time that varies", format_minutes_as_time(wv_g))
                 elif is_text_init or (sl_g in text_slots_g and sl_g not in math_slots_g):
@@ -3014,6 +3117,11 @@ class GlulxLifter:
             batch6_rams = {a for a in (self.var_score_addr, self.turns_ram_addr, self.time_ram_addr) if a}
             if getattr(self, "mstvo_addr", None):
                 batch6_fns.add(self.mstvo_addr)
+            if getattr(self, "real_say_addr", None):
+                batch6_fns.add(self.real_say_addr)
+            if getattr(self, "real_cmp_addr", None):
+                batch6_fns.add(self.real_cmp_addr)
+            batch6_fns.update(getattr(self, "real_binop_addrs", {}).keys())
             has_batch6_op = (
                 "supplying a missing" in heading.lower()
                 or heading.lower().startswith("setting action variables")
@@ -3514,4 +3622,3 @@ class GlulxLifter:
             return f"now {obj_name} is {attr_name}"
 
         return None
-

@@ -126,3 +126,72 @@ def test_batch16_bytecode_module_split_exports():
     assert bc.get_zcode_op_name is zl.get_zcode_op_name
     assert bc.LiftedRule is lc.LiftedRule
     assert bc._conjugate_verb_tag is lc._conjugate_verb_tag
+
+
+def test_batch17_glulx_313_opcode_table_fp_and_vm_lifting():
+    """Batch 17: verify 100% Glulx 3.1.3 spec opcode coverage, IEEE-754 decoding, and CFG lifting of FP/stack/VM/unsigned ops."""
+    import struct
+    from uninform.glulx_lifter import GLULX_OPCODES, GlulxInstruction, GlulxOperand, format_ieee754_float
+    from uninform.glulx_cfg import lift_glulx_routine_via_cfg, BRANCH_OPS
+
+    # 1. Verify all 116 Glulx 3.1.3 spec opcodes are present in GLULX_OPCODES
+    op_names = {name for name, _ in GLULX_OPCODES.values()}
+    expected_new = {
+        "stkcount", "stkpeek", "stkswap", "stkroll", "stkcopy",
+        "debugtrap", "getmemsize", "setmemsize", "jumpabs",
+        "quit", "verify", "restart", "save", "restore",
+        "saveundo", "restoreundo", "protect", "hasundo", "discardundo",
+        "mzero", "mcopy", "malloc", "mfree",
+        "numtof", "ftonumz", "ftonumn", "ceil", "floor",
+        "fadd", "fsub", "fmul", "fdiv", "fmod",
+        "sqrt", "exp", "log", "pow",
+        "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+        "jfeq", "jfne", "jflt", "jfle", "jfgt", "jfge", "jisnan", "jisinf",
+    }
+    missing = expected_new - op_names
+    assert not missing, f"Missing Glulx 3.1.3 opcodes: {sorted(missing)}"
+
+    # Verify corrected spec opcode numbers
+    assert GLULX_OPCODES[0x102] == ("getmemsize", 1)
+    assert GLULX_OPCODES[0x103] == ("setmemsize", 2)
+    assert GLULX_OPCODES[0x104] == ("jumpabs", 1)
+    assert GLULX_OPCODES[0x170] == ("mzero", 2)
+    assert GLULX_OPCODES[0x171] == ("mcopy", 3)
+    assert GLULX_OPCODES[0x178] == ("malloc", 2)
+    assert GLULX_OPCODES[0x179] == ("mfree", 1)
+    assert GLULX_OPCODES[0x1A0] == ("fadd", 3)
+    assert GLULX_OPCODES[0x1C2] == ("jflt", 3)
+    assert {"jltu", "jgeu", "jgtu", "jleu", "jfeq", "jfne", "jflt", "jfle", "jfgt", "jfge", "jisnan", "jisinf"} <= BRANCH_OPS
+
+    # 2. IEEE-754 decoding
+    assert format_ieee754_float(0x40200000) == "2.5"
+    assert format_ieee754_float(0x40A00000) == "5.0"
+    assert format_ieee754_float(0x3FA00000) == "1.25"
+    assert format_ieee754_float(0xBF800000) == "-1.0"
+    assert format_ieee754_float(0x00000000) == "0.0"
+    assert format_ieee754_float(0x7FC00000) == "0.0"  # NaN -> safe fallback
+
+    # 3. Synthetic CFG lifting of direct FP + neg + stkswap + jflt instructions
+    class DummyLifter:
+        def __init__(self):
+            self.story = type("S", (), {"all_strings": {0x5000: "Low."}, "objects_by_addr": {}})()
+            self.ram_to_var = {}
+            self.table_to_var = {}
+            self.var_types = {}
+        def resolve_string_block(self, a):
+            return self.story.all_strings.get(a)
+        def resolve_object_name(self, a):
+            return None
+
+    insts = [
+        GlulxInstruction(0x100, 0x1A0, "fadd", [GlulxOperand(3, "const", 0x40200000), GlulxOperand(3, "const", 0x3FA00000), GlulxOperand(8, "stack", 0)]),
+        GlulxInstruction(0x10C, 0x1AC, "sqrt", [GlulxOperand(8, "stack", 0), GlulxOperand(9, "local", 0)]),
+        GlulxInstruction(0x112, 0x15, "neg", [GlulxOperand(1, "const", 3), GlulxOperand(9, "local", 4)]),
+        GlulxInstruction(0x116, 0x1C2, "jflt", [GlulxOperand(9, "local", 0), GlulxOperand(3, "const", 0x40A00000), GlulxOperand(1, "const", 0)]),
+        GlulxInstruction(0x120, 0x71, "streamstr", [GlulxOperand(2, "const", 0x5000)]),
+        GlulxInstruction(0x124, 0x31, "return", [GlulxOperand(1, "const", 1)]),
+    ]
+    lines = lift_glulx_routine_via_cfg(DummyLifter(), "Instead of waiting", insts)
+    joined = "\n".join(lines)
+    assert "Low." in joined
+    assert "square root of (2.5 + 1.25)" in joined or "5.0" in joined

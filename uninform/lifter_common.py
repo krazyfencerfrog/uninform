@@ -264,4 +264,3 @@ def _past_participle(v3: str) -> str:
     if base.endswith("e"):
         return base + "d"
     return base + "ed"
-
