@@ -117,6 +117,15 @@ def _print_story_info(file_path: Path, model: WorldModel) -> None:
 
     print(f"File:     {file_path.name} ({len(raw):,} bytes)")
     print(f"Format:   {fmt}{extra}")
+    if model.metadata.compiler:
+        comp_parts = [model.metadata.compiler]
+        if model.metadata.inform7_version:
+            comp_parts.append(f"I7 {model.metadata.inform7_version}")
+        if model.metadata.inform6_version:
+            comp_parts.append(f"I6 {model.metadata.inform6_version}")
+        if model.metadata.library_version:
+            comp_parts.append(model.metadata.library_version)
+        print(f"Compiler: {' / '.join(comp_parts)}")
     print(f"Title:    {model.metadata.title or 'Untitled'}")
     print(f"Author:   {model.metadata.author or 'Unknown'}")
     if model.metadata.headline:
@@ -133,7 +142,9 @@ def _print_story_info(file_path: Path, model: WorldModel) -> None:
         dats = [r for r in pkg.resources if r.is_data]
         cover_s = "yes" if pkg.cover_image else "no"
         print(f"Media:    cover={cover_s}, {len(pics)} picture(s), {len(snds)} sound(s), {len(dats)} data chunk(s)")
-    if (
+    if model.metadata.compiler_warning:
+        print(f"Warning:  {model.metadata.compiler_warning}")
+    elif (
         sb
         and not sb.startswith(b"Glul")
         and len(model.rules) == 0
@@ -326,6 +337,9 @@ def main() -> None:
         if args.info:
             _print_story_info(args.input, model)
             return
+
+        if model.metadata.compiler_warning:
+            sys.stderr.write(f"Warning: {model.metadata.compiler_warning}\n")
 
         # Compile-readiness lint mode
         if args.lint:

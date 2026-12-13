@@ -91,6 +91,15 @@ class StoryAnalyzer:
 
         # 1. Metadata
         model.metadata = self._extract_metadata()
+        origin = getattr(self.story, "compiler_origin", None)
+        if origin is not None:
+            model.metadata.compiler = origin.compiler
+            model.metadata.vm_format = origin.vm_format
+            model.metadata.vm_version = origin.vm_version
+            model.metadata.inform6_version = origin.inform6_version
+            model.metadata.inform7_version = origin.inform7_version
+            model.metadata.library_version = origin.library_version
+            model.metadata.compiler_warning = origin.warning
         if self.blorb:
             if self.blorb.cover_image:
                 model.has_cover_art = True
@@ -2376,8 +2385,10 @@ class StoryAnalyzer:
                     for t_addr_n, sv in num_vals_found:
                         things_dict[t_addr_n].kov_properties[p_nm] = str(sv)
 
+        # Skip Inform 7 bytecode rule/phrase lifting on confirmed non-Inform-7 binaries
+        _is_non_i7 = origin is not None and not origin.is_inform7
         # Extract SceneQuestions triggers and helper decision phrases in Z-code stories
-        if is_zcode and self.story.raw_data:
+        if is_zcode and self.story.raw_data and not _is_non_i7:
             try:
                 z_lifter = ZCodeLifter(self.story, model)
                 _z_rule_blob = "\n".join(
@@ -2750,7 +2761,7 @@ class StoryAnalyzer:
                     model.variables = updated_vars
 
         # Recursively lift & declare ALL referenced phrase_<hex>, fn_<hex>, rule_<hex>, action_N, and global_N symbols
-        if getattr(self.story, "is_zcode", False) or getattr(self.story, "inform_version", "").startswith("Z-code"):
+        if not _is_non_i7 and (getattr(self.story, "is_zcode", False) or getattr(self.story, "inform_version", "").startswith("Z-code")):
             lifter = ZCodeLifter(self.story, model=model)
             from uninform.zcode_cfg import lift_routine_via_cfg
             existing_headings = {r.heading for r in model.rules}

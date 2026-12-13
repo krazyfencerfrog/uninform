@@ -127,6 +127,11 @@ class Inform7CodeGenerator:
         self.lines = []
         self._chapter_count = 0
 
+        if self.model.metadata.compiler_warning:
+            warn_clean = self.model.metadata.compiler_warning.replace("[", "(").replace("]", ")")
+            self.lines.append(f"[WARNING: {warn_clean}]")
+            self.lines.append("")
+
         # 1. Title and bibliographic header
         title = self.model.metadata.title or "Untitled"
         author = self.model.metadata.author or "Anonymous"

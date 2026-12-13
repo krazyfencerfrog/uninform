@@ -44,6 +44,13 @@ class StoryMetadata:
     genre: str = ""
     description: str = ""
     release_number: Optional[int] = None
+    compiler: str = ""
+    vm_format: str = ""
+    vm_version: str = ""
+    inform6_version: str = ""
+    inform7_version: str = ""
+    library_version: str = ""
+    compiler_warning: str = ""
 
 
 @dataclass

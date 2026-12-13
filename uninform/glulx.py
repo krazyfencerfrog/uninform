@@ -9,7 +9,7 @@ and Inform 7 data representations.
 from dataclasses import dataclass, field
 import struct
 import re
-from typing import Dict, List, Optional, Tuple, Set
+from typing import Any, Dict, List, Optional, Tuple, Set
 
 
 # Standard Inform 7 attributes when symbol table is not available
@@ -153,6 +153,7 @@ class GlulxStory:
     raw_data: bytes = field(default=b"", repr=False)
     is_inform10: bool = False
     z_strings_offset: int = 0
+    compiler_origin: Optional[Any] = None
 
 
 class GlulxError(Exception):
@@ -1214,9 +1215,14 @@ class GlulxParser:
             rule_addr_to_name=rule_addr_to_name,
             custom_kinds=custom_kinds,
             raw_data=self.data,
-            is_inform10=any(
-                o.hardware_name == "(selfobj)" or (o.hardware_name.startswith("(I_") and "_U" in o.hardware_name)
-                for o in objects
+            is_inform10=(
+                _is_i10 := any(
+                    o.hardware_name == "(selfobj)" or (o.hardware_name.startswith("(I_") and "_U" in o.hardware_name)
+                    for o in objects
+                )
+            ),
+            compiler_origin=__import__("uninform.origin", fromlist=["detect_glulx_origin"]).detect_glulx_origin(
+                self.data, objects=objects, strings=self.all_strings.values(), is_inform10=_is_i10
             ),
         )
 

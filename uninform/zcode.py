@@ -1518,9 +1518,15 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                                         if directive not in grammar_directives:
                                             grammar_directives.append(directive)
 
-    # 8.6 Release-mode stripped rulebook pointer array discovery (only when named rule routines are absent)
+    from uninform.origin import detect_zcode_origin
+    compiler_origin = detect_zcode_origin(
+        data, objects=story_objects, strings=all_strings.values(), is_inform10=is_inform10
+    )
+
+    # 8.6 Release-mode stripped rulebook pointer array discovery (only for Inform 7 when named rule routines are absent)
     if (
-        len(rule_routines) < 30
+        compiler_origin.is_inform7
+        and len(rule_routines) < 30
         and not any(k in rule_routines for _, k in rule_strings if k.strip())
         and parser.static_mem > 0x40
     ):
@@ -1592,6 +1598,7 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
         raw_data=data,
         is_inform10=is_inform10,
         z_strings_offset=z_strings_offset,
+        compiler_origin=compiler_origin,
     )
 
 
