@@ -1222,7 +1222,7 @@ class GlulxParser:
                 )
             ),
             compiler_origin=__import__("uninform.origin", fromlist=["detect_glulx_origin"]).detect_glulx_origin(
-                self.data, objects=objects, strings=self.all_strings.values(), is_inform10=_is_i10
+                self.data, objects=objects, strings=self._str_cache.values(), is_inform10=_is_i10
             ),
         )
 

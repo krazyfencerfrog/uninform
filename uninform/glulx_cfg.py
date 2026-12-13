@@ -1105,6 +1105,21 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         tok_p = f"[{o_p}]" if o_p in route_vars else f"[{o_p.removeprefix('the ')}]"
                         stmts.append(f'say "{tok_p}"')
                     continue
+                if fn_a in getattr(lifter, "article_printer_addrs", {}) and args:
+                    from uninform.lifter_common import format_article_say
+                    o_n = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
+                    if o_n and not o_n.startswith("__"):
+                        stmts.append(f'say "{format_article_say(o_n, lifter.article_printer_addrs[fn_a])}"')
+                    continue
+                if getattr(lifter, "preface_by_article_addr", None) and fn_a == lifter.preface_by_article_addr and len(args) >= 2:
+                    from uninform.lifter_common import format_article_say
+                    o_n = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
+                    ac_g = args[1].val if getattr(args[1], "kind", None) == "const" else None
+                    if o_n and not o_n.startswith("__") and ac_g in (0, 1, 2):
+                        cap_g = args[2].val if (len(args) >= 3 and getattr(args[2], "kind", None) == "const") else 0
+                        mode_g = "The" if ac_g == 0 else ("the" if ac_g == 1 else ("A" if cap_g == 1 else "a"))
+                        stmts.append(f'say "{format_article_say(o_n, mode_g)}"')
+                    continue
                 if fn_a in getattr(lifter, "def_art_addrs", ()) and args:
                     o_n = _res_obj(args[0]) or _fmt_op(args[0], sim_stack)
                     if o_n:

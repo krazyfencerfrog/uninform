@@ -1550,9 +1550,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         stmts.append(f"now the player is {'yourself' if o_n in ('the player', 'yourself', 'the yourself') else o_n}")
                 elif fn == getattr(lifter, "print_short_name_fn", None) and len(zi.ops) >= 2:
                     o_p = _res_val(zi.ops[1], stack) or lifter.resolve_object_name(zi.ops[1])
-                    if o_p:
+                    if o_p and not o_p.startswith("__"):
                         tok_p = f"[{o_p}]" if o_p in route_vars else f"[{o_p.removeprefix('the ')}]"
                         stmts.append(f'say "{tok_p}"')
+                elif fn in getattr(lifter, "article_printer_fns", {}) and len(zi.ops) >= 2:
+                    from uninform.lifter_common import format_article_say
+                    o_p = _res_val(zi.ops[1], stack) or lifter.resolve_object_name(zi.ops[1])
+                    if o_p and not o_p.startswith("__"):
+                        mode_a = lifter.article_printer_fns[fn]
+                        stmts.append(f'say "{format_article_say(o_p, mode_a)}"')
                 elif fn in lifter.adj_setters:
                     o_n = lifter.resolve_object_name(zi.ops[1])
                     if o_n:
@@ -1627,6 +1633,20 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     continue
                 fn = zi.ops[0]
                 if fn == getattr(lifter, "db_rule_fn", None):
+                    continue
+                if fn in getattr(lifter, "article_printer_fns", {}) and len(zi.ops) >= 2:
+                    from uninform.lifter_common import format_article_say
+                    o_p = _res_val(zi.ops[1], stack) or lifter.resolve_object_name(zi.ops[1])
+                    if o_p and not o_p.startswith("__"):
+                        stmts.append(f'say "{format_article_say(o_p, lifter.article_printer_fns[fn])}"')
+                    continue
+                if getattr(lifter, "preface_by_article_fn", None) and fn == lifter.preface_by_article_fn and len(zi.ops) >= 3 and isinstance(zi.ops[2], int) and zi.ops[2] in (0, 1, 2):
+                    from uninform.lifter_common import format_article_say
+                    o_p = _res_val(zi.ops[1], stack) or lifter.resolve_object_name(zi.ops[1])
+                    if o_p and not o_p.startswith("__"):
+                        cap_p = zi.ops[3] if (len(zi.ops) >= 4 and isinstance(zi.ops[3], int)) else 0
+                        mode_p = "The" if zi.ops[2] == 0 else ("the" if zi.ops[2] == 1 else ("A" if cap_p == 1 else "a"))
+                        stmts.append(f'say "{format_article_say(o_p, mode_p)}"')
                     continue
                 if len(zi.ops) == 3 and zi.ops[1] == 22 and isinstance(zi.ops[2], int):
                     rb_str = _decode_sa(zi.ops[2] * scale)

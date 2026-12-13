@@ -264,3 +264,24 @@ def _past_participle(v3: str) -> str:
     if base.endswith("e"):
         return base + "d"
     return base + "ed"
+
+
+def format_article_say(expr: str, mode: str) -> str:
+    """Format an Inform 7 say substitution token for a printing veneer routine.
+
+    ``mode`` is one of ``"the"`` (DefArt), ``"The"`` (CDefArt), ``"a"``
+    (InDefArt), ``"A"`` (CInDefArt), or ``"bare"`` (PrintShortName).
+    """
+    raw = expr.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    bare = raw
+    for pfx in ("the ", "The ", "a ", "A ", "an ", "An "):
+        if bare.startswith(pfx):
+            bare = bare[len(pfx):]
+            break
+    if mode == "bare":
+        return f"[{bare}]"
+    if mode in ("the", "The", "a", "A"):
+        return f"[{mode} {bare}]"
+    return f"[{raw}]"

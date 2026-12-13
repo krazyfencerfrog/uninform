@@ -208,6 +208,8 @@ class GlulxLifter:
         self.da_truthstate_addr: Optional[int] = None
         self.gv_var_info: Dict[str, Tuple[str, str]] = {}
         self.def_art_addrs: Set[int] = set()
+        self.preface_by_article_addr: Optional[int] = None
+        self.article_printer_addrs: Dict[int, str] = {}
         self.table_row_corr_addr: Optional[int] = None
         self.table_lookup_addr: Optional[int] = None
         self.table_sort_addr: Optional[int] = None
@@ -818,6 +820,8 @@ class GlulxLifter:
                         sub_i = self.disassemble_routine(fn_c, max_instructions=25)
                         if any(si.name == "aloadbit" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 0x24 for si in sub_i):
                             self.def_art_addrs.add(fn_c)
+
+        self.discover_printing_veneers()
 
         # 9. Discover Variable Table, Offsets, Quips, and Dispatchers
         rule_headings = []
@@ -2367,6 +2371,58 @@ class GlulxLifter:
                     self.rulebook_succeeds_addr = c_addr
                 elif sub_rb[0].operands[1].val == 2:
                     self.rulebook_fails_addr = c_addr
+
+    def discover_printing_veneers(self, extra_candidates: Optional[Set[int]] = None) -> None:
+        """Structurally fingerprint Glulx DefArt, CDefArt, InDefArt, CInDefArt, and PrintShortName."""
+        if self.print_short_name_addr is not None:
+            self.article_printer_addrs[self.print_short_name_addr] = "bare"
+
+        candidates: Set[int] = set(extra_candidates or ())
+        for rw in list(getattr(self.story, "rule_routines", {}).values()):
+            for ins in self.disassemble_routine(rw, max_instructions=90):
+                if ins.name in ("callfi", "callfii", "callfiii", "call") and ins.operands and ins.operands[0].kind == "const":
+                    fn_c = ins.operands[0].val
+                    if 0x100 <= fn_c < self.ramstart:
+                        candidates.add(fn_c)
+
+        excluded = {
+            getattr(self, "db_rule_addr", None),
+            getattr(self, "text_ty_say_addr", None),
+            getattr(self, "move_object_addr", None),
+            getattr(self, "wear_object_addr", None),
+            getattr(self, "make_part_addr", None),
+        } | set(getattr(self, "adj_helpers", {}).keys()) | set(getattr(self, "test_attr_helpers", {}).keys())
+
+        preface_callers: Dict[int, List[Tuple[int, int, int]]] = {}
+        for fn_c in candidates:
+            if fn_c in excluded:
+                continue
+            sub_i = self.disassemble_routine(fn_c, max_instructions=20)
+            if not sub_i:
+                continue
+            for si in sub_i:
+                if si.name in ("callfii", "callfiii") and len(si.operands) >= 4 and si.operands[0].kind == "const":
+                    tgt = si.operands[0].val
+                    a0 = si.operands[1]
+                    a1 = si.operands[2]
+                    if (
+                        0x100 <= tgt < self.ramstart
+                        and tgt != fn_c
+                        and a0.kind == "local" and a0.val == 0
+                        and a1.kind == "const" and a1.val in (0, 1, 2)
+                    ):
+                        cap = si.operands[3].val if (si.name == "callfiii" and len(si.operands) >= 5 and si.operands[3].kind == "const") else 0
+                        preface_callers.setdefault(tgt, []).append((fn_c, a1.val, cap))
+                        break
+
+        for tgt, callers in preface_callers.items():
+            acodes = {ac for _, ac, _ in callers}
+            if len(acodes) >= 2:
+                self.preface_by_article_addr = tgt
+                for fn_c, ac, cap in callers:
+                    mode = "The" if ac == 0 else ("the" if ac == 1 else ("A" if cap == 1 else "a"))
+                    self.article_printer_addrs[fn_c] = mode
+                    self.def_art_addrs.add(fn_c)
 
     def disassemble_routine(self, start_pc: int, max_instructions: int = 150, strict_return: bool = True) -> List[GlulxInstruction]:
         """Disassemble a Glulx routine into a sequence of GlulxInstruction objects."""

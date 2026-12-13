@@ -156,6 +156,8 @@ class ZCodeLifter:
         self.custom_rulebooks: Dict[int, str] = {}
         self.map_route_to_fn: Optional[int] = None
         self.print_short_name_fn: Optional[int] = None
+        self.preface_by_article_fn: Optional[int] = None
+        self.article_printer_fns: Dict[int, str] = {}
         self.thedark_addr: Optional[int] = next(
             (o.addr for o in getattr(story, "objects", []) if (o.short_name or o.hardware_name) == "(darkness object)"),
             None,
@@ -1013,6 +1015,8 @@ class ZCodeLifter:
                             self.print_short_name_fn = fn_ps
                 pc_mr = zi_mr.next_pc
 
+        self.discover_printing_veneers()
+
         # 2b. Discover compiler-generated relation wrapper routines (Rel_Assert, Rel_Deassert, Rel_Test)
         self.rel_assert_fns: Dict[int, str] = {}
         self.rel_deassert_fns: Dict[int, str] = {}
@@ -1749,6 +1753,133 @@ class ZCodeLifter:
         ) or any(
             name in getattr(d, "can_be_conditions", []) for d in getattr(self.model, "doors", {}).values()
         )
+
+    def discover_printing_veneers(self, extra_candidates: Optional[Set[int]] = None) -> None:
+        """Structurally fingerprint DefArt, CDefArt, InDefArt, CInDefArt, and PrintShortName."""
+        from uninform.zcode_cfg import decode_z_inst
+
+        high_mem = self.parser.high_mem
+        data_len = len(self.data)
+        scale = self.scale
+        ver = getattr(self.parser, "version", 8)
+
+        candidates: Set[int] = set(extra_candidates or ())
+        if self.print_short_name_fn is not None:
+            self.article_printer_fns[self.print_short_name_fn] = "bare"
+
+        for r_addr in list(getattr(self.story, "rule_routines", {}).values()):
+            if not (high_mem <= r_addr < data_len - 4):
+                continue
+            n_loc = self.data[r_addr]
+            if n_loc > 15:
+                continue
+            pc = r_addr + 1 + (2 * n_loc if ver <= 4 else 0)
+            for _ in range(120):
+                if pc >= data_len - 1:
+                    break
+                zi = decode_z_inst(self, pc)
+                if not zi:
+                    break
+                if zi.op in ("call_2n", "call_vn", "call_vn2", "call_2s", "call_vs", "call_vs2") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
+                    fn_c = zi.ops[0]
+                    if high_mem <= fn_c * scale < data_len - 4:
+                        candidates.add(fn_c)
+                pc = zi.next_pc
+
+        excluded = {
+            getattr(self, "db_rule_fn", None),
+            getattr(self, "text_print_fn", None),
+            getattr(self, "print_str_fn", None),
+            getattr(self, "rulebook_succeeds_fn", None),
+            getattr(self, "rulebook_fails_fn", None),
+        } | set(getattr(self, "adj_setters", {}).keys())
+
+        preface_callers: Dict[int, List[Tuple[int, int, int]]] = {}
+        for fn in candidates:
+            if fn in excluded:
+                continue
+            fn_addr = fn * scale
+            if not (high_mem <= fn_addr < data_len - 4):
+                continue
+            n_loc = self.data[fn_addr]
+            if n_loc > 6:
+                continue
+            pc = fn_addr + 1 + (2 * n_loc if ver <= 4 else 0)
+            insts = []
+            for _ in range(18):
+                if pc >= data_len - 1:
+                    break
+                zi = decode_z_inst(self, pc)
+                if not zi:
+                    break
+                insts.append(zi)
+                pc = zi.next_pc
+                if zi.op in ("rtrue", "rfalse", "ret", "ret_popped") and len(insts) >= 2:
+                    break
+            if not insts:
+                continue
+
+            # Pattern A: wrapper calling PrefaceByArticle(local_1, acode [, cap])
+            matched_preface = False
+            for zi in insts:
+                if (
+                    zi.op in ("call_vn", "call_vn2", "call_vs", "call_vs2")
+                    and len(zi.ops) >= 3
+                    and isinstance(zi.ops[0], int)
+                    and zi.ops[1] == ("var", 1)
+                    and isinstance(zi.ops[2], int)
+                    and zi.ops[2] in (0, 1, 2)
+                ):
+                    tgt = zi.ops[0]
+                    if high_mem <= tgt * scale < data_len - 4 and tgt != fn:
+                        cap = zi.ops[3] if (len(zi.ops) >= 4 and isinstance(zi.ops[3], int)) else 0
+                        preface_callers.setdefault(tgt, []).append((fn, zi.ops[2], cap))
+                        matched_preface = True
+                        break
+            if matched_preface:
+                continue
+
+            # Pattern B: PrintShortName — either 6M62/I10 indef_mode=-1 wrapper or classic print_obj local_1 veneer
+            has_print_obj_arg1 = any(zi.op == "print_obj" and zi.ops and zi.ops[0] == ("var", 1) for zi in insts)
+            has_side_effect = any(zi.op in ("insert_obj", "remove_obj", "set_attr", "clear_attr", "quit") for zi in insts)
+            if has_print_obj_arg1 and not has_side_effect and len(insts) <= 18:
+                if self.print_short_name_fn is None:
+                    self.print_short_name_fn = fn
+                self.article_printer_fns[fn] = "bare"
+
+        for tgt, callers in preface_callers.items():
+            acodes = {ac for _, ac, _ in callers}
+            is_preface = len(acodes) >= 2
+            if not is_preface:
+                # Single-caller fallback: verify target inspects local_1 via test_attr, print_obj, or PrintShortName
+                t_addr = tgt * scale
+                t_loc = self.data[t_addr] if t_addr < data_len else 99
+                if t_loc <= 10:
+                    t_pc = t_addr + 1 + (2 * t_loc if ver <= 4 else 0)
+                    for _ in range(40):
+                        if t_pc >= data_len - 1:
+                            break
+                        tzi = decode_z_inst(self, t_pc)
+                        if not tzi:
+                            break
+                        if (
+                            (tzi.op == "test_attr" and tzi.ops and tzi.ops[0] == ("var", 1))
+                            or (tzi.op == "print_obj" and tzi.ops and tzi.ops[0] == ("var", 1))
+                            or (self.print_short_name_fn is not None and tzi.op in ("call_2n", "call_vn") and tzi.ops and tzi.ops[0] == self.print_short_name_fn)
+                        ):
+                            is_preface = True
+                            break
+                        t_pc = tzi.next_pc
+            if is_preface:
+                if self.preface_by_article_fn is None or len(acodes) >= 2:
+                    self.preface_by_article_fn = tgt
+                for fn, ac, cap in callers:
+                    if ac == 0:
+                        self.article_printer_fns[fn] = "The"
+                    elif ac == 1:
+                        self.article_printer_fns[fn] = "the"
+                    else:
+                        self.article_printer_fns[fn] = "A" if cap == 1 else "a"
 
     def resolve_object_name(self, op) -> Optional[str]:
         if isinstance(op, tuple) and op[0] == "var":
@@ -4876,18 +5007,21 @@ class ZCodeLifter:
                     # Object-printing routines (DefArt, CDefArt, IndefArt, CInDefArt, PrintShortName)
                     is_def_printer = data[fn_addr:fn_addr + 4] == b"\x02\x2d\x02\xb7"
                     is_short_printer = data[fn_addr:fn_addr + 6] == b"\x02\xa0\x01\x48\xda\x1f"
-                    if op1 in (0x443e, 0x442d, 0x4413, 0x441f, 0x4433) or is_def_printer or is_short_printer:
+                    art_mode_leg = self.article_printer_fns.get(op1)
+                    if art_mode_leg is not None or is_def_printer or is_short_printer:
+                        from uninform.lifter_common import format_article_say
+                        eff_mode = art_mode_leg or ("bare" if is_short_printer else "the")
                         if isinstance(op2, int):
                             o_n = self.resolve_object_name(op2)
                             if o_n:
-                                emit_stmt(f'say "[{o_n}]"')
+                                emit_stmt(f'say "{format_article_say(o_n, eff_mode)}"')
                                 curr = next_pc
                                 continue
                         elif isinstance(op2, tuple) and op2[0] == "var":
                             var_id = op2[1]
-                            is_bare = is_short_printer or op1 == 0x443e
+                            is_bare = (eff_mode == "bare")
                             if var_id == self.noun_var or var_id in (0x4c, 60):
-                                tok = "[noun]" if is_bare else ("[The noun]" if op1 in (0x441f, 0x4433) else "[the noun]")
+                                tok = format_article_say("the noun", eff_mode)
                                 emit_stmt(f'say "{tok}"')
                                 curr = next_pc
                                 continue
