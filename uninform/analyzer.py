@@ -3231,6 +3231,9 @@ class StoryAnalyzer:
                         model.rules.append(_lifted_r)
                         _existing_h.add(_r_head)
 
+        from uninform.extensions import detect_and_filter_extensions
+        detect_and_filter_extensions(model, self.story)
+
         return model
 
     def _extract_metadata(self) -> StoryMetadata:

@@ -225,6 +225,7 @@ class WorldModel:
     custom_activities: List[Tuple[str, Optional[str]]] = field(default_factory=list)
     custom_rulebooks: List[str] = field(default_factory=list)
     action_variables: List[Tuple[str, str, str]] = field(default_factory=list)  # (action_name, var_name, kind)
+    included_extensions: List[str] = field(default_factory=list)
 
 
 def canonical_kind_name(raw_name: str, custom_kinds: Iterable[Tuple[str, str]]) -> str:

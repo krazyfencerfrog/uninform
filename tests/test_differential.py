@@ -3398,3 +3398,81 @@ clue-name\tclue-value
     )
     rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
     assert rep.matches, f"Batch 18 Inform 10 differential mismatch ({fmt}): {rep.summary}"
+@pytest.mark.parametrize("fmt", ["z8", "glulx"])
+@pytest.mark.skipif(not NI_BIN or not I6_BIN, reason="ni or inform6 toolchain missing")
+def test_batch19_standard_extensions_differential(tmp_path, fmt):
+    """Batch 19 (#28): Standard Inform 7 extensions detection, boilerplate filtering, and differential parity."""
+    if fmt == "z8" and not DFROTZ_BIN:
+        pytest.skip("dfrotz missing")
+    if fmt == "glulx" and not GLULXE_BIN:
+        pytest.skip("glulxe missing")
+
+    source = """"Extension Courtyard" by "Tester"
+
+Include Epistemology by Eric Eve.
+Include Locksmith by Emily Short.
+Include Rideable Vehicles by Graham Nelson.
+Include Basic Help Menu by Emily Short.
+
+The Courtyard is a room. "A sunlit stone courtyard."
+The Vault is a room. "A cool vaulted chamber."
+The iron door is a closed lockable locked door. It is east of the Courtyard and west of the Vault.
+The brass key unlocks the iron door. The brass key is in the Courtyard.
+
+The wooden bicycle is a rideable vehicle in the Courtyard. "A sturdy wooden bicycle."
+The secret tome is a familiar thing in the Vault. "An ancient leather-bound tome."
+The hidden lore is a subject.
+
+Instead of jumping:
+\tif the secret tome is familiar:
+\t\tsay "You recall the secret tome vividly.";
+\totherwise:
+\t\tsay "Nothing comes to mind.".
+"""
+
+    orig_story = compile_source(source, target_format=fmt, build_dir=tmp_path / f"orig_b19_{fmt}")
+    data = orig_story.read_bytes()
+    world = parse_zcode(data) if fmt == "z8" else StoryAnalyzer(parse_glulx(data)).analyze()
+    decomp = decompile_to_source(world)
+
+    # All 4 extensions detected and included cleanly
+    assert "Include Epistemology by Eric Eve." in decomp
+    assert "Include Locksmith by Emily Short." in decomp
+    assert "Include Rideable Vehicles by Graham Nelson." in decomp
+    assert "Include Basic Help Menu by Emily Short." in decomp
+
+    # Extension boilerplate cleanly stripped
+    assert "Keychain is a kind of" not in decomp
+    assert "Passkey is a kind of" not in decomp
+    assert "Subject is a kind of" not in decomp
+    assert "Rideable vehicle is a kind of" not in decomp
+    assert "Table of Basic Help Options" not in decomp
+    assert "Table of Sample Options" not in decomp
+    assert "Locking keylessly" not in decomp
+    assert "Action_78" not in decomp
+
+    # Author content preserved
+    assert "The Wooden bicycle is a rideable vehicle in the Courtyard." in decomp
+    assert "The Secret tome is familiar." in decomp
+    assert "The Secret tome can be familiar." not in decomp
+    assert "The Hidden lore is a subject." in decomp
+
+    recomp_story = compile_source(decomp, target_format=fmt, build_dir=tmp_path / f"recomp_b19_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name=f"batch19_exts_{fmt}",
+        description="Exercise Epistemology, Locksmith implicit unlock, and Rideable Vehicles mount/dismount",
+        goal_type="explore",
+        commands=[
+            "look",
+            "jump",
+            "mount wooden bicycle",
+            "dismount",
+            "take brass key",
+            "open iron door",
+            "east",
+            "look",
+        ],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Batch 19 differential mismatch ({fmt}): {rep.summary}"

@@ -160,8 +160,12 @@ class Inform7CodeGenerator:
             for r in self.model.rules
             for line in (list(r.code_actions) + list(r.multiline_body or []))
         )
-        if uses_bse:
-            self.lines.append("Include Basic Screen Effects by Emily Short.")
+        ext_includes = list(getattr(self.model, "included_extensions", []))
+        if uses_bse and "Basic Screen Effects by Emily Short" not in ext_includes and "Basic Help Menu by Emily Short" not in ext_includes and "Menus by Emily Short" not in ext_includes:
+            ext_includes.append("Basic Screen Effects by Emily Short")
+        if ext_includes:
+            for ext_name in ext_includes:
+                self.lines.append(f"Include {ext_name}.")
             self.lines.append("")
 
         # 1a. Scoring option
@@ -1185,11 +1189,12 @@ class Inform7CodeGenerator:
 
             # Custom conditions
             if thing.can_be_conditions:
+                from uninform.extensions import extension_provided_either_or
                 global_eops = {p.lower() for p in self.model.either_or_properties} | {
                     p.lower() for ps in getattr(self.model, "kind_either_or_properties", {}).values() for p in ps
                 } | {
                     o.lower() for opps in getattr(self.model, "kind_either_or_opposites", {}).values() for o in opps.values()
-                }
+                } | extension_provided_either_or(getattr(self.model, "included_extensions", []))
                 subj_ref = _format_name(thing.name, is_proper=thing.is_proper_named, leading_the=True)
                 for cond in thing.can_be_conditions:
                     is_set = thing.conditions_state.get(cond, False)
