@@ -292,6 +292,28 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
     story_objects: List[GlulxObject] = []
     objects_by_addr: Dict[int, GlulxObject] = {}
 
+    # Detect Inform 10 (v10.1 / Inter) Z-code where CONSTANT_PACKED_TEXT_STORAGE == 0x61
+    is_inform10 = any(
+        o.name == "(selfobj)" or (o.name.startswith("(I_") and "_U" in o.name)
+        for o in raw_objects
+    )
+    z_strings_offset = 0
+    if is_inform10:
+        _i10_str_addrs: List[int] = []
+        for _o in raw_objects:
+            for _pid in (5, 18, 21):
+                _pb = _o.properties.get(_pid)
+                if _pb and len(_pb) == 2:
+                    _bc = struct.unpack(">H", _pb)[0]
+                    if 0 < _bc < parser.high_mem and _bc + 4 <= len(data):
+                        _t0, _t1 = struct.unpack(">HH", data[_bc:_bc+4])
+                        if _t0 == 0x61:
+                            _sa = _t1 * scale
+                            if parser.high_mem <= _sa < len(data):
+                                _i10_str_addrs.append(_sa)
+        if _i10_str_addrs:
+            z_strings_offset = min(_i10_str_addrs)
+
     for obj in raw_objects:
         props = obj.properties
         name = obj.name
@@ -310,6 +332,12 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                     s_dec, _ = parser.decode_zstring(s_addr)
                     return (s_dec, s_addr) if s_dec else ("", 0)
                 if tag_bc == 0x61:
+                    if is_inform10 and z_strings_offset > 0:
+                        sptr = struct.unpack(">H", data[bc_addr+2:bc_addr+4])[0]
+                        s_addr = sptr * scale
+                        if z_strings_offset <= s_addr < len(data):
+                            s_dec, _ = parser.decode_zstring(s_addr)
+                            return (s_dec, s_addr) if s_dec else ("", 0)
                     return ("", 0)
             p_addr = bc_addr * scale
             if parser.high_mem <= p_addr < len(data):
@@ -444,7 +472,8 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                 words = plural_words
             elif len(pbytes) % 2 == 0:
                 words = [struct.unpack(">H", pbytes[i:i+2])[0] for i in range(0, len(pbytes), 2)]
-            pname = STANDARD_I7_COMMON_PROPS.get(pnum, f"prop_{pnum}")
+            _i10_pmap = {22: "saved_short_name", 23: "vector", 24: "with_key", 25: "KD_Count", 26: "IK1_Count", 27: "IK2_Count"}
+            pname = _i10_pmap.get(pnum, STANDARD_I7_COMMON_PROPS.get(pnum, f"prop_{pnum}")) if is_inform10 else STANDARD_I7_COMMON_PROPS.get(pnum, f"prop_{pnum}")
             gp = GlulxProperty(prop_id=pnum, name=pname, words=words, flags=0)
             glulx_props[pnum] = gp
             props_by_name[pname] = gp
@@ -1560,7 +1589,9 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
         grammar_directives=grammar_directives,
         rule_routines=rule_routines,
         rule_addr_to_name=rule_addr_to_name,
-        raw_data=data
+        raw_data=data,
+        is_inform10=is_inform10,
+        z_strings_offset=z_strings_offset,
     )
 
 

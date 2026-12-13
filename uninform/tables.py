@@ -126,7 +126,7 @@ def extract_tables_from_glulx(story: GlulxStory) -> List[Table]:
         # Check if indirect text block: tag 0x23 followed by string address
         if 0 <= v < len(data) - 8:
             tag, s_ptr = struct.unpack(">II", data[v:v + 8])
-            if tag == 0x23 and s_ptr in story.all_strings:
+            if tag in (0x23, 0x61) and s_ptr in story.all_strings:
                 clean_s = story.all_strings[s_ptr].replace('"', "'")
                 return f'"{clean_s}"'
         # Direct string
@@ -494,7 +494,15 @@ def extract_tables_from_zcode(story: GlulxStory) -> List[Table]:
                     except Exception:
                         pass
             elif tag == 0x61:
-                say_text = decode_say_routine(packed * scale)
+                s_addr = packed * scale
+                if getattr(story, "is_inform10", False) and getattr(story, "z_strings_offset", 0) > 0 and story.z_strings_offset <= s_addr < len(data):
+                    try:
+                        s, _ = parser.decode_zstring(s_addr)
+                        clean_s = s.strip().replace('"', "'")
+                        return f'"{clean_s}"'
+                    except Exception:
+                        pass
+                say_text = decode_say_routine(s_addr)
                 if say_text:
                     return say_text
 

@@ -195,3 +195,41 @@ def test_batch17_glulx_313_opcode_table_fp_and_vm_lifting():
     joined = "\n".join(lines)
     assert "Low." in joined
     assert "square root of (2.5 + 1.25)" in joined or "5.0" in joined
+def test_batch18_inform10_text_block_and_selfobj_detection():
+    """Batch 18 (#27): Inform 10 (v10.1/Inter) 0x61 packed text blocks, redundant newline collapsing, and selfobj filtering."""
+    from uninform.glulx import GlulxStory
+    from uninform.glulx_lifter import GlulxInstruction, GlulxOperand
+    from uninform.glulx_cfg import lift_glulx_routine_via_cfg
+
+    # 1. GlulxStory exposes Inform 10 detection metadata fields with clean defaults
+    st = GlulxStory(
+        version=0x030103, ramstart=0x1000, extstart=0x2000, endmem=0x2000,
+        stringtable=0, inform_version="6.36", release=1, serial="260101",
+        objects=[], objects_by_addr={}, common_props={}, indiv_props={},
+        attribute_names=[], action_names=[], rule_strings=[], all_strings={},
+    )
+    assert st.is_inform10 is False
+    assert st.z_strings_offset == 0
+
+    # 2. Inform 10 Glulx 'print "..."; print "^";' collapses redundant trailing newline
+    class DummyLifter:
+        def __init__(self):
+            self.story = type("S", (), {
+                "all_strings": {0x5000: "It gleams brightly.", 0x5020: "\n"},
+                "objects_by_addr": {},
+            })()
+            self.ram_to_var = {}
+            self.table_to_var = {}
+            self.var_types = {}
+        def resolve_string_block(self, a):
+            return self.story.all_strings.get(a)
+        def resolve_object_name(self, a):
+            return None
+
+    insts = [
+        GlulxInstruction(0x100, 0x71, "streamstr", [GlulxOperand(2, "const", 0x5000)]),
+        GlulxInstruction(0x104, 0x71, "streamstr", [GlulxOperand(2, "const", 0x5020)]),
+        GlulxInstruction(0x108, 0x31, "return", [GlulxOperand(1, "const", 1)]),
+    ]
+    lines = lift_glulx_routine_via_cfg(DummyLifter(), "Instead of waiting", insts)
+    assert lines == ['say "It gleams brightly."']

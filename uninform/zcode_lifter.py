@@ -276,10 +276,19 @@ class ZCodeLifter:
                     if sa_pr in getattr(self.story, "all_strings", {}):
                         prt_counts[fn_pr] = prt_counts.get(fn_pr, 0) + 1
         # Dynamically discover location_var by checking je var, <room_obj_index> across rule prologues
-        room_obj_ids = {
-            o.obj_index for o in getattr(self.story, "objects", [])
-            if 25 in getattr(o, "properties", {}) and o.obj_index > 15
-        }
+        if getattr(self.story, "is_inform10", False):
+            room_obj_ids = {
+                o.obj_index for o in getattr(self.story, "objects", [])
+                if o.obj_index > 15 and (
+                    (26 in getattr(o, "properties", {}) and 27 not in getattr(o, "properties", {}))
+                    or (25 in getattr(o, "properties", {}) and getattr(o.properties[25], "words", []) == [1])
+                )
+            }
+        else:
+            room_obj_ids = {
+                o.obj_index for o in getattr(self.story, "objects", [])
+                if 25 in getattr(o, "properties", {}) and o.obj_index > 15
+            }
         loc_votes: Dict[int, int] = {}
         if room_obj_ids:
             for _, addr_r in getattr(self.story, "rule_routines", {}).items():
@@ -311,6 +320,10 @@ class ZCodeLifter:
             if self.player_var == 0x31:
                 self.noun_var = 0x4a
                 self.second_var = 0x4b
+            elif self.player_var == 0x61 and getattr(self.story, "is_inform10", False):
+                self.location_var = 0x52 if not loc_votes else self.location_var
+                self.noun_var = 0x71
+                self.second_var = 0x72
             else:  # Inform 7 build 4A54+
                 self.noun_var = 0x4c
                 self.second_var = 0x4d
@@ -414,6 +427,9 @@ class ZCodeLifter:
                             db_c[(gv_db, fn_db)] = db_c.get((gv_db, fn_db), 0) + 1
                 if sl_r[i_r] == 0x8f and sl_r[i_r+3] == 0xb0:
                     fn_rb = (sl_r[i_r+1] << 8) | sl_r[i_r+2]
+                    c1n_rtrue[fn_rb] = c1n_rtrue.get(fn_rb, 0) + 1
+                elif sl_r[i_r] == 0xf9 and sl_r[i_r+1] == 0x17 and sl_r[i_r+4] == 0 and sl_r[i_r+5] == 0 and sl_r[i_r+6] == 0xb0:
+                    fn_rb = (sl_r[i_r+2] << 8) | sl_r[i_r+3]
                     c1n_rtrue[fn_rb] = c1n_rtrue.get(fn_rb, 0) + 1
         if db_c:
             (top_gv, top_db), cnt_db = max(db_c.items(), key=lambda x: x[1])
@@ -2353,6 +2369,10 @@ class ZCodeLifter:
             return None
         p = (data[addr + 2] << 8) | data[addr + 3]
         s_addr = p * self.scale
+        if tag == 0x61 and getattr(self.story, "is_inform10", False) and getattr(self.story, "z_strings_offset", 0) > 0 and self.story.z_strings_offset <= s_addr < len(data):
+            s_i10, _ = self.parser.decode_zstring(s_addr)
+            if s_i10:
+                return s_i10
         if tag == 0x61 and self.parser.high_mem <= s_addr < len(data) and data[s_addr] <= 15 and data[s_addr+1:s_addr+4] == b"\x0d\x20\x01":
             # Routine-backed dynamic text block (e.g. 0x59d1 -> 0x36db8: "[current action] discussing [the current subject]")
             pc = s_addr + 1

@@ -1835,6 +1835,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         if r_sp is not None:
                             tgt_sp = "the player's command" if is_pc else "the matched text"
                             stmts.append(f'replace {tgt_sp} with "{_safe_i7_str(r_sp)}"')
+                elif (getattr(lifter, "rulebook_succeeds_fn", None) and fn == lifter.rulebook_succeeds_fn) or fn in getattr(lifter, "rulebook_succeeds_fns", ()):
+                    pass
+                elif getattr(lifter, "rulebook_fails_fn", None) and fn == lifter.rulebook_fails_fn:
+                    pass
                 elif lifter.parser.high_mem <= fn * scale < len(lifter.data):
                     arg_strs = [_res_val(a, stack) or ("0" if isinstance(a, tuple) else str(a)) for a in zi.ops[1:]]
                     if not any("__" in a_s for a_s in arg_strs):

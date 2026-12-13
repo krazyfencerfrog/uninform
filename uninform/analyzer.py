@@ -159,7 +159,7 @@ class StoryAnalyzer:
             # Skip compass directions
             if obj.addr in compass_children or (compass and obj.addr == compass.addr):
                 continue
-            if obj.short_name.lower() in ("player", "yourself"):
+            if obj.short_name.lower() in ("player", "yourself", "selfobj") or obj.hardware_name.strip("()").lower() == "selfobj":
                 player_obj = obj
                 continue
 
@@ -395,12 +395,26 @@ class StoryAnalyzer:
                     dd = d_obj.props_by_name["door_dir"].words[0]
                     dirs_found = []
                     data = self.story.raw_data
-                    for i in range(dd, min(dd + 80, len(data) - 4)):
-                        w = struct.unpack(">I", data[i:i+4])[0]
-                        if w in self.objects_by_addr:
-                            name = self.objects_by_addr[w].short_name.lower()
-                            if name in dir_name_map and dir_name_map[name] not in dirs_found:
-                                dirs_found.append(dir_name_map[name])
+                    if self.story.inform_version.startswith("Z-code"):
+                        z_sc = 8 if self.story.version in (6, 7, 8) else (2 if self.story.version <= 3 else 4)
+                        dd_z = dd * z_sc
+                        for i in range(dd_z + 1, min(dd_z + 60, len(data) - 2)):
+                            w_z = None
+                            if data[i] == 0x9b:
+                                w_z = data[i + 1]
+                            elif data[i] == 0x8b and i + 2 < len(data):
+                                w_z = (data[i + 1] << 8) | data[i + 2]
+                            if w_z is not None and w_z in self.objects_by_addr:
+                                name = self.objects_by_addr[w_z].short_name.lower()
+                                if name in dir_name_map and dir_name_map[name] not in dirs_found:
+                                    dirs_found.append(dir_name_map[name])
+                    else:
+                        for i in range(dd, min(dd + 80, len(data) - 4)):
+                            w = struct.unpack(">I", data[i:i+4])[0]
+                            if w in self.objects_by_addr:
+                                name = self.objects_by_addr[w].short_name.lower()
+                                if name in dir_name_map and dir_name_map[name] not in dirs_found:
+                                    dirs_found.append(dir_name_map[name])
                     if len(dirs_found) >= 2:
                         door.dir_from_a = dirs_found[0]
                         door.dir_from_b = dirs_found[1]
@@ -2447,7 +2461,11 @@ class StoryAnalyzer:
                         if tag_w == 0x0023:
                             return None
                         if tag_w == 0x0061 and self.story.ramstart <= ptr_w * scale < len(raw_b):
-                            r_addr = ptr_w * scale
+                            _z_str_off = getattr(self.story, "z_strings_offset", 0)
+                            if getattr(self.story, "is_inform10", False) and _z_str_off > 0 and ptr_w * scale >= _z_str_off:
+                                return None
+                            if raw_b[ptr_w * scale] <= 15:
+                                r_addr = ptr_w * scale
                     if r_addr is None and z_high_mem <= w_p * scale < len(raw_b) and raw_b[w_p * scale] <= 15:
                         r_addr = w_p * scale
                     if r_addr is None:
@@ -2611,6 +2629,8 @@ class StoryAnalyzer:
                         if tag_w == 0x23:
                             return None
                         if tag_w == 0x61 and 0 < ptr_w < self.story.ramstart:
+                            if ptr_w in self.story.all_strings or raw_b[ptr_w] not in (0xc0, 0xc1):
+                                return None
                             r_addr = ptr_w
                     elif 0 < w_p < self.story.ramstart and raw_b[w_p] in (0xc0, 0xc1):
                         r_addr = w_p

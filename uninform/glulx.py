@@ -151,6 +151,8 @@ class GlulxStory:
     action_arities: Dict[str, str] = field(default_factory=dict)
     out_of_world_actions: List[str] = field(default_factory=list)
     raw_data: bytes = field(default=b"", repr=False)
+    is_inform10: bool = False
+    z_strings_offset: int = 0
 
 
 class GlulxError(Exception):
@@ -439,9 +441,13 @@ class GlulxParser:
                         str_ptr = struct.unpack(">I", self.data[words[0]+4:words[0]+8])[0]
                         text = self.decode_string(str_ptr)
                         setattr(prop_obj, "decoded_text", text)
-                    elif block_head == 0x61 and pid != 21:
-                        rout_ptr = struct.unpack(">I", self.data[words[0]+4:words[0]+8])[0]
-                        if 0 < rout_ptr < len(self.data) - 4 and self.data[rout_ptr] in (0xc0, 0xc1):
+                    elif block_head == 0x61:
+                        tgt_ptr = struct.unpack(">I", self.data[words[0]+4:words[0]+8])[0]
+                        if 0 < tgt_ptr < len(self.data) and self.data[tgt_ptr] in (0xe0, 0xe1, 0xe2):
+                            text = self.decode_string(tgt_ptr)
+                            setattr(prop_obj, "decoded_text", text)
+                        elif pid != 21 and 0 < tgt_ptr < len(self.data) - 4 and self.data[tgt_ptr] in (0xc0, 0xc1):
+                            rout_ptr = tgt_ptr
                             for rp in range(rout_ptr, min(rout_ptr + 120, len(self.data) - 4)):
                                 rw = struct.unpack(">I", self.data[rp:rp+4])[0]
                                 if 0 < rw < len(self.data) and self.data[rw] in (0xe0, 0xe1, 0xe2):
@@ -1207,7 +1213,11 @@ class GlulxParser:
             rule_routines=rule_routines,
             rule_addr_to_name=rule_addr_to_name,
             custom_kinds=custom_kinds,
-            raw_data=self.data
+            raw_data=self.data,
+            is_inform10=any(
+                o.hardware_name == "(selfobj)" or (o.hardware_name.startswith("(I_") and "_U" in o.hardware_name)
+                for o in objects
+            ),
         )
 
 

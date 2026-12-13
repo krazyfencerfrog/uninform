@@ -736,7 +736,10 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
             if nm == "streamstr" and inst.operands and inst.operands[0].kind == "const":
                 s_ptr = inst.operands[0].val
                 s_val = getattr(lifter.story, "all_strings", {}).get(s_ptr)
-                if s_val == "[":
+                if s_val == "\n":
+                    if not (stmts and stmts[-1].startswith('say "')):
+                        stmts.append("say line break")
+                elif s_val == "[":
                     stmts.append('say "[bracket]"')
                 elif s_val == "]":
                     stmts.append('say "[close bracket]"')
@@ -1279,9 +1282,9 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         _resolved_b = None
                         if _rs_b <= _ba < len(_rd_b) - 8:
                             _tg_b, _pt_b = int.from_bytes(_rd_b[_ba:_ba+4], "big"), int.from_bytes(_rd_b[_ba+4:_ba+8], "big")
-                            if _tg_b in (0x23, 0x24, 0x60):
+                            if _tg_b in (0x23, 0x24, 0x60) or (_tg_b == 0x61 and _pt_b in getattr(lifter.story, "all_strings", {})):
                                 _resolved_b = getattr(lifter.story, "all_strings", {}).get(_pt_b)
-                            elif _tg_b == 0x61 and 0x100 <= _pt_b < _rs_b and hasattr(lifter, "disassemble_routine"):
+                            elif _tg_b == 0x61 and 0x100 <= _pt_b < _rs_b and _rd_b[_pt_b] in (0xc0, 0xc1) and hasattr(lifter, "disassemble_routine"):
                                 _si_b = lifter.disassemble_routine(_pt_b, max_instructions=60)
                                 if _si_b:
                                     _sg_b = lift_glulx_routine_via_cfg(lifter, f"{heading}_p10", _si_b)
@@ -1571,9 +1574,9 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         ram_s = getattr(lifter, "ramstart", 0)
                         if ram_s <= blk_a_cp < len(raw_d) - 8:
                             tag_t, sp_t = int.from_bytes(raw_d[blk_a_cp:blk_a_cp+4], "big"), int.from_bytes(raw_d[blk_a_cp+4:blk_a_cp+8], "big")
-                            if tag_t in (0x23, 0x24, 0x60):
+                            if tag_t in (0x23, 0x24, 0x60) or (tag_t == 0x61 and sp_t in getattr(lifter.story, "all_strings", {})):
                                 str_cp = getattr(lifter.story, "all_strings", {}).get(sp_t)
-                            elif tag_t == 0x61 and 0x100 <= sp_t < ram_s and hasattr(lifter, "disassemble_routine"):
+                            elif tag_t == 0x61 and 0x100 <= sp_t < ram_s and raw_d[sp_t] in (0xc0, 0xc1) and hasattr(lifter, "disassemble_routine"):
                                 sub_i_cp = lifter.disassemble_routine(sp_t, max_instructions=60)
                                 if sub_i_cp:
                                     sub_g_cp = lift_glulx_routine_via_cfg(lifter, f"{heading}_p10", sub_i_cp)

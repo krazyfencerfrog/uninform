@@ -3290,3 +3290,111 @@ Instead of jumping:
     recomp_out = runner.run(b2, cmds).raw_output
     for expected in ("Scale shows 3.75.", "Scale shows 5.0.", "Over target: 6.25.", "Adjusted: 5.5."):
         assert expected in recomp_out, f"Missing {expected!r} in recomp output"
+@pytest.mark.parametrize("fmt", ["glulx", "z8"])
+@pytest.mark.skipif(not I6_BIN, reason="inform6 toolchain missing")
+def test_batch18_inform10_inter_differential(tmp_path, fmt):
+    """Batch 18 (#27): Inform 10 (v10.1 / Inter) Glulx and Z8 binary compatibility and differential parity."""
+    import subprocess
+    i10_bin = Path(__file__).resolve().parent.parent / "toolchain/lib/x86_64-linux-gnu/inform7-ide/inform7"
+    i10_internal = Path(__file__).resolve().parent.parent / "toolchain/share/inform7-ide"
+    if not i10_bin.exists() or not i10_internal.exists():
+        pytest.skip("Inform 10 toolchain missing")
+    if fmt == "z8" and not DFROTZ_BIN:
+        pytest.skip("dfrotz missing")
+    if fmt == "glulx" and not GLULXE_BIN:
+        pytest.skip("glulxe missing")
+
+    source = """"Inter Vault" by "Test Author"
+
+The Atrium is a room. "A sunlit marble atrium."
+The Vault is a room. "A cold steel vault."
+
+The brass door is a closed lockable locked door. It is east of the Atrium and west of the Vault.
+The brass key unlocks the brass door. The brass key is in the Atrium.
+
+A wooden desk is a supporter in the Atrium. "A heavy oak desk."
+A red chest is a closed openable container on the wooden desk.
+A silver coin is in the red chest.
+A wall lamp is a switched off device in the Atrium.
+The marble pillar is scenery in the Atrium. "Tall and fluted."
+Alice is a woman in the Atrium. "Alice studies the vault door."
+
+The score counter is a number that varies. The score counter is 5.
+The vault opened is a truth state that varies. The vault opened is false.
+
+Instead of examining the silver coin:
+\tsay "It gleams brightly.";
+\tincrement the score counter.
+
+After opening the brass door:
+\tnow the vault opened is true;
+\tsay "The heavy door swings open."
+
+Table of Clues
+clue-name\tclue-value
+"alpha"\t10
+"beta"\t20
+"""
+
+    def _compile_i10(src_text: str, build_dir: Path) -> Path:
+        build_dir.mkdir(parents=True, exist_ok=True)
+        src_p = build_dir / "story.ni"
+        inf_p = build_dir / "auto.inf"
+        ext = "ulx" if fmt == "glulx" else "z8"
+        out_p = build_dir / f"story.{ext}"
+        src_p.write_text(src_text, encoding="utf-8")
+        i7_fmt = "Inform6/32" if fmt == "glulx" else "Inform6/16"
+        r1 = subprocess.run(
+            [str(i10_bin), "-internal", str(i10_internal), f"-format={i7_fmt}",
+             "-source", str(src_p), "-o", str(inf_p), "-no-index", "-no-progress", "-no-census-update"],
+            capture_output=True, text=True,
+        )
+        assert r1.returncode == 0, f"Inform 10 compile failed ({fmt}): {r1.stdout[-400:]} {r1.stderr[-400:]}"
+        i6_flags = ["-w", "-E2", "-G"] if fmt == "glulx" else ["-w", "-E2", "-v8"]
+        r2 = subprocess.run([str(I6_BIN), *i6_flags, str(inf_p), str(out_p)], capture_output=True, text=True)
+        assert r2.returncode == 0, f"I6 compile failed ({fmt}): {r2.stdout[-400:]} {r2.stderr[-400:]}"
+        return out_p
+
+    orig_story = _compile_i10(source, tmp_path / f"orig_b18_{fmt}")
+    data = orig_story.read_bytes()
+    if fmt == "z8":
+        world = parse_zcode(data)
+    else:
+        g_story = parse_glulx(data)
+        assert g_story.is_inform10 is True
+        world = StoryAnalyzer(g_story).analyze()
+    decomp = decompile_to_source(world)
+
+    # Verify clean Inform 10 Inter lifting (no I_*_U* names, no Selfobj leak, no phrase_ stubs)
+    assert "I_atrium" not in decomp
+    assert "I_vault" not in decomp
+    assert "Selfobj" not in decomp
+    assert "phrase_" not in decomp
+    assert 'A sunlit marble atrium.' in decomp
+    assert 'A cold steel vault.' in decomp
+    assert 'It is east of the Atrium and west of the Vault.' in decomp
+    assert 'The matching key of brass door is the brass key.' in decomp
+    assert '"alpha"' in decomp and '"beta"' in decomp
+    assert 'say "It gleams brightly."' in decomp
+    assert 'say "The heavy door swings open."' in decomp
+
+    recomp_story = _compile_i10(decomp, tmp_path / f"recomp_b18_{fmt}")
+    runner = GameRunner(glulxe_path=GLULXE_BIN, dfrotz_path=DFROTZ_BIN)
+    wt = Walkthrough(
+        name=f"batch18_i10_{fmt}",
+        description="Exercise Inform 10 rooms, descriptions, doors, keys, containers, scenery, NPCs, and rules",
+        goal_type="explore",
+        commands=[
+            "look",
+            "examine marble pillar",
+            "open red chest",
+            "examine silver coin",
+            "take brass key",
+            "unlock brass door with brass key",
+            "open brass door",
+            "east",
+            "look",
+        ],
+    )
+    rep = DifferentialTester(runner).compare(orig_story, recomp_story, wt)
+    assert rep.matches, f"Batch 18 Inform 10 differential mismatch ({fmt}): {rep.summary}"
