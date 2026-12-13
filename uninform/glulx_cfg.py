@@ -2287,9 +2287,22 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                             exit_b = ex
                             break
 
+                def _alloc_item_var_g() -> str:
+                    used = set(local_exprs.values())
+                    if "item" not in used:
+                        return "item"
+                    idx = 2
+                    while f"item_{idx}" in used:
+                        idx += 1
+                    return f"item_{idx}"
+
                 counted_hdr_g: Optional[str] = None
                 iter_hdr_g: Optional[str] = None
                 bound_loc_g: Optional[int] = None
+                prev_bound_expr_g: Optional[str] = None
+                needs_hdr_bound_g = False
+                counted_v_nm_g = ""
+                counted_a_init_g = "1"
                 last_hg = hblk.insts[-1] if hblk.insts else None
                 if (
                     last_hg is not None
@@ -2333,18 +2346,23 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                             item_lv = list_item_locals.get(list_loop_var_g)
                             if item_lv is not None:
                                 bound_loc_g = item_lv
+                                prev_bound_expr_g = local_exprs.get(item_lv)
                                 local_exprs[item_lv] = v_nm
                                 active_loop_locals.add(item_lv)
                             counted_hdr_g = f"repeat with {v_nm} running through {list_loop_var_g}:"
                         else:
-                            a_init = local_exprs.get(lv, "1")
-                            b_end = str(last_hg.operands[1].val) if last_hg.operands[1].kind == "const" else _fmt_op(last_hg.operands[1], [])
+                            counted_a_init_g = local_exprs.get(lv, "1")
                             loop_counter[0] += 1
-                            v_nm = f"n_{loop_counter[0]}"
+                            counted_v_nm_g = f"n_{loop_counter[0]}"
                             bound_loc_g = lv
-                            local_exprs[lv] = v_nm
+                            prev_bound_expr_g = local_exprs.get(lv)
+                            local_exprs[lv] = counted_v_nm_g
                             active_loop_locals.add(lv)
-                            counted_hdr_g = f"repeat with {v_nm} running from {a_init} to {b_end}:"
+                            if last_hg.operands[1].kind == "stack":
+                                needs_hdr_bound_g = True
+                            else:
+                                b_end = str(last_hg.operands[1].val) if last_hg.operands[1].kind == "const" else _fmt_op(last_hg.operands[1], [])
+                                counted_hdr_g = f"repeat with {counted_v_nm_g} running from {counted_a_init_g} to {b_end}:"
                 elif (
                     last_hg is not None
                     and last_hg.name == "jz"
@@ -2355,20 +2373,30 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     lv = last_hg.operands[0].val
                     if local_exprs.get(lv, "").startswith("__ITER__:"):
                         iter_desc = local_exprs[lv].split(":", 1)[1]
+                        item_var_g = _alloc_item_var_g()
                         bound_loc_g = lv
-                        local_exprs[lv] = "item"
+                        prev_bound_expr_g = local_exprs.get(lv)
+                        local_exprs[lv] = item_var_g
                         active_loop_locals.add(lv)
-                        iter_hdr_g = f"repeat with item running through {iter_desc}:"
+                        iter_hdr_g = f"repeat with {item_var_g} running through {iter_desc}:"
 
                 hstmts, hcond, _ = _lift_block(hblk, carry_stack)
                 carry_stack = []
+                if needs_hdr_bound_g:
+                    b_end = "0"
+                    if hcond and " is greater than " in hcond:
+                        b_end = hcond.split(" is greater than ", 1)[1].strip()
+                    counted_hdr_g = f"repeat with {counted_v_nm_g} running from {counted_a_init_g} to {b_end}:"
                 blines = list(hstmts)
                 if body_b is not None:
                     blines.extend(_lift_region(body_b, curr, depth + 1))
 
                 if bound_loc_g is not None:
                     active_loop_locals.discard(bound_loc_g)
-                    local_exprs.pop(bound_loc_g, None)
+                    if prev_bound_expr_g is not None:
+                        local_exprs[bound_loc_g] = prev_bound_expr_g
+                    else:
+                        local_exprs.pop(bound_loc_g, None)
                 in_table_repeat[0] = False
 
                 if blines:

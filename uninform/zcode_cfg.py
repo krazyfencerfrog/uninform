@@ -2134,6 +2134,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 p_info = _classify_prop_helper_zcode(lifter, zi.ops[0])
                 if p_info and p_info[0] in ("count", "every"):
                     _store_val(zi.store, p_info[1])
+                elif zi.store is not None:
+                    _store_val(zi.store, f"(result of fn_{zi.ops[0]:x} for 0)")
                 continue
 
             if op in ("call_2s", "call_vs", "call_vs2") and len(zi.ops) >= 2 and isinstance(zi.ops[0], int):
@@ -2352,15 +2354,23 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         sw_aliases.pop(255, None)
                 continue
 
-            if op in ("add", "sub", "mul", "div", "mod") and len(zi.ops) == 2 and zi.store is not None and zi.store <= 15:
+            if op in ("add", "sub", "mul", "div", "mod", "and", "or", "art_shift", "log_shift") and len(zi.ops) == 2 and zi.store is not None and zi.store <= 15:
                 a_s = str(zi.ops[0]) if isinstance(zi.ops[0], int) else (_res_val(zi.ops[0], stack) or str(zi.ops[0]))
                 b_s = str(zi.ops[1]) if isinstance(zi.ops[1], int) else (_res_val(zi.ops[1], stack) or str(zi.ops[1]))
                 if op == "mod":
                     expr_a = f"(remainder after dividing {a_s} by {b_s})"
+                elif op in ("and", "or", "art_shift", "log_shift"):
+                    bit_word = {"and": "bit-and", "or": "bit-or", "art_shift": "shifted by", "log_shift": "shifted by"}[op]
+                    expr_a = f"({a_s} {bit_word} {b_s})"
                 else:
                     sym = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[op]
                     expr_a = f"({a_s} {sym} {b_s})"
                 _store_val(zi.store, expr_a)
+                continue
+
+            if op == "not" and zi.ops and zi.store is not None and zi.store <= 15:
+                a_s = str(zi.ops[0]) if isinstance(zi.ops[0], int) else (_res_val(zi.ops[0], stack) or str(zi.ops[0]))
+                _store_val(zi.store, f"(bit-not {a_s})")
                 continue
 
             if op in ("add", "sub") and len(zi.ops) == 2 and zi.store is not None and zi.store >= 0x10:
@@ -2380,11 +2390,14 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     verb = "increase" if op == "inc" else "decrease"
                     stmts.append(f"{verb} {vn} by 1")
                     continue
+                if isinstance(v_num, int) and 1 <= v_num <= 15 and v_num not in active_loop_locals:
+                    local_exprs.pop(v_num, None)
+                    continue
 
             # Conditional branch at end of block
             if is_last and zi.branch_target is not None:
                 if op == "test_attr" and len(zi.ops) == 2 and isinstance(zi.ops[1], int):
-                    o1 = lifter.resolve_object_name(zi.ops[0])
+                    o1 = lifter.resolve_object_name(zi.ops[0]) or _res_val(zi.ops[0], stack)
                     a_n = lifter.resolve_attr_name(zi.ops[1])
                     if o1 and a_n:
                         if a_n in ("lit", "light"):
@@ -2403,8 +2416,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     b_s = str(zi.ops[1]) if isinstance(zi.ops[1], int) else (_res_val(zi.ops[1], stack) or str(zi.ops[1]))
                     cond_expr = f"{v_s} is greater than {b_s}" if op == "inc_chk" else f"{v_s} is less than {b_s}"
                 elif op == "jin" and len(zi.ops) == 2:
-                    o1 = lifter.resolve_object_name(zi.ops[0])
-                    o2 = lifter.resolve_object_name(zi.ops[1])
+                    o1 = lifter.resolve_object_name(zi.ops[0]) or _res_val(zi.ops[0], stack)
+                    o2 = lifter.resolve_object_name(zi.ops[1]) or _res_val(zi.ops[1], stack)
                     if o1 and o2:
                         cond_expr = f"{o1} is in {o2}"
                 elif op == "je" and len(zi.ops) >= 2:
@@ -2645,10 +2658,30 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             exit_blk = ex
                             break
 
-                # Detect counted `for (L=A; L<=B; L++)` or `__ITER__` object loop before lifting body
+                def _alloc_item_var() -> str:
+                    used = set(local_exprs.values())
+                    if "item" not in used:
+                        return "item"
+                    idx = 2
+                    while f"item_{idx}" in used:
+                        idx += 1
+                    return f"item_{idx}"
+
+                has_tree_iter = any(
+                    zi.op in ("get_child", "get_sibling")
+                    for ln_pc in loop_nodes
+                    for zi in blocks[ln_pc].insts
+                )
+
+                # Detect counted `for (L=A; L<=B; L++)`, `__ITER__`, or tree-iterator loop before lifting body
                 counted_hdr: Optional[str] = None
                 iter_hdr: Optional[str] = None
+                tree_item_var: Optional[str] = None
                 bound_local: Optional[int] = None
+                prev_bound_expr: Optional[str] = None
+                needs_hdr_bound = False
+                counted_v_nm = ""
+                counted_a_init = "1"
                 last_h = hdr_blk.insts[-1] if hdr_blk.insts else None
                 if (
                     last_h is not None
@@ -2683,18 +2716,24 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             item_lv = list_item_locals.get(list_loop_var)
                             if item_lv is not None:
                                 bound_local = item_lv
+                                prev_bound_expr = local_exprs.get(item_lv)
                                 local_exprs[item_lv] = v_nm
                                 active_loop_locals.add(item_lv)
                             counted_hdr = f"repeat with {v_nm} running through {list_loop_var}:"
                         else:
-                            a_init = local_exprs.get(lv, "1")
-                            b_end = str(last_h.ops[1]) if isinstance(last_h.ops[1], int) else (_res_val(last_h.ops[1], []) or str(last_h.ops[1]))
+                            counted_a_init = local_exprs.get(lv, "1")
                             loop_counter[0] += 1
-                            v_nm = f"n_{loop_counter[0]}"
+                            counted_v_nm = f"n_{loop_counter[0]}"
                             bound_local = lv
-                            local_exprs[lv] = v_nm
+                            prev_bound_expr = local_exprs.get(lv)
+                            local_exprs[lv] = counted_v_nm
                             active_loop_locals.add(lv)
-                            counted_hdr = f"repeat with {v_nm} running from {a_init} to {b_end}:"
+                            if isinstance(last_h.ops[1], tuple) and last_h.ops[1] == ("var", 0):
+                                # Upper bound is computed on the stack inside hdr_blk; extract from hdr_cond after lifting hdr_blk
+                                needs_hdr_bound = True
+                            else:
+                                b_end = str(last_h.ops[1]) if isinstance(last_h.ops[1], int) else (_res_val(last_h.ops[1], []) or str(last_h.ops[1]))
+                                counted_hdr = f"repeat with {counted_v_nm} running from {counted_a_init} to {b_end}:"
                 elif (
                     last_h is not None
                     and last_h.op == "jz"
@@ -2707,27 +2746,55 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     lv = last_h.ops[0][1]
                     if local_exprs.get(lv, "").startswith("__ITER__:"):
                         iter_desc = local_exprs[lv].split(":", 1)[1]
+                        item_var = _alloc_item_var()
                         bound_local = lv
-                        local_exprs[lv] = "item"
+                        prev_bound_expr = local_exprs.get(lv)
+                        local_exprs[lv] = item_var
                         active_loop_locals.add(lv)
-                        iter_hdr = f"repeat with item running through {iter_desc}:"
+                        iter_hdr = f"repeat with {item_var} running through {iter_desc}:"
+                    elif has_tree_iter:
+                        tree_item_var = _alloc_item_var()
+                        bound_local = lv
+                        prev_bound_expr = local_exprs.get(lv)
+                        local_exprs[lv] = tree_item_var
+                        active_loop_locals.add(lv)
+                elif has_tree_iter:
+                    # Bind cursor local stored by get_sibling/get_child so loop body references the loop variable
+                    tree_lv: Optional[int] = None
+                    for ln_pc in sorted(loop_nodes):
+                        for zi_t in blocks[ln_pc].insts:
+                            if zi_t.op in ("get_sibling", "get_child") and zi_t.store is not None and 1 <= zi_t.store <= 15:
+                                tree_lv = zi_t.store
+                                break
+                        if tree_lv is not None:
+                            break
+                    tree_item_var = _alloc_item_var()
+                    if tree_lv is not None:
+                        bound_local = tree_lv
+                        prev_bound_expr = local_exprs.get(tree_lv)
+                        local_exprs[tree_lv] = tree_item_var
+                        active_loop_locals.add(tree_lv)
 
                 hdr_stmts, hdr_cond, _ = _lift_block_insts(hdr_blk, carry_stack)
                 carry_stack = []
+                if needs_hdr_bound:
+                    b_end = "0"
+                    if hdr_cond and " is greater than " in hdr_cond:
+                        b_end = hdr_cond.split(" is greater than ", 1)[1].strip()
+                    counted_hdr = f"repeat with {counted_v_nm} running from {counted_a_init} to {b_end}:"
+
                 body_lines = list(hdr_stmts)
                 if body_entry is not None:
                     body_lines.extend(_lift_region(body_entry, curr, depth + 1))
 
                 if bound_local is not None:
                     active_loop_locals.discard(bound_local)
-                    local_exprs.pop(bound_local, None)
+                    if prev_bound_expr is not None:
+                        local_exprs[bound_local] = prev_bound_expr
+                    else:
+                        local_exprs.pop(bound_local, None)
                 in_table_repeat[0] = False
 
-                has_tree_iter = any(
-                    zi.op in ("get_child", "get_sibling")
-                    for ln_pc in loop_nodes
-                    for zi in blocks[ln_pc].insts
-                )
                 if body_lines:
                     if counted_hdr:
                         lines.append(counted_hdr)
@@ -2738,16 +2805,18 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         for bl in body_lines:
                             lines.append("\t" + bl)
                     elif has_tree_iter:
-                        lines.append("repeat with item running through things:")
+                        iv = tree_item_var or _alloc_item_var()
+                        lines.append(f"repeat with {iv} running through things:")
                         for bl in body_lines:
                             lines.append("\t" + bl)
                     elif hdr_cond and not _has_internal_sentinel(hdr_cond):
                         loop_c = _negate_simple(hdr_cond) if hdr_blk.true_target == exit_blk else hdr_cond
                         loop_c = _negate_simple(loop_c[5:-1]) if (loop_c.startswith("not (") and loop_c.endswith(")")) else loop_c
                         if re.match(r"^(?:the\s+)?(?:item|noun)\s+is\s+not\s+0$", loop_c, re.IGNORECASE):
-                            lines.append("repeat with item running through things:")
+                            iv = _alloc_item_var()
+                            lines.append(f"repeat with {iv} running through things:")
                             for bl in body_lines:
-                                lines.append("\t" + re.sub(r"\bthe\s+(?:item|noun)\b", "item", bl))
+                                lines.append("\t" + re.sub(r"\bthe\s+(?:item|noun)\b", iv, bl))
                         else:
                             lines.append(f"while {loop_c}:")
                             for bl in body_lines:
