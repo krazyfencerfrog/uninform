@@ -3,7 +3,7 @@ uninform: Reverse-engineers Inform 7 packages (.zblorb, .gblorb, .ulx, .z8, .z5,
 back into editable, canonical Inform 7 source code.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from uninform.blorb import parse_blorb, is_blorb
 from uninform.glulx import parse_glulx

@@ -14,7 +14,7 @@ try:
     from importlib.metadata import version as _pkg_version
     PKG_VERSION = _pkg_version("uninform")
 except Exception:
-    PKG_VERSION = "0.1.0"
+    PKG_VERSION = "0.2.0"
 from uninform.blorb import detect_image_extension, is_blorb, parse_blorb
 from uninform.glulx import parse_glulx
 from uninform.zcode import parse_zcode

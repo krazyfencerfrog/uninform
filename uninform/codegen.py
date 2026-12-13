@@ -35,7 +35,7 @@ def _capitalize_name(name: str) -> str:
 
 def _format_name(name: str, is_proper: bool = False, leading_the: bool = False) -> str:
     """Format name with or without 'the' depending on proper naming and position."""
-    name = name.rstrip(".").replace("(", "").replace(")", "").strip()
+    name = name.rstrip(".").replace("(", "").replace(")", "").replace('"', "").strip()
     if not name:
         return ""
     low = name.lower()
@@ -1568,6 +1568,8 @@ class Inform7CodeGenerator:
                 row_items = []
                 for col in tab.columns:
                     val = col.values[r] if r < len(col.values) else "--"
+                    if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+                        val = f'"{_safe_i7_string(val[1:-1])}"'
                     row_items.append(val)
                 self.lines.append("\t".join(row_items))
             self.lines.append("")

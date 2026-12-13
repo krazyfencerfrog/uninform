@@ -1271,8 +1271,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
 
             if op in ("set_colour", "set_true_colour") and len(zi.ops) >= 2:
                 c_names = {0: "current", 1: "default", 2: "black", 3: "red", 4: "green", 5: "yellow", 6: "blue", 7: "magenta", 8: "cyan", 9: "white"}
-                fg = c_names.get(zi.ops[0], str(zi.ops[0])) if op == "set_colour" and isinstance(zi.ops[0], int) else str(zi.ops[0])
-                bg = c_names.get(zi.ops[1], str(zi.ops[1])) if op == "set_colour" and isinstance(zi.ops[1], int) else str(zi.ops[1])
+                fg = c_names.get(zi.ops[0], str(zi.ops[0])) if op == "set_colour" and isinstance(zi.ops[0], int) else (_res_val(zi.ops[0], stack) or "0")
+                bg = c_names.get(zi.ops[1], str(zi.ops[1])) if op == "set_colour" and isinstance(zi.ops[1], int) else (_res_val(zi.ops[1], stack) or "0")
                 stmts.append(f"set screen colours to {fg} on {bg}")
                 continue
 

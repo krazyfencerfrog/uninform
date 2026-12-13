@@ -128,3 +128,31 @@ class TestBenchmarkCorpusUtilities:
         ]
         table = format_markdown_table(results)
         assert "| Sample.zblorb | zcode | 1.25s | 5 | 12 | 30 | 250 | 0 |" in table
+class TestMegagameHardening:
+    def test_format_name_strips_stray_double_quotes(self) -> None:
+        from uninform.codegen import _format_name
+        assert '"' not in _format_name('"Domino Destruction Derby')
+        assert _format_name('"Domino Destruction Derby') == "the Domino Destruction Derby"
+
+    def test_table_cells_escape_multiline_strings(self) -> None:
+        from uninform.codegen import decompile_to_source
+        from uninform.model import TableColumn, Table, WorldModel
+        model = WorldModel()
+        model.tables.append(
+            Table(
+                name="Table of Warnings",
+                columns=[
+                    TableColumn(name="label", col_type="text", values=['"PREMENU"']),
+                    TableColumn(
+                        name="note",
+                        col_type="text",
+                        values=['"First line.\n\nSecond paragraph.\nThird line."'],
+                    ),
+                ],
+            )
+        )
+        out = decompile_to_source(model)
+        rep = audit_decompiled_source(out)
+        assert rep.odd_quote_lines == 0
+        assert "[paragraph break]" in out
+        assert "[line break]" in out

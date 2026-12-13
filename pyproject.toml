@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uninform"
-version = "0.1.0"
+version = "0.2.0"
 description = "Decompiler for Inform 7 interactive fiction story packages back into source code"
 readme = "README.md"
 license = { text = "MIT" }
