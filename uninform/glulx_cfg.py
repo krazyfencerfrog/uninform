@@ -194,10 +194,40 @@ def _classify_containment_helper(lifter: Any, fn_addr: int) -> Optional[str]:
         return cache[fn_addr]
 
     ramstart = getattr(lifter, "ramstart", 0)
-    of_class_addr = getattr(lifter, "of_class_addr", None)
-    if not of_class_addr or fn_addr <= 0 or (ramstart and fn_addr >= ramstart):
+    if fn_addr <= 0 or (ramstart and fn_addr >= ramstart):
         cache[fn_addr] = None
         return None
+
+    if hasattr(lifter, "_is_holder_of_routine") and lifter._is_holder_of_routine(fn_addr):
+        cache[fn_addr] = "__HOLDER__"
+        return "__HOLDER__"
+
+    of_class_addr = getattr(lifter, "of_class_addr", None)
+    if not of_class_addr:
+        cache[fn_addr] = None
+        return None
+
+    story_loc = getattr(lifter, "story", None)
+    room_class_addrs = {
+        o.addr for o in getattr(story_loc, "objects", [])
+        if getattr(o, "short_name", "") == "K1_room"
+    }
+    if room_class_addrs:
+        sub_loc = lifter.disassemble_routine(fn_addr, max_instructions=25)
+        if sub_loc and len(sub_loc) <= 22 and not any(si.name in ("streamstr", "streamchar") for si in sub_loc):
+            if any(
+                si.name == "callfii"
+                and len(si.operands) >= 3
+                and si.operands[0].kind == "const"
+                and si.operands[0].val == of_class_addr
+                and si.operands[1].kind == "local"
+                and si.operands[1].val == 0
+                and si.operands[2].kind == "const"
+                and si.operands[2].val in room_class_addrs
+                for si in sub_loc
+            ):
+                cache[fn_addr] = "__LOCATION__"
+                return "__LOCATION__"
 
     story = getattr(lifter, "story", None)
     person_class_addrs = {
@@ -2218,6 +2248,23 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         if rhs == "the player" and lhs.startswith("__HOLDER__:"):
                             held_o = lhs.split(":", 1)[1]
                             cond = f"the player {'carries' if nm == 'jeq' else 'does not carry'} {held_o}"
+                            continue
+                        if lhs.startswith("__HOLDER__:"):
+                            held_o = lhs.split(":", 1)[1]
+                            cond = f"the holder of {held_o} is {'not ' if nm == 'jne' else ''}{rhs}"
+                            continue
+                        if rhs.startswith("__HOLDER__:"):
+                            held_o = rhs.split(":", 1)[1]
+                            cond = f"the holder of {held_o} is {'not ' if nm == 'jne' else ''}{lhs}"
+                            continue
+                        if lhs.startswith("__LOCATION__:") or rhs.startswith("__LOCATION__:"):
+                            loc_o, target_o = (lhs.split(":", 1)[1], rhs) if lhs.startswith("__LOCATION__:") else (rhs.split(":", 1)[1], lhs)
+                            model_rooms = {r.lower() for r in getattr(getattr(lifter, "model", None), "rooms", {})}
+                            is_room_tgt = target_o.lower().removeprefix("the ") in model_rooms
+                            if is_room_tgt:
+                                cond = f"the location of {loc_o} is {'not ' if nm == 'jne' else ''}{target_o}"
+                            else:
+                                cond = f"{loc_o} is {'not ' if nm == 'jne' else ''}in {target_o}"
                             continue
                         matched_containment = False
                         for c_pref, pos_v, neg_v in (

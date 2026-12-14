@@ -385,6 +385,7 @@ class GlulxLifter:
 
         self._discover_runtime_symbols()
 
+        self.discover_inform10_prop_setters()
         self.discover_paragraph_veneers()
         self.discover_printing_veneers()
 
@@ -489,7 +490,7 @@ class GlulxLifter:
 
         # Fallback for deadflag: scan routines for streamstr referencing scene end
         if not self.deadflag_addr:
-            for rw in list(getattr(self.story, "rule_routines", {}).values())[:80]:
+            for rw in list(getattr(self.story, "rule_routines", {}).values()):
                 insts = self.disassemble_routine(rw, max_instructions=40)
                 for i, inst in enumerate(insts):
                     if inst.name == "streamstr" and inst.operands:
@@ -688,7 +689,7 @@ class GlulxLifter:
                             elif any(si.name == "callfi" and len(si.operands) >= 2 and si.operands[1].kind == "const" and si.operands[1].val == 16 for si in sub_i):
                                 rfp_cnt[fn_c] = rfp_cnt.get(fn_c, 0) + 1
                         elif dest_c.kind == "stack" and idx_rw + 1 < len(insts_rw) and insts_rw[idx_rw + 1].name in ("jeq", "jne"):
-                            if fn_c not in self.test_attr_helpers:
+                            if fn_c not in self.test_attr_helpers and self._is_holder_of_routine(fn_c):
                                 hold_cnt[fn_c] = hold_cnt.get(fn_c, 0) + 1
         if mp_cnt:
             self.make_part_addr = max(mp_cnt.items(), key=lambda x: x[1])[0]
@@ -2381,6 +2382,92 @@ class GlulxLifter:
                 elif sub_rb[0].operands[1].val == 2:
                     self.rulebook_fails_addr = c_addr
 
+    def _is_holder_of_routine(self, fn_addr: int) -> bool:
+        """Structurally verify whether a Glulx routine is Inform 7's HolderOf (parent) helper."""
+        cache = getattr(self, "_holder_of_check_cache", None)
+        if cache is None:
+            cache = {}
+            self._holder_of_check_cache = cache
+        if fn_addr in cache:
+            return cache[fn_addr]
+        ramstart = getattr(self, "ramstart", 0)
+        res = False
+        if 0x100 <= fn_addr < ramstart:
+            sub_i = self.disassemble_routine(fn_addr, max_instructions=18)
+            if sub_i and len(sub_i) <= 16:
+                has_parent_aload = any(
+                    si.name == "aload"
+                    and len(si.operands) >= 2
+                    and si.operands[0].kind == "local"
+                    and si.operands[0].val == 0
+                    and si.operands[1].kind == "const"
+                    and si.operands[1].val == 5
+                    for si in sub_i
+                )
+                has_aloadbit = any(si.name == "aloadbit" for si in sub_i)
+                of_cls = getattr(self, "of_class_addr", None)
+                has_ofclass = bool(
+                    of_cls
+                    and any(
+                        si.name in ("callfii", "callfiii")
+                        and si.operands
+                        and si.operands[0].kind == "const"
+                        and si.operands[0].val == of_cls
+                        for si in sub_i
+                    )
+                )
+                res = has_parent_aload and not has_aloadbit and not has_ofclass
+        cache[fn_addr] = res
+        return res
+
+    def discover_inform10_prop_setters(self, extra_candidates: Optional[Set[int]] = None) -> None:
+        """Structurally fingerprint Inform 10 1-arg WriteGProperty either-or property setter wrappers."""
+        ramstart = getattr(self, "ramstart", 0)
+        data = self.data
+        data_len = len(data)
+        candidates: Set[int] = set(extra_candidates or ())
+        for _, r_addr in getattr(self.story, "rule_routines", {}).items():
+            if not (0x100 <= r_addr < ramstart):
+                continue
+            for gi in self.disassemble_routine(r_addr, max_instructions=90):
+                if gi.name == "callfi" and len(gi.operands) >= 3 and gi.operands[0].kind == "const" and gi.operands[2].mode == 0:
+                    tgt = gi.operands[0].val
+                    if 0x100 <= tgt < ramstart and tgt not in self.adj_helpers:
+                        candidates.add(tgt)
+
+        for fn in candidates:
+            if fn in self.adj_helpers:
+                continue
+            sub_i = self.disassemble_routine(fn, max_instructions=12)
+            if not sub_i or len(sub_i) > 10:
+                continue
+            # Pattern: [jz local:0,] copy const:(0|1)->sp, copy const:meta_addr->sp, copy local:0->sp, copy const:kind->sp, call const:wgp, const:4, ...
+            pushed: List[GlulxOperand] = []
+            call_wgp: Optional[int] = None
+            for si in sub_i:
+                if si.name == "copy" and len(si.operands) >= 2 and si.operands[1].kind == "stack":
+                    pushed.append(si.operands[0])
+                elif si.name == "call" and len(si.operands) >= 2 and si.operands[0].kind == "const" and si.operands[1].kind == "const" and si.operands[1].val == 4:
+                    call_wgp = si.operands[0].val
+                    break
+            if call_wgp is None or len(pushed) < 4:
+                continue
+            val_op, meta_op, obj_op, kind_op = pushed[-4], pushed[-3], pushed[-2], pushed[-1]
+            if (
+                val_op.kind == "const" and val_op.val in (0, 1)
+                and meta_op.kind == "const" and ramstart <= meta_op.val <= data_len - 16
+                and obj_op.kind == "local" and obj_op.val == 0
+                and kind_op.kind == "const" and 1 <= kind_op.val <= 64
+            ):
+                tag, attr_id, flags, name_ptr = struct.unpack(">IIII", data[meta_op.val : meta_op.val + 16])
+                if tag == 2 and 0 <= attr_id < 128 and flags <= 16:
+                    self.adj_helpers[fn] = (attr_id, val_op.val == 0)
+                    if self.write_gproperty_addr is None and 0x100 <= call_wgp < ramstart:
+                        self.write_gproperty_addr = call_wgp
+                    prop_nm = getattr(self.story, "all_strings", {}).get(name_ptr)
+                    if prop_nm and hasattr(self.story, "custom_attributes"):
+                        self.story.custom_attributes.setdefault(attr_id, prop_nm)
+
     def discover_paragraph_veneers(self, extra_candidates: Optional[Set[int]] = None) -> None:
         """Structurally fingerprint DivideParagraphPoint, RunParagraphOn, and say__p/say__pc globals."""
         ramstart = getattr(self, "ramstart", 0)
@@ -3279,6 +3366,7 @@ class GlulxLifter:
             return LiftedRule(heading=heading)
 
         # General basic-block CFG & post-dominator + natural-loop pass for Glulx routines
+        g_cfg: Optional[List[str]] = None
         try:
             from uninform.glulx_cfg import lift_glulx_routine_via_cfg
             from uninform.zcode_cfg import fold_inline_say
@@ -3368,6 +3456,9 @@ class GlulxLifter:
 
         # Sequential statement lifting
         statements, body_texts, end_story, last_return_val = self._lift_instruction_sequence(body_insts, heading)
+
+        if not statements and not body_texts and not end_story and g_cfg:
+            return LiftedRule(heading=heading, multiline_body=g_cfg)
 
         # Check for wrapper trampoline delegation if no statements or text were found
         if not statements and not body_texts and not end_story:
