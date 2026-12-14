@@ -375,8 +375,17 @@ class GlulxLifter:
         self.quip_current_offset: Optional[int] = None
         self.kov_enums: Dict[str, Dict[int, str]] = {}
 
+        self.divide_paragraph_addr: Optional[int] = None
+        self.run_paragraph_on_addr: Optional[int] = None
+        self.para_noop_addrs: Set[int] = set()
+        self.say_p_addr: Optional[int] = None
+        self.say_pc_addr: Optional[int] = None
+        self.say_pc_save_addr: Optional[int] = None
+        self.internal_para_ram_addrs: Set[int] = set()
+
         self._discover_runtime_symbols()
 
+        self.discover_paragraph_veneers()
         self.discover_printing_veneers()
 
     def _discover_runtime_symbols(self) -> None:
@@ -2372,6 +2381,102 @@ class GlulxLifter:
                 elif sub_rb[0].operands[1].val == 2:
                     self.rulebook_fails_addr = c_addr
 
+    def discover_paragraph_veneers(self, extra_candidates: Optional[Set[int]] = None) -> None:
+        """Structurally fingerprint DivideParagraphPoint, RunParagraphOn, and say__p/say__pc globals."""
+        ramstart = getattr(self, "ramstart", 0)
+        candidates: Set[int] = set(extra_candidates or ())
+        for _, r_addr in getattr(self.story, "rule_routines", {}).items():
+            if not (0x100 <= r_addr < ramstart):
+                continue
+            insts = self.disassemble_routine(r_addr, max_instructions=90)
+            for gi in insts:
+                if gi.name in ("callf", "callfi") and gi.operands and gi.operands[0].kind == "const":
+                    tgt = gi.operands[0].val
+                    if 0x100 <= tgt < ramstart:
+                        candidates.add(tgt)
+
+        decoded_cache: Dict[int, List[GlulxInstruction]] = {}
+        for fn in candidates:
+            sub_i = self.disassemble_routine(fn, max_instructions=25)
+            if not sub_i:
+                continue
+            decoded_cache[fn] = sub_i
+
+            has_nl = any(
+                si.name == "streamchar" and si.operands and si.operands[0].kind == "const" and si.operands[0].val == 10
+                for si in sub_i
+            )
+            has_str = any(si.name == "streamstr" for si in sub_i)
+            has_call = any(si.name in ("call", "callf", "callfi", "callfii", "callfiii") for si in sub_i)
+
+            # Track bitor(ram:X, const:K, ram:X), bitand(ram:X, const:K, ...), copy(const:0, ram:X), jz(ram:X)
+            bitor_bits: Dict[int, Set[int]] = {}
+            bitand_bits: Dict[int, Set[int]] = {}
+            bitand_save: List[Tuple[int, int]] = []
+            zero_writes: Set[int] = set()
+            jz_rams: Set[int] = set()
+
+            for si in sub_i:
+                ops = si.operands
+                if si.name == "bitor" and len(ops) >= 3 and ops[0].kind == "ram" and ops[1].kind == "const" and ops[2].kind == "ram" and ops[0].val == ops[2].val:
+                    bitor_bits.setdefault(ops[0].val, set()).add(ops[1].val)
+                elif si.name == "bitand" and len(ops) >= 3 and ops[0].kind == "ram" and ops[1].kind == "const":
+                    bitand_bits.setdefault(ops[0].val, set()).add(ops[1].val)
+                    if ops[1].val == 1 and ops[2].kind == "ram" and ops[2].val != ops[0].val:
+                        bitand_save.append((ops[0].val, ops[2].val))
+                elif si.name == "copy" and len(ops) >= 2 and ops[0].kind == "const" and ops[0].val == 0 and ops[1].kind == "ram":
+                    zero_writes.add(ops[1].val)
+                elif si.name == "jz" and len(ops) >= 1 and ops[0].kind == "ram":
+                    jz_rams.add(ops[0].val)
+
+            # DivideParagraphPoint: streamchar 10 + jz say__p + copy 0->say__p + bitor say__pc (1, 16) + bitand say__pc (2, 4)
+            if has_nl and not has_str and not has_call:
+                for pc_addr, bits in bitor_bits.items():
+                    if {1, 16}.issubset(bits) and {2, 4}.issubset(bitand_bits.get(pc_addr, set())):
+                        p_cands = (jz_rams & zero_writes) - {pc_addr}
+                        if p_cands:
+                            p_addr = next(iter(p_cands))
+                            self.divide_paragraph_addr = fn
+                            self.say_p_addr = p_addr
+                            self.say_pc_addr = pc_addr
+                            self.internal_para_ram_addrs.update({p_addr, pc_addr})
+                            for src_pc, save_r in bitand_save:
+                                if src_pc == pc_addr:
+                                    self.say_pc_save_addr = save_r
+                                    self.internal_para_ram_addrs.add(save_r)
+                            break
+
+            # RunParagraphOn: short, no stream/calls, copy 0->say__p, bitor say__pc (2, 4)
+            if not has_nl and not has_str and not has_call and len(sub_i) <= 14:
+                for pc_addr, bits in bitor_bits.items():
+                    if {2, 4}.issubset(bits):
+                        p_cands = zero_writes - {pc_addr}
+                        if p_cands:
+                            p_addr = next(iter(p_cands))
+                            self.run_paragraph_on_addr = fn
+                            if self.say_p_addr is None:
+                                self.say_p_addr = p_addr
+                            if self.say_pc_addr is None:
+                                self.say_pc_addr = pc_addr
+                            self.internal_para_ram_addrs.update({p_addr, pc_addr})
+                            break
+
+        # Pass 2: Tiny paragraphing bookkeeping helpers (ParaContent, AdjustParagraphPoint, SpecialLookSpacingBreak)
+        if self.internal_para_ram_addrs:
+            for fn, sub_i in decoded_cache.items():
+                if fn in (self.divide_paragraph_addr, self.run_paragraph_on_addr) or len(sub_i) > 14:
+                    continue
+                if any(si.name in ("streamstr", "call", "callf", "callfi", "callfii", "callfiii") for si in sub_i):
+                    continue
+                ram_writes: Set[int] = set()
+                for si in sub_i:
+                    if si.name in ("copy", "bitor", "bitand", "add", "sub") and si.operands:
+                        dst = si.operands[-1]
+                        if dst.kind == "ram":
+                            ram_writes.add(dst.val)
+                if ram_writes and ram_writes.issubset(self.internal_para_ram_addrs):
+                    self.para_noop_addrs.add(fn)
+
     def discover_printing_veneers(self, extra_candidates: Optional[Set[int]] = None) -> None:
         """Structurally fingerprint Glulx DefArt, CDefArt, InDefArt, CInDefArt, and PrintShortName."""
         if self.print_short_name_addr is not None:
@@ -2409,7 +2514,9 @@ class GlulxLifter:
             getattr(self, "list_get_item_addr", None),
             getattr(self, "blk_value_copy_addr", None),
             getattr(self, "da_truthstate_addr", None),
-        } | set(getattr(self, "adj_helpers", {}).keys()) | set(getattr(self, "test_attr_helpers", {}).keys())
+            getattr(self, "divide_paragraph_addr", None),
+            getattr(self, "run_paragraph_on_addr", None),
+        } | set(getattr(self, "para_noop_addrs", ())) | set(getattr(self, "adj_helpers", {}).keys()) | set(getattr(self, "test_attr_helpers", {}).keys())
 
         preface_callers: Dict[int, List[Tuple[int, int, int]]] = {}
         for fn_c in candidates:

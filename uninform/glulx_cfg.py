@@ -643,7 +643,10 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                     if tn_nm:
                         stmts.append(f"now the story tense is {tn_nm}")
                     continue
-                if dst.kind == "ram" and dst.val in getattr(lifter, "prior_named_rams", set()):
+                if dst.kind == "ram" and (
+                    dst.val in getattr(lifter, "prior_named_rams", set())
+                    or dst.val in getattr(lifter, "internal_para_ram_addrs", set())
+                ):
                     continue
                 if (
                     src.kind == "ram" and dst.kind == "stack"
@@ -1098,6 +1101,11 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                             local_exprs[dst_o.val] = r_var
                         elif dst_o.kind == "stack":
                             sim_stack.append(r_var)
+                    continue
+                if fn_a == getattr(lifter, "divide_paragraph_addr", None) or fn_a in getattr(lifter, "para_noop_addrs", ()):
+                    continue
+                if fn_a == getattr(lifter, "run_paragraph_on_addr", None):
+                    stmts.append('say "[run paragraph on]"')
                     continue
                 if fn_a == getattr(lifter, "print_short_name_addr", None) and args:
                     o_p = _fmt_op(args[0], sim_stack)
@@ -2112,6 +2120,8 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         cond = "not (the story has ended finally)" if nm == "jz" else "the story has ended finally"
                     elif df_addr and op0.kind == "ram" and op0.val == df_addr:
                         cond = "not (the story has ended)" if nm == "jz" else "the story has ended"
+                    elif op0.kind == "ram" and op0.val in getattr(lifter, "internal_para_ram_addrs", set()):
+                        cond = "__PARA_STATE__"
                     else:
                         v0 = _fmt_op(op0, sim_stack)
                         if nm == "jz":
@@ -2538,7 +2548,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                 visited.update(saved_vis)
                 f_lines = _lift_region(f_blk, merge if merge is not None else stop, depth + 1) if f_blk not in (None, merge, stop) else []
                 visited.update(visited_after_t)
-                if cond and "__TABLE_ROW_IS_BLANK__" in cond:
+                if cond and ("__TABLE_ROW_IS_BLANK__" in cond or "__PARA_STATE__" in cond):
                     out.extend(t_lines if t_lines else f_lines)
                 elif cond and (t_lines or f_lines):
                     if t_lines and f_lines:

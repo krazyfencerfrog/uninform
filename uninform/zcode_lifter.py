@@ -1015,6 +1015,14 @@ class ZCodeLifter:
                             self.print_short_name_fn = fn_ps
                 pc_mr = zi_mr.next_pc
 
+        self.divide_paragraph_fn: Optional[int] = None
+        self.run_paragraph_on_fn: Optional[int] = None
+        self.para_noop_fns: Set[int] = set()
+        self.say_p_var: Optional[int] = None
+        self.say_pc_var: Optional[int] = None
+        self.say_pc_save_var: Optional[int] = None
+        self.internal_para_vars: Set[int] = set()
+        self.discover_paragraph_veneers()
         self.discover_printing_veneers()
 
         # 2b. Discover compiler-generated relation wrapper routines (Rel_Assert, Rel_Deassert, Rel_Test)
@@ -1754,6 +1762,128 @@ class ZCodeLifter:
             name in getattr(d, "can_be_conditions", []) for d in getattr(self.model, "doors", {}).values()
         )
 
+    def discover_paragraph_veneers(self, extra_candidates: Optional[Set[int]] = None) -> None:
+        """Structurally fingerprint DivideParagraphPoint, RunParagraphOn, and say__p/say__pc globals."""
+        from uninform.zcode_cfg import decode_z_inst
+
+        high_mem = self.parser.high_mem
+        scale = self.scale
+        data_len = len(self.data)
+        candidates: Set[int] = set(extra_candidates or ())
+        if getattr(self, "para_helper_fn", None):
+            candidates.add(self.para_helper_fn)
+        for _, r_addr in getattr(self.story, "rule_routines", {}).items():
+            if not (high_mem <= r_addr < data_len - 4):
+                continue
+            n_loc = self.data[r_addr]
+            if n_loc > 15:
+                continue
+            pc = r_addr + 1 + (2 * n_loc if getattr(self.parser, "version", 8) <= 4 else 0)
+            for _ in range(90):
+                zi = decode_z_inst(self, pc)
+                if not zi:
+                    break
+                if zi.op in ("call_1n", "call_2n", "call_vn") and zi.ops and isinstance(zi.ops[0], int):
+                    fn = zi.ops[0]
+                    if high_mem <= fn * scale < data_len - 2:
+                        candidates.add(fn)
+                if zi.op in ("rtrue", "rfalse", "ret", "ret_popped", "print_ret"):
+                    break
+                pc = zi.next_pc
+
+        decoded_cache: Dict[int, list] = {}
+        for fn in candidates:
+            sub_addr = fn * scale
+            if not (high_mem <= sub_addr < data_len - 2):
+                continue
+            n_loc = self.data[sub_addr]
+            if n_loc > 4:
+                continue
+            pc = sub_addr + 1 + (2 * n_loc if getattr(self.parser, "version", 8) <= 4 else 0)
+            insts = []
+            for _ in range(25):
+                zi = decode_z_inst(self, pc)
+                if not zi:
+                    break
+                insts.append(zi)
+                if zi.op in ("rtrue", "rfalse", "ret", "ret_popped", "print_ret"):
+                    break
+                pc = zi.next_pc
+            if not insts:
+                continue
+            decoded_cache[fn] = insts
+
+            has_nl = any(zi.op == "new_line" for zi in insts)
+            has_print = any(zi.op in ("print", "print_ret", "print_paddr", "print_addr") for zi in insts)
+            has_call = any(zi.op.startswith("call_") for zi in insts)
+
+            or_bits: Dict[int, Set[int]] = {}
+            and_bits: Dict[int, Set[int]] = {}
+            and_save: List[Tuple[int, int]] = []
+            zero_writes: Set[int] = set()
+            jz_vars: Set[int] = set()
+
+            for zi in insts:
+                if zi.op == "or" and len(zi.ops) == 2 and isinstance(zi.ops[0], tuple) and zi.ops[0][0] == "var" and isinstance(zi.ops[1], int) and zi.store == zi.ops[0][1] and zi.store >= 0x10:
+                    or_bits.setdefault(zi.store, set()).add(zi.ops[1])
+                elif zi.op == "and" and len(zi.ops) == 2 and isinstance(zi.ops[0], tuple) and zi.ops[0][0] == "var" and zi.ops[0][1] >= 0x10 and isinstance(zi.ops[1], int):
+                    and_bits.setdefault(zi.ops[0][1], set()).add(zi.ops[1])
+                    if zi.ops[1] == 1 and zi.store is not None and zi.store >= 0x10 and zi.store != zi.ops[0][1]:
+                        and_save.append((zi.ops[0][1], zi.store))
+                elif zi.op == "store" and len(zi.ops) == 2 and isinstance(zi.ops[0], int) and zi.ops[0] >= 0x10 and zi.ops[1] == 0:
+                    zero_writes.add(zi.ops[0])
+                elif zi.op == "jz" and zi.ops and isinstance(zi.ops[0], tuple) and zi.ops[0][0] == "var" and zi.ops[0][1] >= 0x10:
+                    jz_vars.add(zi.ops[0][1])
+
+            # DivideParagraphPoint
+            if has_nl and not has_print and not has_call:
+                for pc_v, bits in or_bits.items():
+                    if {1, 16}.issubset(bits) and {2, 4}.issubset(and_bits.get(pc_v, set())):
+                        p_cands = (jz_vars & zero_writes) - {pc_v}
+                        if p_cands:
+                            p_v = next(iter(p_cands))
+                            self.divide_paragraph_fn = fn
+                            if self.para_helper_fn is None:
+                                self.para_helper_fn = fn
+                            self.say_p_var = p_v
+                            self.say_pc_var = pc_v
+                            self.internal_para_vars.update({p_v, pc_v})
+                            for src_pc, save_v in and_save:
+                                if src_pc == pc_v:
+                                    self.say_pc_save_var = save_v
+                                    self.internal_para_vars.add(save_v)
+                            break
+
+            # RunParagraphOn
+            if not has_nl and not has_print and not has_call and len(insts) <= 14:
+                for pc_v, bits in or_bits.items():
+                    if {2, 4}.issubset(bits):
+                        p_cands = zero_writes - {pc_v}
+                        if p_cands:
+                            p_v = next(iter(p_cands))
+                            self.run_paragraph_on_fn = fn
+                            if self.say_p_var is None:
+                                self.say_p_var = p_v
+                            if self.say_pc_var is None:
+                                self.say_pc_var = pc_v
+                            self.internal_para_vars.update({p_v, pc_v})
+                            break
+
+        if self.internal_para_vars:
+            for fn, insts in decoded_cache.items():
+                if fn in (self.divide_paragraph_fn, self.run_paragraph_on_fn) or len(insts) > 14:
+                    continue
+                if any(zi.op.startswith("call_") or zi.op in ("print", "print_ret", "print_paddr", "print_addr") for zi in insts):
+                    continue
+                g_writes: Set[int] = set()
+                for zi in insts:
+                    if zi.op == "store" and zi.ops and isinstance(zi.ops[0], int) and zi.ops[0] >= 0x10:
+                        g_writes.add(zi.ops[0])
+                    elif zi.store is not None and zi.store >= 0x10:
+                        g_writes.add(zi.store)
+                if g_writes and g_writes.issubset(self.internal_para_vars):
+                    self.para_noop_fns.add(fn)
+
     def discover_printing_veneers(self, extra_candidates: Optional[Set[int]] = None) -> None:
         """Structurally fingerprint DefArt, CDefArt, InDefArt, CInDefArt, and PrintShortName."""
         from uninform.zcode_cfg import decode_z_inst
@@ -1800,7 +1930,9 @@ class ZCodeLifter:
             getattr(self, "list_insert_fn", None),
             getattr(self, "list_remove_value_fn", None),
             getattr(self, "move_obj_fn", None),
-        } | set(getattr(self, "adj_setters", {}).keys()) | set(getattr(self, "move_obj_fns", ())) | set(getattr(self, "remove_from_play_fns", ()))
+            getattr(self, "divide_paragraph_fn", None),
+            getattr(self, "run_paragraph_on_fn", None),
+        } | set(getattr(self, "para_noop_fns", ())) | set(getattr(self, "adj_setters", {}).keys()) | set(getattr(self, "move_obj_fns", ())) | set(getattr(self, "remove_from_play_fns", ()))
 
         preface_callers: Dict[int, List[Tuple[int, int, int]]] = {}
         for fn in candidates:

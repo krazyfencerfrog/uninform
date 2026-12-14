@@ -31,7 +31,7 @@ def _append_say_chunk(buf: str, chunk: str) -> str:
         return chunk
     if (
         chunk[0] in " \n.,;:!?)]"
-        or chunk.startswith(("[otherwise]", "[end if]", "[paragraph break]", "[line break]", "[roman type]", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "[close bracket]"))
+        or chunk.startswith(("[otherwise]", "[end if]", "[paragraph break]", "[line break]", "[run paragraph on]", "[roman type]", "[bold type]", "[italic type]", "[fixed letter spacing]", "[bracket]", "[close bracket]"))
         or buf.endswith((" ", "[", "\n", "(", "=", "[bold type]", "[italic type]", "[fixed letter spacing]", "[roman type]", "[bracket]", "[close bracket]"))
         or bool(re.search(r"\[regarding [^\]]+\]$", buf))
     ):
@@ -601,6 +601,7 @@ _INTERNAL_SENTINELS = (
     "__TABLE_ROW_IS_BLANK__",
     "__BOOL__:",
     "__BITOP__:",
+    "__PARA_STATE__",
 )
 
 
@@ -1442,8 +1443,14 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         stmts.append("reject the player's command")
                     elif not heading.strip().lower().startswith("instead "):
                         stmts.append("rule fails")
-                elif getattr(lifter, "para_helper_fn", None) and fn == lifter.para_helper_fn:
+                elif (
+                    (getattr(lifter, "para_helper_fn", None) and fn == lifter.para_helper_fn)
+                    or (getattr(lifter, "divide_paragraph_fn", None) and fn == lifter.divide_paragraph_fn)
+                    or fn in getattr(lifter, "para_noop_fns", ())
+                ):
                     pass
+                elif getattr(lifter, "run_paragraph_on_fn", None) and fn == lifter.run_paragraph_on_fn:
+                    stmts.append('say "[run paragraph on]"')
                 elif hasattr(lifter, "is_z_vm_clear_screen_fn") and lifter.is_z_vm_clear_screen_fn(fn):
                     c_arg = zi.ops[1] if len(zi.ops) >= 2 and isinstance(zi.ops[1], int) else 0
                     if c_arg == 1:
@@ -1495,7 +1502,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     else:
                         stmts.append("clear the screen")
                     continue
-                if fn == getattr(lifter, "db_rule_fn", None):
+                if fn == getattr(lifter, "db_rule_fn", None) or fn == getattr(lifter, "divide_paragraph_fn", None) or fn in getattr(lifter, "para_noop_fns", ()):
+                    continue
+                if getattr(lifter, "run_paragraph_on_fn", None) and fn == lifter.run_paragraph_on_fn:
+                    stmts.append('say "[run paragraph on]"')
                     continue
                 if getattr(lifter, "carry_out_activity_addr", 0) and (fn * scale) == lifter.carry_out_activity_addr:
                     act_id = zi.ops[1] if isinstance(zi.ops[1], int) else None
@@ -2308,7 +2318,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     if tn_nm:
                         stmts.append(f"now the story tense is {tn_nm}")
                     continue
-                if isinstance(v_num, int) and v_num in getattr(lifter, "prior_named_vars", set()):
+                if isinstance(v_num, int) and (
+                    v_num in getattr(lifter, "prior_named_vars", set())
+                    or v_num in getattr(lifter, "internal_para_vars", set())
+                ):
                     continue
                 if isinstance(v_num, int) and v_num in getattr(lifter, "deadflag_vars", {0x30, 0x31, 0x32}) and isinstance(val_op, int):
                     is_fin = False
@@ -2603,6 +2616,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     dbg_v = getattr(lifter, "debug_rules_var", None)
                     if dbg_v is not None and isinstance(zi.ops[0], tuple) and zi.ops[0] == ("var", dbg_v):
                         cond_expr = "__DEBUG_RULES_ZERO__"
+                    elif isinstance(zi.ops[0], tuple) and zi.ops[0][0] == "var" and zi.ops[0][1] in getattr(lifter, "internal_para_vars", set()):
+                        cond_expr = "__PARA_STATE__"
                     elif isinstance(zi.ops[0], tuple) and (zi.ops[0][1] - 1) in getattr(lifter, "deadflag_vars", set()):
                         cond_expr = "not (the story has ended finally)"
                     elif isinstance(zi.ops[0], tuple) and zi.ops[0][1] in getattr(lifter, "deadflag_vars", set()):
