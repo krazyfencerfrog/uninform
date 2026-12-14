@@ -602,6 +602,7 @@ _INTERNAL_SENTINELS = (
     "__BOOL__:",
     "__BITOP__:",
     "__PARA_STATE__",
+    "__SW_VAR__",
 )
 
 
@@ -1048,6 +1049,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             v = lifter.resolve_var_name(op[1])
             if v:
                 return v
+            if op[1] == 255:
+                return "__SW_VAR__"
             return f"global_{op[1]}" if op[1] >= 0x10 else f"local_{op[1]}"
         if isinstance(op, int):
             o = lifter.resolve_object_name(op)
@@ -1398,8 +1401,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         rv = (_res_val(zi.ops[0], stack) if zi.ops else None) or (str(zi.ops[0]) if (zi.ops and not isinstance(zi.ops[0], tuple)) else "0")
                     if h_low.startswith("to decide whether"):
                         stmts.append("decide yes" if rv == "1" else "decide no")
-                    else:
+                    elif rv and not _has_internal_sentinel(rv):
                         stmts.append(f"decide on {rv}")
+                    else:
+                        stmts.append("decide on 0")
                 continue
 
             if op == "quit":
@@ -2177,6 +2182,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 p_info = _classify_prop_helper_zcode(lifter, zi.ops[0])
                 if p_info and p_info[0] in ("count", "every"):
                     _store_val(zi.store, p_info[1])
+                elif hasattr(lifter, "is_yes_or_no_fn") and lifter.is_yes_or_no_fn(zi.ops[0]):
+                    _store_val(zi.store, "__BOOL__:the player consents")
                 elif zi.store is not None:
                     _store_val(zi.store, f"(result of fn_{zi.ops[0]:x} for 0)")
                 continue
@@ -2424,6 +2431,9 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 continue
 
             if op in ("add", "sub") and len(zi.ops) == 2 and zi.store is not None and zi.store >= 0x10:
+                if zi.store == 255 or zi.store in getattr(lifter, "internal_para_vars", set()):
+                    sw_aliases.pop(zi.store, None)
+                    continue
                 lhs = zi.ops[0]
                 rhs = zi.ops[1]
                 if isinstance(lhs, tuple) and lhs[0] == "var" and lhs[1] == zi.store:
@@ -2435,6 +2445,9 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
 
             if op in ("inc", "dec") and zi.ops:
                 v_num = zi.ops[0][1] if isinstance(zi.ops[0], tuple) else zi.ops[0]
+                if isinstance(v_num, int) and (v_num == 255 or v_num in getattr(lifter, "internal_para_vars", set())):
+                    sw_aliases.pop(v_num, None)
+                    continue
                 if isinstance(v_num, int) and v_num >= 0x10:
                     vn = lifter.resolve_var_name(v_num) or f"global_{v_num}"
                     verb = "increase" if op == "inc" else "decrease"
@@ -2646,6 +2659,10 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
         return stmts, cond_expr, stack
 
     def _negate_simple(c: str) -> str:
+        if c == "the player consents":
+            return "the player does not consent"
+        if c == "the player does not consent":
+            return "the player consents"
         if c == "in darkness":
             return "not in darkness"
         if c == "not in darkness":

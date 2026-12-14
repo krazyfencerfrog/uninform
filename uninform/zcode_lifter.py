@@ -1762,6 +1762,44 @@ class ZCodeLifter:
             name in getattr(d, "can_be_conditions", []) for d in getattr(self.model, "doors", {}).values()
         )
 
+    def is_yes_or_no_fn(self, fn_packed: int) -> bool:
+        """Structurally identify Inform 6/7 YesOrNo() (aread/sread + dictionary yes/no checks)."""
+        cache = getattr(self, "_yes_or_no_cache", None)
+        if cache is None:
+            cache = {}
+            self._yes_or_no_cache = cache
+        if fn_packed in cache:
+            return cache[fn_packed]
+
+        from uninform.zcode_cfg import decode_z_inst
+
+        res = False
+        sub_addr = fn_packed * self.scale
+        high_mem = self.parser.high_mem
+        static_mem = getattr(self.parser, "static_mem", 0)
+        if high_mem <= sub_addr < len(self.data) - 4:
+            n_loc = self.data[sub_addr]
+            if n_loc <= 4:
+                pc = sub_addr + 1 + (2 * n_loc if getattr(self.parser, "version", 8) <= 4 else 0)
+                has_read = False
+                has_word_je = False
+                for _ in range(40):
+                    zi = decode_z_inst(self, pc)
+                    if not zi:
+                        break
+                    if zi.op in ("aread", "sread"):
+                        has_read = True
+                    elif zi.op == "je" and len(zi.ops) >= 3:
+                        int_consts = [o for o in zi.ops[1:] if isinstance(o, int) and o >= static_mem]
+                        if len(int_consts) >= 2:
+                            has_word_je = True
+                    if zi.op in ("rtrue", "rfalse", "ret", "ret_popped", "print_ret"):
+                        break
+                    pc = zi.next_pc
+                res = has_read and has_word_je
+        cache[fn_packed] = res
+        return res
+
     def discover_paragraph_veneers(self, extra_candidates: Optional[Set[int]] = None) -> None:
         """Structurally fingerprint DivideParagraphPoint, RunParagraphOn, and say__p/say__pc globals."""
         from uninform.zcode_cfg import decode_z_inst
