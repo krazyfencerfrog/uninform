@@ -603,6 +603,7 @@ _INTERNAL_SENTINELS = (
     "__BITOP__:",
     "__PARA_STATE__",
     "__SW_VAR__",
+    "__TAUTOLOGY__",
 )
 
 
@@ -2295,7 +2296,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         vinfo = getattr(lifter, "gv_var_info", {}).get(vn_g)
                         if vinfo and "truth state" in vinfo[0] and vs_g in ("0", "1"):
                             vs_g = "true" if vs_g == "1" else "false"
-                        if not _has_internal_sentinel(vs_g):
+                        if not _has_internal_sentinel(vs_g) and vs_g.strip() != vn_g.strip():
                             stmts.append(f"now {vn_g} is {vs_g}")
                 continue
 
@@ -2367,7 +2368,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         if vs_tmp and v_num not in active_loop_locals:
                             local_exprs[v_num] = vs_tmp
                     elif v_num >= 0x60 and v_num not in (0xc5, 0xfb, getattr(lifter, "debug_rules_var", -1)):
-                        if vs_tmp and not _has_internal_sentinel(vs_tmp):
+                        if vs_tmp and not _has_internal_sentinel(vs_tmp) and vs_tmp.strip() != f"global_{v_num}":
                             stmts.append(f"now global_{v_num} is {vs_tmp}")
                     elif vs_tmp and v_num >= 0x10 and v_num not in (
                         getattr(lifter, "action_var", -1),
@@ -2656,6 +2657,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                                 gv_i = getattr(lifter, "gv_var_info", {}).get(v1)
                                 cond_expr = f"{v1} is false" if (gv_i and "truth state" in gv_i[0]) else f"{v1} is 0"
 
+        if cond_expr and re.fullmatch(r"-?\d+\s+is\s+(?:not\s+)?-?\d+", cond_expr.strip()):
+            cond_expr = "__TAUTOLOGY__"
         return stmts, cond_expr, stack
 
     def _negate_simple(c: str) -> str:
@@ -2802,7 +2805,16 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                                 needs_hdr_bound = True
                             else:
                                 b_end = str(last_h.ops[1]) if isinstance(last_h.ops[1], int) else (_res_val(last_h.ops[1], []) or str(last_h.ops[1]))
-                                counted_hdr = f"repeat with {counted_v_nm} running from {counted_a_init} to {b_end}:"
+                                is_degen = (
+                                    _has_internal_sentinel(b_end)
+                                    or (
+                                        re.fullmatch(r"-?\d+", counted_a_init)
+                                        and re.fullmatch(r"-?\d+", b_end)
+                                        and int(b_end) < int(counted_a_init)
+                                    )
+                                )
+                                if not is_degen:
+                                    counted_hdr = f"repeat with {counted_v_nm} running from {counted_a_init} to {b_end}:"
                 elif (
                     last_h is not None
                     and last_h.op == "jz"
@@ -2847,10 +2859,20 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                 hdr_stmts, hdr_cond, _ = _lift_block_insts(hdr_blk, carry_stack)
                 carry_stack = []
                 if needs_hdr_bound:
-                    b_end = "0"
+                    b_end = ""
                     if hdr_cond and " is greater than " in hdr_cond:
                         b_end = hdr_cond.split(" is greater than ", 1)[1].strip()
-                    counted_hdr = f"repeat with {counted_v_nm} running from {counted_a_init} to {b_end}:"
+                    is_degen = (
+                        not b_end
+                        or _has_internal_sentinel(b_end)
+                        or (
+                            re.fullmatch(r"-?\d+", counted_a_init)
+                            and re.fullmatch(r"-?\d+", b_end)
+                            and int(b_end) < int(counted_a_init)
+                        )
+                    )
+                    if not is_degen:
+                        counted_hdr = f"repeat with {counted_v_nm} running from {counted_a_init} to {b_end}:"
 
                 body_lines = list(hdr_stmts)
                 if body_entry is not None:

@@ -200,6 +200,66 @@ class TestZCodeCFGStackAndLoops:
         assert "repeat with item_2 running through things:" in joined
         assert "if item_2 is " in joined
 
+    def test_save_restore_global_suppresses_self_assignment(self) -> None:
+        """Save/restore of a global via a local (local_2 = global_122; ...; global_122 = local_2) suppresses self-assignment."""
+        # store local_2, global_122: 2OP:13 (small_const=2, var=122) -> opcode 0x2d [0x2d, 2, 122]
+        # add global_33, 1 -> global_33: [0x54, 33, 1, 33]
+        # store global_122, local_2: 2OP:13 (small_const=122, var=2) -> opcode 0x2d [0x2d, 122, 2]
+        # rtrue: [0xb0]
+        code = bytes([
+            0x2D, 2, 122,
+            0x54, 33, 1, 33,
+            0x2D, 122, 2,
+            0xB0,
+        ])
+        lifter = _DummyZLifter(code, base_addr=0x2000)
+        lines = lift_routine_via_cfg(lifter, "To run test_save_restore:", 0x2000, 0x2000 + len(code))
+        joined = "\n".join(lines)
+        assert "now global_122 is global_122" not in joined
+        assert "increase global_33 by 1" in joined
+
+    def test_constant_tautology_condition_suppressed(self) -> None:
+        """Constant numeric literal conditions like '1 is 0' must not emit 'if 1 is 0:'."""
+        # store local_1, 1: 2OP:13 small, small -> [0x0d, 1, 1]
+        # je local_1, 0 -> branch true +6 (skip add): 2OP:1 var, small -> [0x41, 1, 0, 0xc6]
+        # add global_33, 1 -> global_33: [0x54, 33, 1, 33]
+        # rtrue: [0xb0]
+        code = bytes([
+            0x0D, 1, 1,
+            0x41, 1, 0, 0xC6,
+            0x54, 33, 1, 33,
+            0xB0,
+        ])
+        lifter = _DummyZLifter(code, base_addr=0x2000)
+        lines = lift_routine_via_cfg(lifter, "To run test_taut:", 0x2000, 0x2000 + len(code))
+        joined = "\n".join(lines)
+        assert "if 1 is 0:" not in joined
+        assert "if 1 is not 0:" not in joined
+        assert "__TAUTOLOGY__" not in joined
+        assert "increase global_33 by 1" in joined
+
+    def test_degenerate_counted_loop_1_to_0_suppressed(self) -> None:
+        """Counted loop whose upper bound collapses to 0 must not emit 'running from 1 to 0:'."""
+        # pc+0:  store local_2, 1          -> [0x0d, 2, 1] (3 bytes)
+        # pc+3:  jg local_2, 0 -> exit pc+16: 2OP:3 var, small -> [0x43, 2, 0, 0xcb] (4 bytes; target = pc+7 + 11 - 2 = pc+16)
+        # pc+7:  add global_33, 1 -> global_33: [0x54, 33, 1, 33] (4 bytes)
+        # pc+11: inc local_2               -> [0x95, 2] (2 bytes)
+        # pc+13: jump -11 (to pc+3)        -> [0x8c, 0xff, 0xf5] (3 bytes; target = pc+16 - 11 - 2 = pc+3)
+        # pc+16: rtrue                     -> [0xb0]
+        code = bytes([
+            0x0D, 2, 1,
+            0x43, 2, 0, 0xCB,
+            0x54, 33, 1, 33,
+            0x95, 2,
+            0x8C, 0xFF, 0xF5,
+            0xB0,
+        ])
+        lifter = _DummyZLifter(code, base_addr=0x2000)
+        lines = lift_routine_via_cfg(lifter, "To run test_degen_loop:", 0x2000, 0x2000 + len(code))
+        joined = "\n".join(lines)
+        assert "running from 1 to 0:" not in joined
+        assert "increase global_33 by 1" in joined
+
 
 class _DummyGlulxLifter:
     def __init__(self) -> None:
