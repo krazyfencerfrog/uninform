@@ -337,14 +337,15 @@ def extract_tables_from_zcode(story: GlulxStory) -> List[Table]:
         if "#" not in r_head and r_head.endswith(" rule"):
             addr_to_rule_name[r_a] = r_head
 
+    from uninform.zcode_lifter import step_zcode_instruction
+    z_ver = parser.version
+
     def _extract_prints_in_range(start_pc: int, end_pc: int) -> str:
-        from uninform.bytecode import ZCodeLifter
-        step_fn = ZCodeLifter(story).step_instruction
         c_pc = start_pc
         segs: List[str] = []
         while c_pc < min(end_pc, len(data) - 2):
             b0 = data[c_pc]
-            nxt = step_fn(c_pc)
+            nxt = step_zcode_instruction(data, z_ver, c_pc)
             if nxt <= c_pc:
                 break
             if b0 == 0x8d:

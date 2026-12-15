@@ -88,6 +88,125 @@ def get_zcode_op_name(b0: int, curr: int, data: bytes, version: int = 8) -> str:
 
 
 
+def step_zcode_instruction(data: bytes, version: int, pc: int) -> int:
+    """Advance pc by exactly one Z-machine instruction length without constructing a ZCodeLifter."""
+    n = len(data)
+    if pc >= n:
+        return pc + 1
+    b0 = data[pc]
+    curr = pc + 1
+
+    has_store = False
+    has_branch = False
+    has_text = False
+
+    if b0 == 0xbe:  # Extended opcode (V5+)
+        ext_op = data[curr]
+        curr += 1
+        types = data[curr]
+        curr += 1
+        for i in range(4):
+            t = (types >> (6 - 2 * i)) & 3
+            if t == 3:
+                break
+            elif t == 0:
+                curr += 2
+            else:
+                curr += 1
+        if ext_op in (0, 1, 2, 3, 4, 9, 10, 12, 19, 29):
+            has_store = True
+        elif ext_op in (6, 24, 27):
+            has_branch = True
+
+    elif (b0 & 0xc0) == 0xc0:  # 2OP VAR / VAR
+        is_var = bool(b0 & 0x20)
+        op = b0 & 0x1f
+        types_bytes = [data[curr]]
+        curr += 1
+        if is_var and op in (12, 26):
+            types_bytes.append(data[curr])
+            curr += 1
+        for tb in types_bytes:
+            for i in range(4):
+                t = (tb >> (6 - 2 * i)) & 3
+                if t == 3:
+                    break
+                elif t == 0:
+                    curr += 2
+                else:
+                    curr += 1
+        if not is_var:
+            if op in (1, 2, 3, 4, 5, 6, 7, 10):
+                has_branch = True
+            elif op in (8, 9) or (15 <= op <= 25):
+                has_store = True
+        else:
+            if op in (0, 7, 12, 22, 24):
+                has_store = True
+            elif op == 4 and version >= 5:
+                has_store = True
+            elif op == 23:
+                has_store = True
+                has_branch = True
+            elif op == 31:
+                has_branch = True
+
+    elif (b0 & 0xc0) == 0x80:
+        if (b0 & 0x30) == 0x30:  # 0OP
+            op = b0 & 0x0f
+            if op in (2, 3):
+                has_text = True
+            elif op in (13, 15):
+                has_branch = True
+            elif op in (5, 6):
+                if version <= 3:
+                    has_branch = True
+                elif version == 4:
+                    has_store = True
+            elif op == 9 and version >= 5:
+                has_store = True
+        else:  # 1OP
+            t = (b0 >> 4) & 3
+            if t == 0:
+                curr += 2
+            elif t in (1, 2):
+                curr += 1
+            op = b0 & 0x0f
+            if op == 0:
+                has_branch = True
+            elif op in (1, 2):
+                has_store = True
+                has_branch = True
+            elif op in (3, 4, 8, 14) or (op == 15 and version <= 4):
+                has_store = True
+
+    else:  # 2OP short
+        curr += 2
+        op = b0 & 0x1f
+        if op in (1, 2, 3, 4, 5, 6, 7, 10):
+            has_branch = True
+        elif op in (8, 9) or (15 <= op <= 25):
+            has_store = True
+
+    if has_store and curr < n:
+        curr += 1
+
+    if has_branch and curr < n:
+        br1 = data[curr]
+        curr += 1
+        if not (br1 & 0x40):
+            curr += 1
+
+    if has_text and curr < n:
+        while curr + 1 < n:
+            w = (data[curr] << 8) | data[curr + 1]
+            curr += 2
+            if w & 0x8000:
+                break
+
+    return curr
+
+
 class ZCodeLifter:
     """Disassembles Z-machine routines and reconstructs Inform 7 semantics."""
 
@@ -2737,121 +2856,9 @@ class ZCodeLifter:
 
     def step_instruction(self, pc: int) -> int:
         """Advance pc by exactly one Z-machine instruction length."""
-        data = self.data
-        if pc >= len(data):
-            return pc + 1
-        b0 = data[pc]
-        curr = pc + 1
-
-        has_store = False
-        has_branch = False
-        has_text = False
-
-        if b0 == 0xbe:  # Extended opcode (V5+)
-            ext_op = data[curr]
-            curr += 1
-            types = data[curr]
-            curr += 1
-            for i in range(4):
-                t = (types >> (6 - 2 * i)) & 3
-                if t == 3:
-                    break
-                elif t == 0:
-                    curr += 2
-                else:
-                    curr += 1
-            if ext_op in (0, 1, 2, 3, 4, 9, 10, 12, 19, 29):
-                has_store = True
-            elif ext_op in (6, 24, 27):
-                has_branch = True
-
-        elif (b0 & 0xc0) == 0xc0:  # 2OP VAR / VAR
-            is_var = bool(b0 & 0x20)
-            op = b0 & 0x1f
-            types_bytes = [data[curr]]
-            curr += 1
-            if is_var and op in (12, 26):
-                types_bytes.append(data[curr])
-                curr += 1
-            for tb in types_bytes:
-                for i in range(4):
-                    t = (tb >> (6 - 2 * i)) & 3
-                    if t == 3:
-                        break
-                    elif t == 0:
-                        curr += 2
-                    else:
-                        curr += 1
-            if not is_var:
-                if op in (1, 2, 3, 4, 5, 6, 7, 10):
-                    has_branch = True
-                elif op in (8, 9) or (15 <= op <= 25):
-                    has_store = True
-            else:
-                if op in (0, 7, 12, 22, 24):
-                    has_store = True
-                elif op in (4,) and self.parser.version >= 5:
-                    has_store = True
-                elif op in (23,):
-                    has_store = True
-                    has_branch = True
-                elif op in (31,):
-                    has_branch = True
-
-        elif (b0 & 0xc0) == 0x80:
-            if (b0 & 0x30) == 0x30:  # 0OP
-                op = b0 & 0x0f
-                if op in (2, 3):
-                    has_text = True
-                elif op in (13, 15):
-                    has_branch = True
-                elif op in (5, 6):
-                    if self.parser.version <= 3:
-                        has_branch = True
-                    elif self.parser.version == 4:
-                        has_store = True
-                elif op in (9,) and self.parser.version >= 5:
-                    has_store = True
-            else:  # 1OP
-                t = (b0 >> 4) & 3
-                if t == 0:
-                    curr += 2
-                elif t in (1, 2):
-                    curr += 1
-                op = b0 & 0x0f
-                if op == 0:
-                    has_branch = True
-                elif op in (1, 2):
-                    has_store = True
-                    has_branch = True
-                elif op in (3, 4, 8, 14) or (op == 15 and self.parser.version <= 4):
-                    has_store = True
-
-        else:  # 2OP short
-            curr += 2
-            op = b0 & 0x1f
-            if op in (1, 2, 3, 4, 5, 6, 7, 10):
-                has_branch = True
-            elif op in (8, 9) or (15 <= op <= 25):
-                has_store = True
-
-        if has_store and curr < len(data):
-            curr += 1
-
-        if has_branch and curr < len(data):
-            br1 = data[curr]
-            curr += 1
-            if not (br1 & 0x40):
-                curr += 1
-
-        if has_text and curr < len(data):
-            while curr + 1 < len(data):
-                w = (data[curr] << 8) | data[curr+1]
-                curr += 2
-                if w & 0x8000:
-                    break
-
-        return curr
+        parser = getattr(self, "parser", None)
+        version = parser.version if parser is not None else (self.data[0] if self.data else 8)
+        return step_zcode_instruction(self.data, version, pc)
 
     def extract_scene_triggers(self) -> Tuple[List[str], List[str]]:
         """

@@ -623,15 +623,43 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
         stride = num_dirs * 2
         total_bytes = num_rooms * stride
 
+        w_len = num_rooms * num_dirs
+        end_limit = min(parser.static_mem, len(data))
+        scan_limit = end_limit - total_bytes
         best_match: Optional[List[int]] = None
         best_nz = 0
-        for pos in range(0, min(parser.static_mem, len(data)) - total_bytes):
-            words = [struct.unpack(">H", data[pos+i*2:pos+(i+1)*2])[0] for i in range(num_rooms * num_dirs)]
-            if all(w == 0 or w in valid_dest_nums for w in words):
-                nz = sum(1 for w in words if w != 0)
-                if nz > best_nz:
-                    best_nz = nz
-                    best_match = words
+        best_pos = scan_limit
+        if scan_limit > 0 and w_len > 0:
+            for parity in (0, 1):
+                if parity >= scan_limit:
+                    continue
+                avail_words = (end_limit - parity) // 2
+                if avail_words < w_len:
+                    continue
+                all_words = struct.unpack_from(f">{avail_words}H", data, parity)
+                max_start_idx = (scan_limit - 1 - parity) // 2
+                run_valid = 0
+                nz_window = 0
+                for idx, w in enumerate(all_words):
+                    if w == 0 or w in valid_dest_nums:
+                        run_valid += 1
+                        if w != 0:
+                            nz_window += 1
+                        if run_valid > w_len:
+                            if all_words[idx - w_len] != 0:
+                                nz_window -= 1
+                            run_valid = w_len
+                        if run_valid == w_len:
+                            start_idx = idx - w_len + 1
+                            if start_idx <= max_start_idx:
+                                pos = parity + start_idx * 2
+                                if nz_window > best_nz or (nz_window == best_nz and best_nz > 0 and pos < best_pos):
+                                    best_nz = nz_window
+                                    best_pos = pos
+                                    best_match = list(all_words[start_idx : idx + 1])
+                    else:
+                        run_valid = 0
+                        nz_window = 0
 
         if best_match:
             map_storage = [[best_match[r*num_dirs + d] for d in range(num_dirs)] for r in range(num_rooms)]
@@ -839,44 +867,63 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
 
                     N, M = len(prn_align), len(cands)
                     NEG = -1e9
+                    _ACT_PREFIXES = (
+                        "before ", "instead", "after ", "check ",
+                        "carry out ", "report ", "when play begins", "every turn",
+                    )
+                    prn_is_act: List[bool] = []
+                    prn_anchor_oids: List[Tuple[int, ...]] = []
+                    for _entry in prn_align:
+                        hl = _entry[2].lower()
+                        prn_is_act.append(hl.startswith(_ACT_PREFIXES))
+                        prn_anchor_oids.append(tuple(oid for oname, oid in anchor_objs if oname in hl))
+                    cand_sc_act: List[float] = []
+                    cand_sc_nonact: List[float] = []
+                    cand_je_list: List[Set[int]] = []
+                    for has_dr, je_consts, sz in cand_feats:
+                        base_sc = -2.5 if (sz <= 8 and not has_dr) else 0.5
+                        cand_sc_act.append(base_sc + (1.0 if has_dr else -1.0))
+                        cand_sc_nonact.append(base_sc + (0.0 if has_dr else 1.5))
+                        cand_je_list.append(je_consts)
+
                     dp = [[NEG] * (M + 1) for _ in range(N + 1)]
                     back = [[0] * (M + 1) for _ in range(N + 1)]
                     dp[0][0] = 0.0
+                    half_neg = NEG / 2
 
                     for ii in range(N + 1):
+                        dp_row = dp[ii]
+                        dp_next = dp[ii + 1] if ii < N else None
+                        back_row = back[ii]
+                        back_next = back[ii + 1] if ii < N else None
+                        if ii < N:
+                            sc_by_j = cand_sc_act if prn_is_act[ii] else cand_sc_nonact
+                            matched_oids = prn_anchor_oids[ii]
+                        else:
+                            sc_by_j = ()
+                            matched_oids = ()
                         for jj in range(M + 1):
-                            cur_v = dp[ii][jj]
-                            if cur_v <= NEG / 2:
+                            cur_v = dp_row[jj]
+                            if cur_v <= half_neg:
                                 continue
-                            if ii < N and cur_v - 1.0 > dp[ii + 1][jj]:
-                                dp[ii + 1][jj] = cur_v - 1.0
-                                back[ii + 1][jj] = 1
-                            if jj < M and cur_v - 1.0 > dp[ii][jj + 1]:
-                                dp[ii][jj + 1] = cur_v - 1.0
-                                back[ii][jj + 1] = 2
-                            if ii < N and jj < M:
-                                hl = prn_align[ii][2].lower()
-                                has_dr, je_consts, sz = cand_feats[jj]
-                                sc = 0.5
-                                if sz <= 8 and not has_dr:
-                                    sc -= 3.0
-                                is_act_rule = hl.startswith((
-                                    "before ", "instead", "after ", "check ",
-                                    "carry out ", "report ", "when play begins", "every turn",
-                                ))
-                                if is_act_rule and has_dr:
-                                    sc += 1.0
-                                elif (not is_act_rule) and (not has_dr):
-                                    sc += 1.5
-                                elif is_act_rule and not has_dr:
-                                    sc -= 1.0
-                                for oname, oid in anchor_objs:
-                                    if oname in hl and oid in je_consts:
-                                        sc += 5.0
+                            skip_v = cur_v - 1.0
+                            if dp_next is not None and skip_v > dp_next[jj]:
+                                dp_next[jj] = skip_v
+                                back_next[jj] = 1
+                            if jj < M and skip_v > dp_row[jj + 1]:
+                                dp_row[jj + 1] = skip_v
+                                back_row[jj + 1] = 2
+                            if dp_next is not None and jj < M:
+                                sc = sc_by_j[jj]
+                                if matched_oids:
+                                    je_consts = cand_je_list[jj]
+                                    for oid in matched_oids:
+                                        if oid in je_consts:
+                                            sc += 5.0
                                 s_ij = cur_v + sc
-                                if s_ij > dp[ii + 1][jj + 1]:
-                                    dp[ii + 1][jj + 1] = s_ij
-                                    back[ii + 1][jj + 1] = 3
+                                if s_ij > dp_next[jj + 1]:
+                                    dp_next[jj + 1] = s_ij
+                                    back_next[jj + 1] = 3
 
                     aligned_pairs: List[Tuple[str, int]] = []
                     ii, jj = N, M
@@ -1390,19 +1437,18 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                 }
 
                 # Collect words of length >= 10 and two-word compounds from all_strings for general 9-char ZSCII dictionary expansion
-                known_long_words = {
-                    re.sub(r"[^a-z]", "", w.lower())
-                    for s in all_strings.values()
-                    for w in s.split()
-                    if len(re.sub(r"[^a-z]", "", w.lower())) >= 10
-                }
+                _non_alpha_re = re.compile(r"[^a-z]+")
+                known_long_words: Set[str] = set()
                 known_compounds: Dict[str, str] = {}
                 for s in all_strings.values():
-                    words_in_s = [re.sub(r"[^a-z]", "", w.lower()) for w in s.split()]
-                    for wi in range(len(words_in_s) - 1):
-                        w1, w2 = words_in_s[wi], words_in_s[wi + 1]
-                        if w1 and w2 and len(w1 + w2) == 9:
-                            known_compounds[w1 + w2] = f"{w1} {w2}" 
+                    words_in_s = [_non_alpha_re.sub("", w) for w in s.lower().split()]
+                    prev_w = ""
+                    for cur_w in words_in_s:
+                        if len(cur_w) >= 10:
+                            known_long_words.add(cur_w)
+                        if prev_w and cur_w and len(prev_w) + len(cur_w) == 9:
+                            known_compounds[prev_w + cur_w] = f"{prev_w} {cur_w}"
+                        prev_w = cur_w
 
                 MORPH_9CHAR_SUFFIXES = {
                     "successio": "succession",

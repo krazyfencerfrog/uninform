@@ -84,6 +84,7 @@ class StoryAnalyzer:
         self.story = story
         self.blorb = blorb
         self.objects_by_addr = story.objects_by_addr
+        self._zcode_lifter: Optional[ZCodeLifter] = None
 
     def analyze(self) -> WorldModel:
         """Run high-level semantic analysis to produce WorldModel."""
@@ -2390,7 +2391,7 @@ class StoryAnalyzer:
         # Extract SceneQuestions triggers and helper decision phrases in Z-code stories
         if is_zcode and self.story.raw_data and not _is_non_i7:
             try:
-                z_lifter = ZCodeLifter(self.story, model)
+                z_lifter = self._get_zcode_lifter(model)
                 _z_rule_blob = "\n".join(
                     (r.heading or "") + " " + (r.body_text or "") + " " + " ".join(r.multiline_body or []) + " " + " ".join(r.code_actions or [])
                     for r in model.rules
@@ -2738,7 +2739,7 @@ class StoryAnalyzer:
             if m_gv:
                 gv_base = struct.unpack(">H", m_gv.group(1))[0]
                 if 0 < gv_base + 30 <= len(raw_b):
-                    z_lifter_gv = ZCodeLifter(self.story, model)
+                    z_lifter_gv = self._get_zcode_lifter(model)
                     tbl_by_ram = {t.ram_address: t.name for t in model.tables if t.ram_address}
                     slot_map = {}
                     updated_vars = []
@@ -2762,7 +2763,7 @@ class StoryAnalyzer:
 
         # Recursively lift & declare ALL referenced phrase_<hex>, fn_<hex>, rule_<hex>, action_N, and global_N symbols
         if not _is_non_i7 and (getattr(self.story, "is_zcode", False) or getattr(self.story, "inform_version", "").startswith("Z-code")):
-            lifter = ZCodeLifter(self.story, model=model)
+            lifter = self._get_zcode_lifter(model)
             from uninform.zcode_cfg import lift_routine_via_cfg
             existing_headings = {r.heading for r in model.rules}
             ref_phrases: set[tuple[int, int]] = set()
@@ -3378,12 +3379,24 @@ class StoryAnalyzer:
                 return self.story.all_strings[p.words[0]]
         return ""
 
+    def _get_zcode_lifter(self, model: Optional[WorldModel] = None) -> ZCodeLifter:
+        """Return a cached ZCodeLifter for this story, updating its model reference."""
+        if self._zcode_lifter is None:
+            self._zcode_lifter = ZCodeLifter(self.story, model)
+        else:
+            self._zcode_lifter.model = model
+            if model is not None:
+                self._zcode_lifter.ram_to_table = {
+                    t.ram_address: t for t in getattr(model, "tables", []) if getattr(t, "ram_address", None)
+                }
+        return self._zcode_lifter
+
     def _extract_rules(self, model: Optional[WorldModel] = None) -> List[Rule]:
         rules: List[Rule] = []
         raw = self.story.raw_data
         is_glulx = hasattr(self.story, "raw_data") and self.story.raw_data and self.story.raw_data.startswith(b"Glul")
         is_zcode = self.story.inform_version.startswith("Z-code")
-        lifter = GlulxLifter(self.story, model) if is_glulx else (ZCodeLifter(self.story, model) if is_zcode else None)
+        lifter = GlulxLifter(self.story, model) if is_glulx else (self._get_zcode_lifter(model) if is_zcode else None)
 
         if lifter and getattr(lifter, "quip_to_name", None):
             for q in lifter.quip_to_name.values():
