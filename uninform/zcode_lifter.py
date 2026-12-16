@@ -1666,8 +1666,11 @@ class ZCodeLifter:
             # Dynamically discover standard library helpers: HolderOf and PrintInCaps
             self.print_in_caps_fn: Optional[int] = None
             for p_lib in range(aligned_start, len(self.data) - 36, self.scale):
-                if self.holder_of_fn is None and self.data[p_lib:p_lib+3] == b"\x01\xcf\x1f" and self.data[p_lib+5:p_lib+15] == b"\x04\x00\xa0\x00\x44\x9b\x06\xa0\x01\xd4" and self.data[p_lib+15:p_lib+19] == b"\x51\x01\x08\xff":
-                    self.holder_of_fn = p_lib // self.scale
+                if self.data[p_lib:p_lib+3] == b"\x01\xcf\x1f" and self.data[p_lib+5:p_lib+11] == b"\x04\x00\xa0\x00\x44\x9b" and self.data[p_lib+12:p_lib+19] == b"\xa0\x01\xd4\x51\x01\x08\xff":
+                    _hp = p_lib // self.scale
+                    if self.holder_of_fn is None:
+                        self.holder_of_fn = _hp
+                    self.holder_of_fns.add(_hp)
                 elif self.print_in_caps_fn is None and self.data[p_lib:p_lib+6] == b"\x05\xec\x00\xbf\x16\x3a" and self.data[p_lib+14:p_lib+24] == b"\x0d\x03\x02\x54\x04\x02\x00\x62\x03\x00":
                     self.print_in_caps_fn = p_lib // self.scale
 
@@ -5126,7 +5129,8 @@ class ZCodeLifter:
                                 act_verb = act_name.split(" it ")[0] if " it " in act_name else act_name
                                 emit_stmt(f"try {sil_prefix}{act_verb} {noun_str} {prep} {second_str}")
                             elif noun_str:
-                                emit_stmt(f"try {sil_prefix}{act_name} {noun_str}")
+                                _an_out = "listening to" if act_name == "listening" else act_name
+                                emit_stmt(f"try {sil_prefix}{_an_out} {noun_str}")
                             else:
                                 emit_stmt(f"try {sil_prefix}{act_name}")
                     curr = next_pc

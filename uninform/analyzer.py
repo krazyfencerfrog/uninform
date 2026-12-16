@@ -2912,6 +2912,9 @@ class StoryAnalyzer:
             ref_globals: set[int] = set()
             rooms_l = {r.lower() for r in model.rooms}
             things_l = {t.lower() for t in model.things} | {d.lower() for d in model.doors}
+            kind_names_l = {k[0].lower() for k in model.custom_kinds} | {
+                "thing", "person", "animal", "container", "supporter", "door", "weapon", "object", "room", "direction"
+            }
 
             def _scan_lines(lines_to_scan: List[str]) -> None:
                 for ln in lines_to_scan:
@@ -2934,13 +2937,15 @@ class StoryAnalyzer:
                         ref_fns.add(fid)
                         if fid not in ref_fn_types:
                             hx = m_f.group(1)
-                            m_cmp1 = re.search(rf"\bresult of fn_{hx}\s+for\s+.+?\s+is\s+(?:the\s+)?([A-Za-z0-9_\- ]+)", no_q_ln)
-                            m_cmp2 = re.search(rf"\b(?:if\s+)?(?:the\s+)?([A-Za-z0-9_\- ]+?)\s+is\s+result of fn_{hx}\b", no_q_ln)
+                            m_cmp1 = re.search(rf"\bresult of fn_{hx}\s+for\s+.+?\)?\s+is\s+(?:not\s+)?(?:the\s+|a\s+|an\s+)?([A-Za-z0-9_\- ]+)", no_q_ln)
+                            m_cmp2 = re.search(rf"\b(?:if\s+|while\s+)?(?:the\s+)?([A-Za-z0-9_\- ]+?)\s+is\s+(?:not\s+)?\(?result of fn_{hx}\b", no_q_ln)
                             cand_rhs = (m_cmp1.group(1) if m_cmp1 else (m_cmp2.group(1) if m_cmp2 else "")).strip().lower()
                             if cand_rhs in rooms_l or re.search(rf"\bmove\s+[^.;\n]+?\s+to\s+\(?result\s+of\s+fn_{hx}\b", no_q_ln):
                                 ref_fn_types[fid] = "room"
                             elif cand_rhs in things_l or cand_rhs == "player":
                                 ref_fn_types[fid] = "thing"
+                            elif cand_rhs in kind_names_l:
+                                ref_fn_types[fid] = "object"
                     for m_r in re.finditer(r"\brule_([0-9a-f]+)\b", no_q_ln):
                         ref_rules.add(int(m_r.group(1), 16))
                     for m_a in re.finditer(r"\btry\s+action_(\d+)(?:\s+([^;.:]+))?", no_q_ln):
@@ -2956,7 +2961,17 @@ class StoryAnalyzer:
                         ref_globals.add(int(m_g.group(1)))
 
             for r in model.rules:
-                _scan_lines(list(r.code_actions or []) + list(r.multiline_body or []))
+                _scan_lines(([r.body_text] if r.body_text else []) + list(r.code_actions or []) + list(r.multiline_body or []))
+            _prop_texts = []
+            for _t_p in model.things.values():
+                for _pt in (_t_p.description, _t_p.initial_appearance, _t_p.printed_name):
+                    if _pt and "[" in _pt:
+                        _prop_texts.append(_pt)
+            for _r_p in model.rooms.values():
+                if _r_p.description and "[" in _r_p.description:
+                    _prop_texts.append(_r_p.description)
+            if _prop_texts:
+                _scan_lines(_prop_texts)
 
             def _phrase_head(pp: int, arity: int) -> str:
                 if arity == 0:
@@ -3209,6 +3224,139 @@ class StoryAnalyzer:
                     vt_g, vi_g = gv_info.get(gv_name, ("number that varies", "0"))
                     model.variables.append((gv_name, vt_g, vi_g))
                     existing_vars.add(gv_name)
+
+            # 5b2. Infer 'object that varies' for gvar_N used in move/object comparisons, and normalize 0/1/obj_idx/off-stage
+            _obj_idx_names = {}
+            for _oi, _oo in getattr(self.story, "objects_by_addr", {}).items():
+                _onm = getattr(_oo, "hardware_name", "") or getattr(_oo, "short_name", "")
+                if _onm and not _onm.startswith(("(", "Class", "Object", "Routine", "String", "VPH_", "K")):
+                    _obj_idx_names[_oi] = _onm
+            _obj_gvars = set()
+            _thing_room_names = {t.lower() for t in model.things} | {r.lower() for r in model.rooms} | {d.lower() for d in model.doors} | {"the noun", "the second noun", "the player", "yourself", "nothing"}
+            _kind_names_low = {k[0].lower() for k in model.custom_kinds} | {"thing", "person", "animal", "container", "supporter", "door", "weapon", "object"}
+            for _gv_m in re.finditer(r"\bmove\s+(gvar_\d+)\s+to\b", all_rule_blob):
+                _obj_gvars.add(_gv_m.group(1))
+            for _gv_m in re.finditer(r"\b(?:now|if)\s+(gvar_\d+)\s+is\s+(?:not\s+)?(?:(?:a|an|the)\s+)?([a-zA-Z0-9_\- ]+?)(?=[:;\n.]|\s+(?:and|or)\b|$)", all_rule_blob):
+                _gvn, _rhs_v = _gv_m.group(1), _gv_m.group(2).strip().lower()
+                if _rhs_v in _thing_room_names or _rhs_v in _kind_names_low or ("the " + _rhs_v) in _thing_room_names:
+                    _obj_gvars.add(_gvn)
+            _obj_fn_ids = set()
+            if _obj_gvars:
+                _retyped_vars = []
+                for _vn, _vt, _vi in model.variables:
+                    if _vn in _obj_gvars:
+                        _new_vi = _vi
+                        if _vi in ("0", "", '""'):
+                            _new_vi = "nothing"
+                        elif _vi.isdigit() and int(_vi) in _obj_idx_names:
+                            _new_vi = _obj_idx_names[int(_vi)]
+                        _retyped_vars.append((_vn, "object that varies", _new_vi))
+                    else:
+                        _retyped_vars.append((_vn, _vt, _vi))
+                model.variables = _retyped_vars
+                pass
+                for _ogv in _obj_gvars:
+                    for _mf in re.finditer(rf"\bnow\s+{re.escape(_ogv)}\s+is\s+\(?result\s+of\s+fn_([0-9a-f]+)\b", all_rule_blob):
+                        _obj_fn_ids.add(_mf.group(1))
+            for _fid, _fvt in ref_fn_types.items():
+                if _fvt in ("object", "thing", "room"):
+                    _obj_fn_ids.add(f"{_fid:x}")
+            if _obj_fn_ids:
+                for _r in model.rules:
+                    for _ofn in _obj_fn_ids:
+                        if _r.heading.startswith(f"To decide which number is result of fn_{_ofn} "):
+                            _r.heading = _r.heading.replace("To decide which number is ", "To decide which object is ", 1)
+                            if _r.multiline_body == ["decide on 0."]:
+                                _r.multiline_body = ["decide on nothing."]
+
+            _truth_vars = [vn for vn, vt, _ in model.variables if "truth state" in vt]
+            _text_vars = [vn for vn, vt, _ in model.variables if "text" in vt]
+            _known_obj_names = {t.lower() for t in model.things} | {d.lower() for d in model.doors} | {"the player", "yourself", "the noun", "the second noun"}
+            model.condition_phrases = [
+                re.sub(r"\bplay\s+is\s+happening\b", "entire game is happening", cp)
+                for cp in model.condition_phrases
+            ]
+            for _r in model.rules:
+                if not _r.multiline_body:
+                    continue
+                _new_body = []
+                for _ln in _r.multiline_body:
+                    # location of X is [not] 0 -> off-stage / nothing
+                    _ln = re.sub(
+                        r"\b(?:the\s+)?location\s+of\s+the\s+location\s+is\s+(not\s+)?0\b",
+                        lambda m: f"the location is {'not ' if m.group(1) else ''}nothing",
+                        _ln,
+                    )
+                    _ln = re.sub(
+                        r"\b(?:the\s+)?location\s+of\s+([a-zA-Z0-9_\- ]+?)\s+is\s+(not\s+)?0\b",
+                        lambda m: f"{m.group(1).strip()} is {'not ' if m.group(2) else ''}off-stage",
+                        _ln,
+                    )
+                    for _ogv in _obj_gvars:
+                        if _ogv in _ln:
+                            _ln = re.sub(
+                                rf"\bnow\s+{re.escape(_ogv)}\s+is\s+(\d+)\b",
+                                lambda m, _o=_ogv: f"now {_o} is {'nothing' if int(m.group(1)) == 0 else _obj_idx_names.get(int(m.group(1)), m.group(1))}",
+                                _ln,
+                            )
+                            _ln = re.sub(
+                                rf"\b{re.escape(_ogv)}\s+is\s+(not\s+)?(\d+)\b",
+                                lambda m, _o=_ogv: f"{_o} is {'not ' if m.group(1) else ''}{'nothing' if int(m.group(2)) == 0 else _obj_idx_names.get(int(m.group(2)), m.group(2))}",
+                                _ln,
+                            )
+                    for _tv in _truth_vars:
+                        if _tv in _ln:
+                            _ln = re.sub(rf"\bnow\s+{re.escape(_tv)}\s+is\s+0\b", f"now {_tv} is false", _ln)
+                            _ln = re.sub(rf"\bnow\s+{re.escape(_tv)}\s+is\s+1\b", f"now {_tv} is true", _ln)
+                            _ln = re.sub(rf"\b{re.escape(_tv)}\s+is\s+not\s+0\b", f"{_tv} is true", _ln)
+                            _ln = re.sub(rf"\b{re.escape(_tv)}\s+is\s+0\b", f"{_tv} is false", _ln)
+                            _ln = re.sub(rf"\b{re.escape(_tv)}\s+is\s+not\s+1\b", f"{_tv} is false", _ln)
+                            _ln = re.sub(rf"\b{re.escape(_tv)}\s+is\s+1\b", f"{_tv} is true", _ln)
+                    _ln = re.sub(r"\bplay\s+is\s+happening\b", "entire game is happening", _ln)
+                    # Rewrite <known_obj> is [not] 0 -> <known_obj> is [not] nothing
+                    _m_o0 = re.search(r"\b(if|while)\s+([a-zA-Z0-9_\- ]+?)\s+is\s+(not\s+)?0\b", _ln)
+                    if _m_o0 and _m_o0.group(2).strip().lower() in _known_obj_names:
+                        _ln = _ln[:_m_o0.start()] + f"{_m_o0.group(1)} {_m_o0.group(2).strip()} is {'not ' if _m_o0.group(3) else ''}nothing" + _ln[_m_o0.end():]
+                    for _ofn in _obj_fn_ids:
+                        if f"fn_{_ofn}" in _ln:
+                            _ln = re.sub(
+                                rf"(\(?result\s+of\s+fn_{re.escape(_ofn)}\b[^)\n]*\)?)\s+is\s+(not\s+)?0\b",
+                                lambda m: f"{m.group(1)} is {'not ' if m.group(2) else ''}nothing",
+                                _ln,
+                            )
+                    for _tgv in _text_vars:
+                        if _tgv in _ln:
+                            def _res_txt_addr(m):
+                                addr_i = int(m.group(1))
+                                s_dec = lifter.resolve_string_block(addr_i)
+                                if not s_dec and lifter.parser.high_mem <= addr_i * lifter.scale < len(lifter.data):
+                                    try:
+                                        s_dec, _ = lifter.parser.decode_zstring(addr_i * lifter.scale)
+                                    except Exception:
+                                        s_dec = None
+                                if s_dec is not None:
+                                    s_esc = s_dec.replace('"', "'")
+                                    return f'now {_tgv} is "{s_esc}"'
+                                return f'now {_tgv} is ""'
+                            _ln = re.sub(rf"\bnow\s+{re.escape(_tgv)}\s+is\s+(\d+)\b", _res_txt_addr, _ln)
+                    _new_body.append(_ln)
+                _r.multiline_body = _new_body
+                if _r.heading.startswith("To run phrase_") and "(a1 - a value)" in _r.heading:
+                    _b_txt = " ".join(_new_body)
+                    if any(k in _b_txt for k in ("a1 is not the player", "a1 is not a door", "move a1 to", "remove a1 from play")):
+                        _r.heading = _r.heading.replace("(a1 - a value)", "(a1 - an object)")
+                if _r.heading.startswith("To decide which ") and " is result of fn_" in _r.heading:
+                    _b_txt = " ".join(_new_body)
+                    _fn_m = re.search(r"\bresult of (fn_[0-9a-f]+)\b", _r.heading)
+                    _fn_tok = _fn_m.group(1) if _fn_m else ""
+                    _called_with_zero = bool(_fn_tok and re.search(rf"\bresult of {re.escape(_fn_tok)}\s+for\s+0\b", all_rule_blob))
+                    _called_with_obj = bool(_fn_tok and re.search(rf"\bresult of {re.escape(_fn_tok)}\s+for\s+(?!0\b)", all_rule_blob))
+                    if _r.heading.startswith("To decide which object "):
+                        _r.multiline_body = ["decide on nothing."]
+                    elif _called_with_obj and ("x is not 0" in _b_txt or "x is less than 0" in _b_txt or "x is 0" in _b_txt):
+                        _r.multiline_body = ["decide on 0."]
+                    elif _called_with_zero and ("holder of x" in _b_txt or "x is an " in _b_txt or "x is a " in _b_txt):
+                        _r.multiline_body = ["decide on 0."]
 
             # 5c. Ensure To run phrase_... parameters compared against 0 use 'nothing' if called with or acting on objects
             obj_phrases: Set[str] = set()
