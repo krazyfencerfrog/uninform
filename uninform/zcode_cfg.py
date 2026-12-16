@@ -2123,6 +2123,11 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     o1 = _res_val(c_args[0], stack)
                     if o1:
                         _store_val(store_t, f"__COMP_PARENT__:{o1}")
+                elif fn in getattr(lifter, "in_region_fns", ()) and len(c_args) >= 2:
+                    o1 = _res_val(c_args[0], stack)
+                    o2 = _res_val(c_args[1], stack)
+                    if o1 and o2:
+                        _store_val(store_t, f"__BOOL__:{o1} is in {o2}")
                 elif fn in getattr(lifter, "location_of_fns", ()):
                     o1 = _res_val(c_args[0], stack)
                     if o1:

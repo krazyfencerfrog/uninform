@@ -1187,6 +1187,7 @@ class ZCodeLifter:
         self.holder_of_fn: Optional[int] = None
         self.holder_of_fns: Set[int] = set()
         self.location_of_fns: Set[int] = set()
+        self.in_region_fns: Set[int] = set()
         self.write_marked_list_fn: Optional[int] = None
         self.read_gprop_fn: Optional[int] = None
         self.read_gprop3_fn: Optional[int] = None
@@ -1290,11 +1291,26 @@ class ZCodeLifter:
                         if self.holder_of_fn is None:
                             self.holder_of_fn = r_pack
                         self.holder_of_fns.add(r_pack)
-                if r_pack not in self.holder_of_fns and r_pack not in self.remove_from_play_fns and body_b.count(oc_bytes) >= 2 and (
-                    b"\xa3\x01" in body_b
-                    or b"\x11\x01\x10" in body_b
-                    or b"\x51\x01\x10" in body_b
-                    or (body_b[:3] == b"\xe0\x27" + oc_bytes[:1] and body_b.count(oc_bytes) >= 4)
+                if (
+                    self.data[ra] >= 2
+                    and body_b[:6] == b"\xa0\x01\xc0\xa0\x02\xc0"
+                    and b"\x51\x01\x10\xff" in body_b
+                    and b"\x61\x03\x02\xc1" in body_b
+                    and b"\xa3\x03\x03" in body_b
+                ):
+                    self.in_region_fns.add(r_pack)
+                elif (
+                    self.data[ra] == 1
+                    and r_pack not in self.holder_of_fns
+                    and r_pack not in self.remove_from_play_fns
+                    and r_pack not in self.in_region_fns
+                    and body_b.count(oc_bytes) >= 2
+                    and (
+                        b"\xa3\x01" in body_b
+                        or b"\x11\x01\x10" in body_b
+                        or b"\x51\x01\x10" in body_b
+                        or (body_b[:3] == b"\xe0\x27" + oc_bytes[:1] and body_b.count(oc_bytes) >= 4)
+                    )
                 ):
                     self.location_of_fns.add(r_pack)
         # Scan 1-argument predicate routines in high memory for visible / linked / unlinked / damning / other / concealing
@@ -3044,7 +3060,9 @@ class ZCodeLifter:
             seg_start = r_addr + 1
             for rt_pc in rtrue_locs:
                 conds, prts = _decode_conjunction(seg_start, rt_pc)
-                c_str = " and ".join(conds) if conds else "play is happening"
+                if not conds and not prts:
+                    continue
+                c_str = " and ".join(conds) if conds else "entire game is happening"
                 if prts:
                     lines.append(f"\tif {c_str}:")
                     for pr in prts:

@@ -423,26 +423,35 @@ class Inform7CodeGenerator:
         kind_owned_eop = {p.lower() for ps in getattr(self.model, "kind_either_or_properties", {}).values() for p in ps} | {
             o.lower() for opps in kind_opps.values() for o in opps.values()
         }
+        _rooms_low = {rk.lower() for rk in self.model.rooms}
+        _all_bodies_low = "\n".join(
+            "\n".join(r.multiline_body or []) for r in self.model.rules
+        ).lower()
         handled_eop: Set[str] = set()
         for prop in self.model.either_or_properties:
             pl = prop.lower()
             if pl.startswith("not ") or pl in handled_eop or pl in kind_owned_eop:
                 continue
+            _used_on_room = any(
+                re.search(rf"\b(?:if|now)\s+(?:the\s+)?{re.escape(rm)}\s+is\s+(?:not\s+)?{re.escape(pl)}\b", _all_bodies_low)
+                for rm in _rooms_low
+            )
+            _eop_owner = "An object" if _used_on_room else "A thing"
             if pl == "examined":
-                self.lines.append("A thing can be examined or unexamined.")
+                self.lines.append(f"{_eop_owner} can be examined or unexamined.")
             elif pl == "solved":
-                self.lines.append("A thing can be solved or unsolved.")
+                self.lines.append(f"{_eop_owner} can be solved or unsolved.")
             elif pl == "active":
                 self.lines.append("A thing can be active.")
                 self.lines.append("A room can be active or inactive.")
             elif pl in antonym_pairs and antonym_pairs[pl] in eop_set:
                 opp = antonym_pairs[pl]
-                self.lines.append(f"A thing can be {prop} or {opp}.")
+                self.lines.append(f"{_eop_owner} can be {prop} or {opp}.")
                 handled_eop.add(opp)
             elif any(pos in eop_set and neg == pl for pos, neg in antonym_pairs.items()):
                 continue
             else:
-                self.lines.append(f"A thing can be {prop}.")
+                self.lines.append(f"{_eop_owner} can be {prop}.")
             handled_eop.add(pl)
             has_decls = True
 
