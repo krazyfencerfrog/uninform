@@ -1096,38 +1096,7 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                     for idx, name in action_idx_to_name.items():
                         action_id_to_name[idx] = name
 
-                # Map standard action IDs empirically from canonical verb entries in verb_map
-                STD_VERB_TO_ACTION = {
-                    "yes": (0, "saying yes"),
-                    "no": (0, "saying no"),
-                    "sorry": (0, "saying sorry"),
-                    "wave": (0, "waving hands"),
-                    "attack": (1, "attacking"),
-                    "sing": (0, "singing"),
-                    "swear": (0, "swearing obscenely"),
-                    "bother": (0, "swearing mildly"),
-                }
-                for vn_s, ws_s in verb_map.items():
-                    for canon_v, (exp_toks, std_act_name) in STD_VERB_TO_ACTION.items():
-                        if canon_v in ws_s:
-                            vp_s = struct.unpack(">H", data[parser.static_mem + vn_s * 2 : parser.static_mem + vn_s * 2 + 2])[0]
-                            if 0 < vp_s < len(data):
-                                nl_s = data[vp_s]
-                                p_s = vp_s + 1
-                                for _ in range(nl_s):
-                                    if p_s + 2 > len(data):
-                                        break
-                                    aw_s = struct.unpack(">H", data[p_s:p_s+2])[0]
-                                    anum_s = aw_s & 0x03FF
-                                    p_s += 2
-                                    t_cnt = 0
-                                    while p_s < len(data) and data[p_s] != 15:
-                                        t_cnt += 1
-                                        p_s += 3
-                                    p_s += 1
-                                    if t_cnt == exp_toks:
-                                        action_id_to_name[anum_s] = std_act_name
-                                        break
+
 
                 # Scan for compiler mistake dispatch routine
                 mistake_texts: List[str] = []
@@ -1173,9 +1142,13 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                     "pull": (1, "pulling"), "turn": (1, "turning"), "eat": (1, "eating"),
                     "wear": (1, "wearing"), "look": (0, "looking"), "wait": (0, "waiting"),
                     "jump": (0, "jumping"), "listen": (0, "listening to"), "smell": (0, "smelling"),
-                    "touch": (1, "touching"), "kiss": (1, "kissing"),
-                    "ask": (3, "asking it about"), "tell": (3, "telling it about"),
-                    "answer": (3, "answering it that"), "give": (3, "giving it to"),
+                    "touch": (1, "touching"), "kiss": (1, "kissing"), "search": (1, "searching"),
+                    "attack": (1, "attacking"), "yes": (0, "saying yes"), "no": (0, "saying no"),
+                    "sorry": (0, "saying sorry"), "wave": (0, "waving hands"), "sing": (0, "singing"),
+                    "swear": (0, "swearing obscenely"), "bother": (0, "swearing mildly"),
+                    "ask": ((3, 4), "asking it about"), "tell": ((3, 4), "telling it about"),
+                    "answer": ((3, 4), "answering it that"), "give": ((3, 4), "giving it to"),
+                    "insert": ((3, 4), "inserting it into"), "consult": ((3, 4), "consulting it about"),
                 }
                 for vn_s2, ws_s2 in verb_map.items():
                     for canon_v2, (exp_toks2, std_act_name2) in EXTRA_STD_VERB_TO_ACTION.items():
@@ -1198,7 +1171,9 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                                         t_cnt2 += 1
                                         p_s2 += 3
                                     p_s2 += 1
-                                    if t_cnt2 == exp_toks2 and (exp_toks2 == 0 or first_tt2 != 2) and anum_s2 not in std_action_id_to_name:
+                                    cnt_ok = (t_cnt2 in exp_toks2) if isinstance(exp_toks2, tuple) else (t_cnt2 == exp_toks2)
+                                    nonzero_cnt = (0 not in exp_toks2) if isinstance(exp_toks2, tuple) else (exp_toks2 != 0)
+                                    if cnt_ok and (not nonzero_cnt or first_tt2 != 2) and anum_s2 not in std_action_id_to_name:
                                         std_action_id_to_name[anum_s2] = std_act_name2
                                         break
                 mistake_idx = 0
@@ -1378,20 +1353,21 @@ def parse_zcode_to_story(data: bytes) -> GlulxStory:
                             if not is_custom_act and not non_std_words and not has_slash_gpr_z and cond_room is None:
                                 continue
                             act_name = action_id_to_name.get(action_num) or std_action_id_to_name.get(action_num)
-                            if not act_name:
+                            match_words = [w for w in words if len(w) >= 3]
+                            if not act_name and match_words:
                                 for act in action_names:
                                     parts = act.split("_", 1)
                                     if len(parts) > 1:
                                         clean_act = parts[1].replace("_", " ").lower()
-                                        if clean_act.startswith(words[0][:4]) or words[0].startswith(clean_act[:4]):
+                                        if any(clean_act.startswith(mw[:4]) or mw.startswith(clean_act[:4]) for mw in match_words):
                                             act_name = clean_act
                                             break
-                            if not act_name:
+                            if not act_name and match_words:
                                 for _, h in rule_strings:
                                     m = re.match(r"(?:Instead of|Before|After|Check|Carry out|Report)\s+([a-zA-Z0-9_\-]+)", h)
                                     if m:
                                         act_w = m.group(1).lower()
-                                        if act_w not in STANDARD_ACTIONS and (act_w.startswith(words[0][:4]) or words[0].startswith(act_w[:4])):
+                                        if act_w not in STANDARD_ACTIONS and any(act_w.startswith(mw[:4]) or mw.startswith(act_w[:4]) for mw in match_words):
                                             act_name = act_w
                                             break
                             if act_name:

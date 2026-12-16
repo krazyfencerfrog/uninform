@@ -1695,6 +1695,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         prep = lifter._get_action_preposition(act_n)
                         stmts.append(f"try {sil_p}{act_pfx}{act_n} {n_op} {prep} {s_op}")
                     elif n_op:
+                        if act_n == "listening":
+                            act_n = "listening to"
                         stmts.append(f"try {sil_p}{act_pfx}{act_n} {n_op}")
                     else:
                         stmts.append(f"try {sil_p}{act_pfx}{act_n}")

@@ -509,7 +509,7 @@ class StoryAnalyzer:
                 continue
             if not re.match(r"^(?:Instead of|Before|After|Check|Carry out|Report)\b", s, re.IGNORECASE):
                 continue
-            s_tail = re.sub(r"^(?:Instead of|Before|After|Check|Carry out|Report)\s+(?:trying\s+)?", "", s, flags=re.IGNORECASE).strip()
+            s_tail = re.sub(r"^(?:Instead of|(?:Before|After|Check|Carry out|Report)(?:\s+of)?)\s+(?:trying\s+)?", "", s, flags=re.IGNORECASE).strip()
             if s_tail.lower().startswith(("reading a command", "doing something", "doing anything")):
                 continue
             matched_multi = None
@@ -554,8 +554,67 @@ class StoryAnalyzer:
             "noun", "second noun", "item", "actor", "player", "yourself", "location", "name",
             "topic", "text", "number", "truth state", "time", "action", "storage", "variable", "condition", "phrase"
         }
+        # Recover Inform 7 source names for release-mode objects whose printed name differs
+        # from their source identifier (e.g. 'cracked' vs 'cracked eggshell', 'bird' vs 'fetus',
+        # 'tall stalk' vs 'fake stalk') by matching 'the <phrase>' in rule headings against
+        # dict_words and confirming the object's index/address in the rule's bytecode.
+        recovered_source_names: Dict[int, str] = {}
+        known_short_names = {
+            _clean_entity_name(t.short_name, t.obj_index).lower()
+            for t in raw_things
+            if getattr(t, "short_name", "")
+        }
+        known_kind_names = {k.lower() for k, _ in model.custom_kinds} | {r.lower() for r in model.rooms} | {rg.lower() for rg in model.regions} | BUILTIN_NAMES
+        raw_story_bytes = getattr(self.story, "raw_data", b"")
+        is_z_vm = getattr(self.story, "is_zcode", False) or (
+            bool(raw_story_bytes) and not raw_story_bytes.startswith(b"Glul")
+        )
+        rule_phrases: Dict[str, List[Tuple[str, int]]] = {}
+        for r_head, r_addr in (getattr(self.story, "rule_routines", {}).items() if is_z_vm else ()):
+            for m_ph in re.finditer(
+                r"\bthe\s+([a-z][a-z\-]*(?:\s+[a-z][a-z\-]*){0,3}?)(?=\s+(?:while|when|for|with|in|into|on|upon|to|from|at|is|are|does|carries|contains|and|or)\b|$)",
+                r_head.lower(),
+            ):
+                ph = m_ph.group(1).strip()
+                if ph and ph not in known_short_names and ph not in known_kind_names and ph not in ("player", "location", "noun", "second noun", "first time"):
+                    rule_phrases.setdefault(ph, []).append((r_head, r_addr))
+        for ph, hits in sorted(rule_phrases.items(), key=lambda kv: -len(kv[0].split())):
+            ph_words = ph.split()
+            cands = []
+            for t_cand in raw_things:
+                dw_low = [dw.lower() for dw in getattr(t_cand, "dict_words", [])]
+                if not dw_low or not all(w in dw_low for w in ph_words):
+                    continue
+                cur_words = set(_clean_entity_name(t_cand.short_name, t_cand.obj_index).lower().split())
+                if all(w in cur_words for w in ph_words):
+                    continue
+                cands.append(t_cand)
+            if len(cands) == 1:
+                t_cand = cands[0]
+                confirmed = False
+                if raw_story_bytes:
+                    for _, r_addr in hits:
+                        if 0 < r_addr < len(raw_story_bytes):
+                            r_slice = raw_story_bytes[r_addr : min(r_addr + 240, len(raw_story_bytes))]
+                            if is_z_vm:
+                                needle1 = bytes([t_cand.obj_index]) if t_cand.obj_index < 256 else b""
+                                needle2 = struct.pack(">H", t_cand.obj_index)
+                                if (needle1 and needle1 in r_slice) or (needle2 in r_slice):
+                                    confirmed = True
+                                    break
+                            else:
+                                needle4 = struct.pack(">I", t_cand.addr)
+                                if needle4 in r_slice:
+                                    confirmed = True
+                                    break
+                else:
+                    confirmed = True
+                if confirmed and t_cand.obj_index not in recovered_source_names:
+                    recovered_source_names[t_cand.obj_index] = ph
+
         things_dict: Dict[int, Thing] = {}
         thing_rename_map: Dict[str, str] = {}
+        alias_rename_map: Dict[str, str] = {}
         seen_nouns = set()
 
         for t_obj in raw_things:
@@ -570,7 +629,12 @@ class StoryAnalyzer:
                         if not best_rn or len(words) > len(best_rn.split()):
                             best_rn = rn
 
-            if not printed_name and best_rn and best_rn.lower() != t_name.lower():
+            if t_obj.obj_index in recovered_source_names:
+                rec_name = recovered_source_names[t_obj.obj_index]
+                if not printed_name and orig_t_name.lower() != rec_name.lower():
+                    printed_name = orig_t_name
+                t_name = rec_name
+            elif not printed_name and best_rn and best_rn.lower() != t_name.lower():
                 printed_name = t_name
                 t_name = best_rn
 
@@ -594,6 +658,18 @@ class StoryAnalyzer:
 
             if clean_name.lower() in BUILTIN_NAMES:
                 clean_name = f"{clean_name}-item"
+                needs_alias = True
+
+            _STD_ADJECTIVES = {
+                "visible", "invisible", "open", "closed", "locked", "unlocked",
+                "lit", "unlit", "empty", "full", "fixed", "scenery", "edible",
+                "wearable", "worn", "carried", "held", "touchable", "untouchable",
+                "hidden", "described", "undescribed", "transparent", "opaque",
+            }
+            _all_kind_words = {k.lower() for k, _ in self.story.custom_kinds} | BUILTIN_NAMES
+            _cn_words = clean_name.lower().split()
+            if len(_cn_words) >= 2 and _cn_words[0] in _STD_ADJECTIVES and _cn_words[-1] in _all_kind_words:
+                clean_name = clean_name.strip().replace(" ", "-")
                 needs_alias = True
 
             clean_low = clean_name.lower()
@@ -629,6 +705,8 @@ class StoryAnalyzer:
             if needs_alias:
                 thing_rename_map[orig_t_name] = clean_name
                 thing_rename_map[t_name] = clean_name
+                if t_name.lower() != clean_name.lower() and " " in t_name:
+                    alias_rename_map[t_name] = clean_name
                 if not printed_name:
                     printed_name = orig_t_name
                 alias_pats = [re.sub(r",\s*", " ", orig_t_name.lower()).strip()]
@@ -638,6 +716,9 @@ class StoryAnalyzer:
                         alias_pats.append(_tok_w)
                 model.understand_directives.append(UnderstandDirective(patterns=alias_pats, target=clean_name))
                 t_name = clean_name
+
+            if t_obj.obj_index in recovered_source_names or (needs_alias and orig_t_name.lower() != t_name.lower()):
+                t_obj.hardware_name = t_name
 
             seen_nouns.add(t_name.lower())
 
@@ -1306,7 +1387,7 @@ class StoryAnalyzer:
                 if "time since" in cl.lower():
                     continue
                 # Truth state variables
-                for m in re.finditer(r"\b(?:the\s+)?([a-zA-Z0-9_\-]+(?:\s+[a-zA-Z0-9_\-]+)?)\s+is\s+(true|false)\b", cl, re.IGNORECASE):
+                for m in re.finditer(r"\b(?:the\s+)?([a-zA-Z0-9_\-]+(?:\s+[a-zA-Z0-9_\-]+){0,3})\s+is\s+(true|false)\b", cl, re.IGNORECASE):
                     v = m.group(1).strip()
                     if (
                         v not in scenes and v not in quips and v not in active_flags and v not in either_or
@@ -1429,7 +1510,7 @@ class StoryAnalyzer:
                 custom_acts[act_special] = "nothing"
                 continue
 
-            m_rule_start = re.match(r"^(?:Instead of|Before|After|Check|Carry out|Report|Does the player mean)\s+(?:trying\s+)?", s, re.IGNORECASE)
+            m_rule_start = re.match(r"^(?:Instead of|(?:Before|After|Check|Carry out|Report)(?:\s+of)?|Does the player mean)\s+(?:trying\s+)?", s, re.IGNORECASE)
             if not m_rule_start:
                 continue
 
@@ -2248,6 +2329,47 @@ class StoryAnalyzer:
 
         # Rules extraction with fully populated domain model
         model.rules = self._extract_rules(model)
+        _room_lookup = {r_k.lower(): r_k for r_k in model.rooms}
+        _plural_to_sing = {}
+        for _k_name, _ in model.custom_kinds:
+            _plural_to_sing[_k_name.lower() + "s"] = _k_name.lower()
+        for _k_name, _pl in getattr(model, "kind_plural_names", {}).items():
+            if _pl:
+                _plural_to_sing[_pl.lower()] = _k_name.lower()
+        for _t_obj in model.things:
+            if getattr(_t_obj, "printed_plural_name", ""):
+                _plural_to_sing[_t_obj.printed_plural_name.lower()] = _t_obj.kind.lower()
+        for _r in model.rules:
+            _h = _r.heading
+            if not _h:
+                continue
+            _h = re.sub(r"^(Before|After|Check|Carry out|Report)\s+of\s+", r"\1 ", _h, flags=re.IGNORECASE)
+            if re.match(r"^(?:Instead of|Before|After|Check|Carry out|Report)\b", _h, re.IGNORECASE):
+                _h = re.sub(r"^(Before|Instead of|After|Check|Carry out|Report)\s+doing anything\s+(?:while\s+)?in\s+", r"\1 doing anything when the location is ", _h, flags=re.IGNORECASE)
+                _h = re.sub(r"\bwhile\s+in\s+", "in ", _h, flags=re.IGNORECASE)
+                _h = re.sub(r"\bwhile\s+", "when ", _h, flags=re.IGNORECASE)
+                _h = re.sub(r"\blistening\s+in\s+", "listening when the player is in ", _h, flags=re.IGNORECASE)
+                _m_ent = re.match(r"^(After)\s+entering\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)(\s+(?:when|for|during)\b.*|$)", _h, re.IGNORECASE)
+                if _m_ent:
+                    _cand_rm = _m_ent.group(2).strip().lower()
+                    if _cand_rm in _room_lookup:
+                        _h = f"{_m_ent.group(1)} going to the {_room_lookup[_cand_rm]}{_m_ent.group(3)}"
+                for _pl_k, _sg_k in _plural_to_sing.items():
+                    _art = "an" if _sg_k[0] in "aeiou" else "a"
+                    _h_parts = re.split(r"(\b(?:when|while|for the|during)\b)", _h, maxsplit=1, flags=re.IGNORECASE)
+                    _h_parts[0] = re.sub(
+                        rf"\b(?:two|three|four|five)\s+{re.escape(_pl_k)}\b",
+                        f"{_art} {_sg_k}",
+                        _h_parts[0],
+                        flags=re.IGNORECASE,
+                    )
+                    _h = "".join(_h_parts)
+            elif _h.lower().startswith("every turn "):
+                _h = re.sub(r"\b(the\s+[a-zA-Z0-9_\-]+(?:\s+[a-zA-Z0-9_\-]+){0,2})\s+in\s+the\s+location\b", lambda m: m.group(0) if re.search(r"\b(?:is|are|was|were)\b", m.group(1), re.I) else f"{m.group(1)} is in the location", _h, flags=re.IGNORECASE)
+            for _src_nm, _dst_nm in alias_rename_map.items():
+                if _src_nm.lower() in _h.lower():
+                    _h = re.sub(rf"\b{re.escape(_src_nm)}\b", _dst_nm, _h, flags=re.IGNORECASE)
+            _r.heading = _h
 
         # Any action targeted by Before/Instead/After cannot be an out-of-world action
         oow_low = {a.lower(): a for a in model.out_of_world_actions}
@@ -3070,10 +3192,17 @@ class StoryAnalyzer:
             # 5b. Sync named variables and auto-declare referenced gvar_N (Global_Vars slots) with binary types/values
             gv_info = getattr(lifter, "gv_var_info", {})
             if gv_info:
-                model.variables = [
-                    (vn, gv_info[vn][0], gv_info[vn][1]) if vn in gv_info else (vn, vt, vi)
-                    for vn, vt, vi in model.variables
-                ]
+                _new_vars = []
+                for vn, vt, vi in model.variables:
+                    if vn in gv_info:
+                        _g_vt, _g_vi = gv_info[vn]
+                        if vt == "truth state that varies" and _g_vt == "number that varies" and _g_vi in ("0", "1"):
+                            _new_vars.append((vn, vt, "true" if _g_vi == "1" else "false"))
+                        else:
+                            _new_vars.append((vn, _g_vt, _g_vi))
+                    else:
+                        _new_vars.append((vn, vt, vi))
+                model.variables = _new_vars
             for m_gv in re.finditer(r"\bgvar_(\d+)\b", all_rule_blob):
                 gv_name = f"gvar_{m_gv.group(1)}"
                 if gv_name not in existing_vars:

@@ -325,6 +325,11 @@ class Inform7CodeGenerator:
             self.lines.append(f'The printed plural name of {art} {ck_name.lower()} is "{_safe_i7_string(pl_name)}".')
             has_decls = True
 
+        _all_headings_low = " ".join(r.heading.lower() for r in self.model.rules if r.heading)
+        if re.search(r"\ban?\s+empty\s+[a-z]", _all_headings_low) and "empty" not in {p.lower() for p in self.model.either_or_properties}:
+            self.lines.append("Definition: a container is empty if it contains nothing.")
+            has_decls = True
+
         # Custom activities
         _custom_act_names = set()
         for ca_name, ca_domain in getattr(self.model, "custom_activities", []):
@@ -688,6 +693,8 @@ class Inform7CodeGenerator:
                         for sa in action_stems
                     )
                     and any(w.endswith("ing") for w in w_low.split()[:2])
+                    and not w_low.startswith("in ")
+                    and not re.search(r"\b(?:is|are|was|were|has|have|carries|contains|does|do)\b", w_low)
                 ):
                     custom_noarg_activities.add(w_act)
 
