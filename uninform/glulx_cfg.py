@@ -2526,7 +2526,7 @@ def lift_glulx_routine_via_cfg(lifter: Any, heading: str, instructions: List[Any
                         lc = _negate(hcond) if hblk.true_target == exit_b else hcond
                         out.append(f"while {lc}:")
                     else:
-                        out.append("repeat:")
+                        out.append("while 1 is 1:")
                     for bl in blines:
                         out.append("\t" + bl)
                 curr = exit_b

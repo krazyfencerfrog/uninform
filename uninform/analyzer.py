@@ -1023,6 +1023,8 @@ class StoryAnalyzer:
             if BAD_ADJ_WORD.search(cand) or BAD_ADJ_PREFIX.search(cand) or " by " in cand.lower():
                 return False
             cand_low = cand.lower()
+            if cand_low.startswith(("less than ", "greater than ", "more than ", "at least ", "at most ")) or re.search(r"\b\d+\b", cand_low):
+                return False
             if cand_low in STANDARD_ADJS or cand_low in STANDARD_ACTIONS:
                 return False
             if cand_low in quips_lower or cand_low in scenes_lower or cand_low in active_lower:
@@ -2323,6 +2325,19 @@ class StoryAnalyzer:
                 )
                 if is_act and kvals_d:
                     model.kinds_of_value[kn] = [v for _, v in sorted(kvals_d.items())]
+            # Reconcile any property in thing_properties whose name matches a discovered enum KOV
+            kov_by_low = {kn.lower(): (kn, kov_map[kn]) for kn in model.kinds_of_value if kn in kov_map}
+            for p_nm_chk in list(model.thing_properties):
+                if p_nm_chk.lower() in kov_by_low:
+                    kn_m, e_map_m = kov_by_low[p_nm_chk.lower()]
+                    model.thing_properties.remove(p_nm_chk)
+                    model.thing_kov_properties[p_nm_chk] = kn_m
+                    for _th_obj in things_dict.values():
+                        raw_kv = _th_obj.kov_properties.get(p_nm_chk)
+                        if raw_kv is not None and re.fullmatch(r"-?\d+", str(raw_kv)):
+                            iv = int(raw_kv)
+                            if iv in e_map_m:
+                                _th_obj.kov_properties[p_nm_chk] = e_map_m[iv]
             for pid, (ktype, kval) in prop_kovs.items():
                 p_nm = prop_names.get(pid)
                 if not p_nm:
@@ -3082,6 +3097,13 @@ class StoryAnalyzer:
                             re.sub(r"\bif\s+(a\d+)\s+is\s+(not\s+)?0\b", r"if \1 is \2nothing", ln)
                             for ln in r.multiline_body
                         ]
+
+            _kov_val_set = {v.lower() for vs in model.kinds_of_value.values() for v in vs}
+            if _kov_val_set:
+                model.either_or_properties = [p for p in model.either_or_properties if p.lower() not in _kov_val_set]
+                for _th_obj in things_dict.values():
+                    if _th_obj.can_be_conditions:
+                        _th_obj.can_be_conditions = [c for c in _th_obj.can_be_conditions if c.lower() not in _kov_val_set]
 
             # 6. Auto-declare inferred test_attr_setters predicates (like 'concealing') if used in rules
             eop_cur = {p.lower() for p in model.either_or_properties} | kind_owned_set

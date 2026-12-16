@@ -379,7 +379,11 @@ class Inform7CodeGenerator:
                 has_decls = True
 
         for prop, kov in sorted(self.model.thing_kov_properties.items()):
-            self.lines.append(f"A thing has a {kov} called {prop}.")
+            art_k = "an" if kov[:1].lower() in "aeiou" else "a"
+            if prop.lower() == kov.lower():
+                self.lines.append(f"A thing has {art_k} {kov}.")
+            else:
+                self.lines.append(f"A thing has {art_k} {kov} called {prop}.")
             has_decls = True
 
         for prop in self.model.thing_object_properties:
@@ -545,10 +549,11 @@ class Inform7CodeGenerator:
         for var_name, var_type, init_val in self.model.variables:
             v_decl = var_name if var_name.lower().startswith("the ") else f"The {var_name}"
             vt_decl = var_type if "that varies" in var_type.lower() else f"{var_type} that varies"
+            art_v = "an" if vt_decl[:1].lower() in "aeiou" else "a"
             if init_val and init_val not in ("nothing", '""', "0"):
-                self.lines.append(f"{v_decl} is a {vt_decl}. {v_decl} is {init_val}.")
+                self.lines.append(f"{v_decl} is {art_v} {vt_decl}. {v_decl} is {init_val}.")
             else:
-                self.lines.append(f"{v_decl} is a {vt_decl}.")
+                self.lines.append(f"{v_decl} is {art_v} {vt_decl}.")
             has_decls = True
 
         # Active flags
@@ -948,14 +953,14 @@ class Inform7CodeGenerator:
             visit(name)
 
         def is_person_kind(k: str) -> bool:
-            if k in ("person", "man", "woman"):
+            if k in ("person", "man", "woman", "animal"):
                 return True
             cur = k
             while cur:
                 parent = next((p for kn, p in self.model.custom_kinds if kn.lower() == cur.lower()), None)
                 if not parent:
                     break
-                if parent.lower() in ("person", "man", "woman"):
+                if parent.lower() in ("person", "man", "woman", "animal"):
                     return True
                 cur = parent
             return False

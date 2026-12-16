@@ -946,13 +946,17 @@ def collapse_say_one_of(lines: List[str]) -> List[str]:
         if s.startswith("if ") and s.endswith(":"):
             j = i + 1
             found_mode: Optional[str] = None
+            has_real_body = False
             while j < n and _indent_of(lines[j]) > ind:
+                lj = lines[j].strip()
+                if lj.startswith('say "') or lj == "otherwise:":
+                    has_real_body = True
                 if "__SOO_MODE__:" in lines[j]:
                     m_m = re.search(r"__SOO_MODE__:([a-z ]+)", lines[j])
                     if m_m:
                         found_mode = m_m.group(1).strip()
                 j += 1
-            if found_mode:
+            if found_mode and not has_real_body:
                 pending_mode = found_mode
                 i = j
                 if i < n and _indent_of(lines[i]) == ind and re.match(r"^if\s+(?:global_\d+|ram_[0-9a-f]+)\s+is\s+0:$", lines[i].strip()):
@@ -2913,7 +2917,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             for bl in body_lines:
                                 lines.append("\t" + bl)
                     else:
-                        lines.append("repeat:")
+                        lines.append("while 1 is 1:")
                         for bl in body_lines:
                             lines.append("\t" + bl)
                 curr = exit_blk
