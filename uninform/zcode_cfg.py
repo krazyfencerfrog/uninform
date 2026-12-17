@@ -87,6 +87,15 @@ def format_kov_prop_value(lifter: Any, prop_id: int, val_str: str) -> str:
     """Translate raw integer property value to its enum identifier or unit literal if mapped."""
     kov_info = getattr(lifter, "prop_id_to_kov", {}).get(prop_id)
     if not kov_info:
+        if re.fullmatch(r"\d+", val_str):
+            p_nm = getattr(lifter, "prop_id_to_name", {}).get(prop_id)
+            mdl = getattr(lifter, "model", None)
+            if p_nm and mdl is not None:
+                kov_name = getattr(mdl, "thing_kov_properties", {}).get(p_nm)
+                if kov_name:
+                    for kn, kvals in getattr(mdl, "kinds_of_value", {}).items():
+                        if kn.lower() == kov_name.lower() and 1 <= int(val_str) <= len(kvals):
+                            return kvals[int(val_str) - 1]
         return val_str
     kind_t, info_val = kov_info
     if kind_t == "enum" and re.fullmatch(r"\d+", val_str):
@@ -1582,6 +1591,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             o_p = o_p[1:-1]
                         mode_a = lifter.article_printer_fns[fn]
                         stmts.append(f'say "{format_article_say(o_p, mode_a)}"')
+                elif hasattr(lifter, "match_prop_val_setter") and len(zi.ops) >= 2 and lifter.match_prop_val_setter(fn) is not None:
+                    p_id_s, p_val_s = lifter.match_prop_val_setter(fn)
+                    o_n_s = _res_val(zi.ops[1], stack) or lifter.resolve_object_name(zi.ops[1])
+                    if o_n_s:
+                        p_nm_s = getattr(lifter, "prop_id_to_name", {}).get(p_id_s) or lifter.custom_text_prop_names.get(p_id_s) or lifter.resolve_prop_name(p_id_s) or f"property {p_id_s}"
+                        if p_nm_s == "short_name":
+                            p_nm_s = "printed name"
+                        v_nm_s = format_kov_prop_value(lifter, p_id_s, str(p_val_s))
+                        stmts.append(f"now the {p_nm_s} of {o_n_s} is {v_nm_s}")
                 elif fn in lifter.adj_setters:
                     o_n = lifter.resolve_object_name(zi.ops[1])
                     if o_n:
@@ -1656,6 +1674,16 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     continue
                 fn = zi.ops[0]
                 if fn in (getattr(lifter, "db_rule_fn", None), getattr(lifter, "rtp_fn", None)):
+                    continue
+                if hasattr(lifter, "match_prop_val_setter") and len(zi.ops) >= 2 and lifter.match_prop_val_setter(fn) is not None:
+                    p_id_s, p_val_s = lifter.match_prop_val_setter(fn)
+                    o_n_s = _res_val(zi.ops[1], stack) or lifter.resolve_object_name(zi.ops[1])
+                    if o_n_s:
+                        p_nm_s = getattr(lifter, "prop_id_to_name", {}).get(p_id_s) or lifter.custom_text_prop_names.get(p_id_s) or lifter.resolve_prop_name(p_id_s) or f"property {p_id_s}"
+                        if p_nm_s == "short_name":
+                            p_nm_s = "printed name"
+                        v_nm_s = format_kov_prop_value(lifter, p_id_s, str(p_val_s))
+                        stmts.append(f"now the {p_nm_s} of {o_n_s} is {v_nm_s}")
                     continue
                 if fn in getattr(lifter, "article_printer_fns", {}) and len(zi.ops) >= 2:
                     from uninform.lifter_common import format_article_say
@@ -2131,6 +2159,15 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     o1 = _res_val(c_args[0], stack)
                     if o1:
                         _store_val(store_t, f"__COMP_PARENT__:{o1}")
+                elif hasattr(lifter, "match_prop_val_getter") and len(c_args) >= 1 and lifter.match_prop_val_getter(fn) is not None:
+                    p_id_g, p_val_g = lifter.match_prop_val_getter(fn)
+                    o1_g = _res_val(c_args[0], stack) or lifter.resolve_object_name(c_args[0])
+                    if o1_g:
+                        p_nm_g = getattr(lifter, "prop_id_to_name", {}).get(p_id_g) or lifter.custom_text_prop_names.get(p_id_g) or lifter.resolve_prop_name(p_id_g) or f"property {p_id_g}"
+                        if p_nm_g == "short_name":
+                            p_nm_g = "printed name"
+                        v_nm_g = format_kov_prop_value(lifter, p_id_g, str(p_val_g))
+                        _store_val(store_t, f"__BOOL__:the {p_nm_g} of {o1_g} is {v_nm_g}")
                 elif fn in getattr(lifter, "in_region_fns", ()) and len(c_args) >= 2:
                     o1 = _res_val(c_args[0], stack)
                     o2 = _res_val(c_args[1], stack)
@@ -2439,6 +2476,12 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     expr_a = f"(remainder after dividing {a_s} by {b_s})"
                 elif op in ("and", "or", "art_shift", "log_shift"):
                     expr_a = f"__BITOP__:{op}:{a_s}:{b_s}"
+                elif op == "add" and b_s == "0":
+                    expr_a = a_s
+                elif op == "add" and a_s == "0":
+                    expr_a = b_s
+                elif op == "sub" and b_s == "0":
+                    expr_a = a_s
                 else:
                     sym = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[op]
                     expr_a = f"({a_s} {sym} {b_s})"

@@ -427,10 +427,16 @@ class Inform7CodeGenerator:
         _all_bodies_low = "\n".join(
             "\n".join(r.multiline_body or []) for r in self.model.rules
         ).lower()
+        value_prop_names_low = (
+            {p.lower() for p in self.model.thing_kov_properties}
+            | {p.lower() for p in self.model.thing_properties}
+            | {p.lower() for p in getattr(self.model, "thing_object_properties", [])}
+            | {k.lower() for k in self.model.kinds_of_value}
+        )
         handled_eop: Set[str] = set()
         for prop in self.model.either_or_properties:
             pl = prop.lower()
-            if pl.startswith("not ") or pl in handled_eop or pl in kind_owned_eop:
+            if pl.startswith("not ") or pl in handled_eop or pl in kind_owned_eop or pl in value_prop_names_low:
                 continue
             _used_on_room = any(
                 re.search(rf"\b(?:if|now)\s+(?:the\s+)?{re.escape(rm)}\s+is\s+(?:not\s+)?{re.escape(pl)}\b", _all_bodies_low)

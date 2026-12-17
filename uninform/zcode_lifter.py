@@ -1193,6 +1193,8 @@ class ZCodeLifter:
         self.read_gprop_fn: Optional[int] = None
         self.read_gprop3_fn: Optional[int] = None
         self.read_gprop_fns: Set[int] = set()
+        self._prop_val_getter_cache: Dict[int, Optional[Tuple[int, int]]] = {}
+        self._prop_val_setter_cache: Dict[int, Optional[Tuple[int, int]]] = {}
         self.remove_from_play_fns: Set[int] = set()
         oc_bytes = self.of_class_fn.to_bytes(2, "big") if self.of_class_fn else None
         cand_2s_fns: Set[int] = set()
@@ -2296,6 +2298,104 @@ class ZCodeLifter:
                         self.article_printer_fns[fn] = "the"
                     else:
                         self.article_printer_fns[fn] = "A" if cap == 1 else "a"
+
+    def match_prop_val_getter(self, fn_packed: int) -> Optional[Tuple[int, int]]:
+        """Return (prop_id, const_val) if fn_packed is a 1-local ReadGProperty(9/10, local1, prop_id) == const_val predicate."""
+        if fn_packed in self._prop_val_getter_cache:
+            return self._prop_val_getter_cache[fn_packed]
+        res: Optional[Tuple[int, int]] = None
+        if self.read_gprop3_fn:
+            ra = fn_packed * self.scale
+            if self.parser.high_mem <= ra < len(self.data) - 16 and self.data[ra] == 1:
+                from uninform.zcode_cfg import decode_z_inst
+                pc = ra + 1 + (2 if getattr(self.parser, "version", 8) <= 4 else 0)
+                insts = []
+                for _ in range(10):
+                    zi = decode_z_inst(self, pc)
+                    if not zi:
+                        break
+                    insts.append(zi)
+                    pc = zi.next_pc
+                    if zi.op in ("rtrue", "rfalse", "ret", "ret_popped"):
+                        break
+                for idx, zi in enumerate(insts):
+                    if (
+                        zi.op == "call_vs"
+                        and len(zi.ops) == 4
+                        and zi.ops[0] == self.read_gprop3_fn
+                        and zi.ops[1] in (9, 10)
+                        and zi.ops[2] == ("var", 1)
+                        and isinstance(zi.ops[3], int)
+                        and idx + 1 < len(insts)
+                        and insts[idx + 1].op == "je"
+                        and len(insts[idx + 1].ops) == 2
+                        and insts[idx + 1].ops[0] == ("var", 0)
+                        and isinstance(insts[idx + 1].ops[1], int)
+                    ):
+                        res = (zi.ops[3], insts[idx + 1].ops[1])
+                        break
+        self._prop_val_getter_cache[fn_packed] = res
+        return res
+
+    def match_prop_val_setter(self, fn_packed: int) -> Optional[Tuple[int, int]]:
+        """Return (prop_id, const_val) if fn_packed is a 1-local WriteGProperty(9/10, local1, prop_id, const_val) setter."""
+        if fn_packed in self._prop_val_setter_cache:
+            return self._prop_val_setter_cache[fn_packed]
+        res: Optional[Tuple[int, int]] = None
+        if getattr(self, "write_gprop_fn", None):
+            ra = fn_packed * self.scale
+            if self.parser.high_mem <= ra < len(self.data) - 12 and self.data[ra] == 1:
+                from uninform.zcode_cfg import decode_z_inst
+                pc = ra + 1 + (2 if getattr(self.parser, "version", 8) <= 4 else 0)
+                insts = []
+                for _ in range(8):
+                    zi = decode_z_inst(self, pc)
+                    if not zi:
+                        break
+                    insts.append(zi)
+                    pc = zi.next_pc
+                    if zi.op in ("rtrue", "rfalse", "ret", "ret_popped"):
+                        break
+                for zi in insts:
+                    if (
+                        zi.op in ("call_vs2", "call_vn2", "call_vs", "call_vn")
+                        and len(zi.ops) == 5
+                        and zi.ops[0] == self.write_gprop_fn
+                        and zi.ops[1] in (9, 10)
+                        and zi.ops[2] == ("var", 1)
+                        and isinstance(zi.ops[3], int)
+                        and isinstance(zi.ops[4], int)
+                    ):
+                        res = (zi.ops[3], zi.ops[4])
+                        break
+        self._prop_val_setter_cache[fn_packed] = res
+        return res
+
+    def unwrap_blkvalue_wrapper(self, r_addr: int) -> int:
+        """If r_addr is a 0-local BlkValueCreate/BlkValueFree frame wrapper calling an inner routine, return inner_addr."""
+        if not (self.parser.high_mem <= r_addr < len(self.data) - 20) or self.data[r_addr] != 0:
+            return r_addr
+        from uninform.zcode_cfg import decode_z_inst
+        pc = r_addr + 1
+        insts = []
+        for _ in range(18):
+            zi = decode_z_inst(self, pc)
+            if not zi:
+                break
+            insts.append(zi)
+            pc = zi.next_pc
+            if zi.op in ("rtrue", "rfalse", "ret", "ret_popped"):
+                break
+        ops = [zi.op for zi in insts]
+        if any(o in ("print", "print_ret", "print_paddr") for o in ops):
+            return r_addr
+        if "call_vs" in ops and "storew" in ops and "sub" in ops and "call_2n" in ops and "ret_popped" in ops:
+            for zi in insts:
+                if zi.op == "call_2s" and len(zi.ops) == 2 and isinstance(zi.ops[0], int) and zi.ops[1] == ("var", 0):
+                    inner_a = zi.ops[0] * self.scale
+                    if self.parser.high_mem <= inner_a < len(self.data) - 4:
+                        return inner_a
+        return r_addr
 
     def resolve_object_name(self, op) -> Optional[str]:
         if isinstance(op, tuple) and op[0] == "var":

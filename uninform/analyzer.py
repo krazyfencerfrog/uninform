@@ -2486,6 +2486,39 @@ class StoryAnalyzer:
                             wv = t_o.properties[pid].words[0]
                             sv = wv - (word_mask + 1) if (wv & word_sign_bit) else wv
                             things_dict[t_o.addr].kov_properties[p_nm] = f"{sv} {kval}"
+            # Normalize raw integer literals in rule comparisons/assignments for enum KOV properties
+            # that were lifted before model.thing_kov_properties was populated.
+            if model.thing_kov_properties:
+                _kov_prop_maps: List[Tuple[re.Pattern, Dict[int, str]]] = []
+                for _kp_nm, _kp_kov in model.thing_kov_properties.items():
+                    _e_dict = kov_map.get(_kp_kov)
+                    if not _e_dict and _kp_kov in model.kinds_of_value:
+                        _e_dict = {idx + 1: v for idx, v in enumerate(model.kinds_of_value[_kp_kov])}
+                    if _e_dict:
+                        _kp_pat = re.compile(
+                            rf"(\bthe\s+{re.escape(_kp_nm)}\s+of\s+[^\"'\n:;]+?\s+is\s+(?:not\s+)?)(\d+)\b",
+                            re.IGNORECASE,
+                        )
+                        _kov_prop_maps.append((_kp_pat, _e_dict))
+                if _kov_prop_maps:
+                    def _norm_kov_line(ln: str) -> str:
+                        for _kp_pat, _e_dict in _kov_prop_maps:
+                            ln = _kp_pat.sub(
+                                lambda m, ed=_e_dict: (
+                                    m.group(1) + ed[int(m.group(2))]
+                                    if int(m.group(2)) in ed
+                                    else m.group(0)
+                                ),
+                                ln,
+                            )
+                        return ln
+                    for _r_kv in model.rules:
+                        if _r_kv.body_text:
+                            _r_kv.body_text = _norm_kov_line(_r_kv.body_text)
+                        if _r_kv.multiline_body:
+                            _r_kv.multiline_body = [_norm_kov_line(ln) for ln in _r_kv.multiline_body]
+                        if _r_kv.code_actions:
+                            _r_kv.code_actions = [_norm_kov_line(ln) for ln in _r_kv.code_actions]
             # Promote custom properties compared/assigned as integers in rules (e.g. unprinted enum KOVs or numeric props).
             reserved_props = {
                 "opposite", "recurring", "adaptive text viewpoint", "relation storage",
@@ -3103,7 +3136,7 @@ class StoryAnalyzer:
                     seen_events.add(ev_packed)
                     ev_head = f"At the time when event_{ev_packed:x} triggers"
                     if ev_head not in existing_headings:
-                        ev_addr = ev_packed * lifter.scale
+                        ev_addr = lifter.unwrap_blkvalue_wrapper(ev_packed * lifter.scale)
                         ev_lines: List[str] = []
                         if lifter.parser.high_mem <= ev_addr < len(lifter.data) - 4:
                             try:
