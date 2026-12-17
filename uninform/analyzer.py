@@ -2944,7 +2944,7 @@ class StoryAnalyzer:
                                 ref_fn_types[fid] = "room"
                             elif cand_rhs in things_l or cand_rhs == "player":
                                 ref_fn_types[fid] = "thing"
-                            elif cand_rhs in kind_names_l:
+                            elif cand_rhs in kind_names_l or re.search(rf"\[(?:the|The|a|A)\s+result\s+of\s+fn_{hx}\b", interp_ln):
                                 ref_fn_types[fid] = "object"
                     for m_r in re.finditer(r"\brule_([0-9a-f]+)\b", no_q_ln):
                         ref_rules.add(int(m_r.group(1), 16))
@@ -3341,9 +3341,11 @@ class StoryAnalyzer:
                             _ln = re.sub(rf"\bnow\s+{re.escape(_tgv)}\s+is\s+(\d+)\b", _res_txt_addr, _ln)
                     _new_body.append(_ln)
                 _r.multiline_body = _new_body
-                if _r.heading.startswith("To run phrase_") and "(a1 - a value)" in _r.heading:
+                if _r.heading.startswith("To run phrase_"):
                     _b_txt = " ".join(_new_body)
-                    if any(k in _b_txt for k in ("a1 is not the player", "a1 is not a door", "move a1 to", "remove a1 from play")):
+                    if "*** Run-time problem P" in _b_txt:
+                        _r.multiline_body = ["do nothing."]
+                    elif "(a1 - a value)" in _r.heading and any(k in _b_txt for k in ("a1 is not the player", "a1 is not a door", "move a1 to", "remove a1 from play")):
                         _r.heading = _r.heading.replace("(a1 - a value)", "(a1 - an object)")
                 if _r.heading.startswith("To decide which ") and " is result of fn_" in _r.heading:
                     _b_txt = " ".join(_new_body)

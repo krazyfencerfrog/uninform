@@ -1182,6 +1182,7 @@ class ZCodeLifter:
 
         # Discover veneer helpers: mstack_fns, change_player_fn, holder_of_fn, holder_of_fns, location_of_fns, write_marked_list_fn, read_gprop_fn, remove_from_play_fns
         self.mstack_fn: Optional[int] = None
+        self.rtp_fn: Optional[int] = None
         self.mstack_fns: Set[int] = set()
         self.change_player_fn: Optional[int] = None
         self.holder_of_fn: Optional[int] = None
@@ -1235,10 +1236,10 @@ class ZCodeLifter:
                 zi_w = _dec_wg(self, pc_w)
                 if not zi_w:
                     break
-                if zi_w.op == "call_vs" and len(zi_w.ops) >= 4 and isinstance(zi_w.ops[0], int) and zi_w.ops[1] == 10 and isinstance(zi_w.ops[3], int):
+                if zi_w.op == "call_vs" and len(zi_w.ops) >= 4 and isinstance(zi_w.ops[0], int) and zi_w.ops[1] in (9, 10) and isinstance(zi_w.ops[3], int):
                     if zi_w.ops[0] not in (self.try_action_addr, self.db_rule_fn):
                         rgp3_counts[zi_w.ops[0]] = rgp3_counts.get(zi_w.ops[0], 0) + 1
-                elif zi_w.op in ("call_vn", "call_vn2") and len(zi_w.ops) == 5 and isinstance(zi_w.ops[0], int) and zi_w.ops[1] == 10 and isinstance(zi_w.ops[3], int):
+                elif zi_w.op in ("call_vn", "call_vn2") and len(zi_w.ops) == 5 and isinstance(zi_w.ops[0], int) and zi_w.ops[1] in (9, 10) and isinstance(zi_w.ops[3], int):
                     if zi_w.ops[0] not in (self.try_action_addr, self.db_rule_fn):
                         wgp_counts[zi_w.ops[0]] = wgp_counts.get(zi_w.ops[0], 0) + 1
                 pc_w = zi_w.next_pc
@@ -1256,13 +1257,24 @@ class ZCodeLifter:
                 continue
             if oc_bytes and self.write_marked_list_fn is None and self.data[ra] >= 4 and self.data[ra + 1 : ra + 8] == b"\x0d\x02\x01\xe0\x27" + oc_bytes:
                 self.write_marked_list_fn = r_pack
+            if self.rtp_fn is None and b"\xb2" in self.data[ra + 1 : min(ra + 40, len(self.data))]:
+                _rb_rtp = self.data[ra + 1 : min(ra + 40, len(self.data))]
+                for _ip_r, _bt_r in enumerate(_rb_rtp):
+                    if _bt_r == 0xb2 and ra + 2 + _ip_r < len(self.data):
+                        _s_rtp, _ = self.parser.decode_zstring(ra + 2 + _ip_r)
+                        if "*** Run-time problem P" in _s_rtp:
+                            self.rtp_fn = r_pack
+                            break
             if self.data[ra] > 6:
                 continue
             body_b = self.data[ra + 1 : min(ra + 95, len(self.data))]
             if oc_bytes and oc_bytes in body_b and self.data[ra] in (1, 2) and b"\xb2" not in body_b and r_pack not in (self.try_action_addr, self.of_class_fn):
-                m_op_rfp, m_sub_rfp = _decode_ops_and_callees(ra, max_insts=32)
-                if "je" in m_op_rfp and any("remove_obj" in _decode_ops_and_callees(sp * self.scale, 25)[0] for sp in m_sub_rfp):
-                    if b"\x16" in body_b or "clear_attr" in m_op_rfp:
+                m_op_rfp, m_sub_rfp = _decode_ops_and_callees(ra, max_insts=45)
+                if "je" in m_op_rfp and (
+                    "remove_obj" in m_op_rfp
+                    or any("remove_obj" in _decode_ops_and_callees(sp * self.scale, 25)[0] for sp in m_sub_rfp)
+                ):
+                    if b"\x16" in body_b or "clear_attr" in m_op_rfp or "jz" in m_op_rfp:
                         self.remove_from_play_fns.add(r_pack)
             if b"\xb2" in body_b:
                 for idx_p, bt_v in enumerate(body_b):
@@ -1272,6 +1284,10 @@ class ZCodeLifter:
                             if self.mstack_fn is None:
                                 self.mstack_fn = r_pack
                             self.mstack_fns.add(r_pack)
+                            break
+                        if "*** Run-time problem P" in s_ms:
+                            if self.rtp_fn is None:
+                                self.rtp_fn = r_pack
                             break
             if oc_bytes and oc_bytes in body_b[:12] and self.change_player_fn is None and self.data[ra] >= 1 and b"\x04\x01" in body_b and b"\x2d\x01" in body_b and b"\x3f\x01" in body_b:
                 self.change_player_fn = r_pack
@@ -2110,6 +2126,28 @@ class ZCodeLifter:
             getattr(self, "run_paragraph_on_fn", None),
         } | set(getattr(self, "para_noop_fns", ())) | set(getattr(self, "adj_setters", {}).keys()) | set(getattr(self, "move_obj_fns", ())) | set(getattr(self, "remove_from_play_fns", ()))
 
+        # Include 1-hop callees passed local_1 from candidate wrappers (e.g. DefArt -> PrintShortName)
+        hop1_cands: Set[int] = set()
+        for fn0 in list(candidates):
+            if fn0 in excluded:
+                continue
+            ra0 = fn0 * scale
+            if not (high_mem <= ra0 < data_len - 4) or self.data[ra0] > 4:
+                continue
+            pc0 = ra0 + 1 + (2 * self.data[ra0] if ver <= 4 else 0)
+            for _ in range(24):
+                if pc0 >= data_len - 1:
+                    break
+                zi0 = decode_z_inst(self, pc0)
+                if not zi0:
+                    break
+                if zi0.op in ("call_2n", "call_2s", "call_vn", "call_vs") and len(zi0.ops) >= 2 and isinstance(zi0.ops[0], int) and zi0.ops[1] == ("var", 1):
+                    t0 = zi0.ops[0]
+                    if high_mem <= t0 * scale < data_len - 4 and t0 not in excluded:
+                        hop1_cands.add(t0)
+                pc0 = zi0.next_pc
+        candidates |= hop1_cands
+
         preface_callers: Dict[int, List[Tuple[int, int, int]]] = {}
         for fn in candidates:
             if fn in excluded:
@@ -2122,6 +2160,7 @@ class ZCodeLifter:
                 continue
             pc = fn_addr + 1 + (2 * n_loc if ver <= 4 else 0)
             insts = []
+            max_br_tgt = pc
             for _ in range(18):
                 if pc >= data_len - 1:
                     break
@@ -2129,8 +2168,10 @@ class ZCodeLifter:
                 if not zi:
                     break
                 insts.append(zi)
+                if zi.branch_target and zi.branch_target > max_br_tgt and zi.branch_target < fn_addr + 200:
+                    max_br_tgt = zi.branch_target
                 pc = zi.next_pc
-                if zi.op in ("rtrue", "rfalse", "ret", "ret_popped") and len(insts) >= 2:
+                if zi.op in ("rtrue", "rfalse", "ret", "ret_popped") and len(insts) >= 2 and pc > max_br_tgt:
                     break
             if not insts:
                 continue
@@ -2155,13 +2196,72 @@ class ZCodeLifter:
             if matched_preface:
                 continue
 
-            # Pattern B: PrintShortName — either 6M62/I10 indef_mode=-1 wrapper or classic print_obj local_1 veneer
+            # Pattern B: PrintShortName — either 6M62/I10 indef_mode=-1 wrapper, 6G60 nothing/<routine> printer, or classic print_obj local_1 veneer
             has_print_obj_arg1 = any(zi.op == "print_obj" and zi.ops and zi.ops[0] == ("var", 1) for zi in insts)
             has_side_effect = any(zi.op in ("insert_obj", "remove_obj", "set_attr", "clear_attr", "quit") for zi in insts)
-            if has_print_obj_arg1 and not has_side_effect and len(insts) <= 18:
+            is_6g60_psn = (
+                not has_side_effect
+                and len(insts) >= 4
+                and insts[0].op == "jz"
+                and insts[0].ops == [("var", 1)]
+                and insts[1].op == "print_paddr"
+                and any(
+                    zi.op == "print" and "<routine " in (zi.text or "")
+                    for zi in insts[:12]
+                )
+            )
+            if (has_print_obj_arg1 and not has_side_effect and len(insts) <= 18) or is_6g60_psn:
                 if self.print_short_name_fn is None:
                     self.print_short_name_fn = fn
                 self.article_printer_fns[fn] = "bare"
+
+        # Pattern C: 6G60 DefArt / CDefArt calling PrintShortName(local_1) after proper-attribute check
+        bare_psn_fns = {k for k, v in self.article_printer_fns.items() if v == "bare"}
+        if bare_psn_fns:
+            for fn in sorted(candidates):
+                if fn in self.article_printer_fns:
+                    continue
+                ra = fn * scale
+                if not (high_mem <= ra < data_len - 8):
+                    continue
+                nloc = self.data[ra]
+                if nloc > 4:
+                    continue
+                pc_c = ra + 1 + (2 * nloc if ver <= 4 else 0)
+                insts_c = []
+                max_br_c = pc_c
+                for _ in range(30):
+                    if pc_c >= data_len - 1:
+                        break
+                    zi_c = decode_z_inst(self, pc_c)
+                    if not zi_c:
+                        break
+                    insts_c.append(zi_c)
+                    if zi_c.branch_target and zi_c.branch_target > max_br_c and zi_c.branch_target < ra + 250:
+                        max_br_c = zi_c.branch_target
+                    pc_c = zi_c.next_pc
+                    if zi_c.op in ("rtrue", "rfalse", "ret", "ret_popped") and pc_c > max_br_c:
+                        break
+                if not insts_c or any(zi.op in ("insert_obj", "remove_obj", "set_attr", "clear_attr", "quit") for zi in insts_c):
+                    continue
+                psn_idx = next(
+                    (
+                        i for i, zi in enumerate(insts_c)
+                        if zi.op in ("call_2n", "call_2s", "call_vn", "call_vs")
+                        and len(zi.ops) >= 2
+                        and zi.ops[0] in bare_psn_fns
+                        and zi.ops[1] == ("var", 1)
+                    ),
+                    None,
+                )
+                if psn_idx is not None and any(zi.op == "test_attr" and zi.ops and zi.ops[0] == ("var", 1) for zi in insts_c[:psn_idx]):
+                    # CDefArt sets a capitalization global to 1 right before calling PrintShortName and resets it to 0 after
+                    prev_store_1 = psn_idx > 0 and insts_c[psn_idx - 1].op == "store" and len(insts_c[psn_idx - 1].ops) >= 2 and insts_c[psn_idx - 1].ops[1] == 1
+                    next_store_0 = any(
+                        zi.op == "store" and len(zi.ops) >= 2 and zi.ops[0] == insts_c[psn_idx - 1].ops[0] and zi.ops[1] == 0
+                        for zi in insts_c[psn_idx + 1 : psn_idx + 4]
+                    ) if prev_store_1 else False
+                    self.article_printer_fns[fn] = "The" if (prev_store_1 and next_store_0) else "the"
 
         for tgt, callers in preface_callers.items():
             acodes = {ac for _, ac, _ in callers}
@@ -3640,12 +3740,22 @@ class ZCodeLifter:
         in_else = False
         cond_rule: Optional[str] = None
         branch_stack: List[Dict[str, Any]] = []
-        db_rule_pos = data.find(b"\xa0\x90\xca\xf9\x03", rw, min(rw + 180, r_end))
-        if db_rule_pos != -1:
-            body_start_pc = db_rule_pos + 11
-        else:
-            m_db_leg = re.search(b"\xa0[\x80-\xff]\xc7\xda\x1f", data[rw:min(rw + 180, r_end)])
-            body_start_pc = (rw + m_db_leg.start() + 8) if m_db_leg else rw
+        body_start_pc = rw
+        if self.db_rule_fn:
+            _db_bytes = struct.pack(">H", self.db_rule_fn)
+            _m_db_dyn = re.search(
+                b"\xa0[\x10-\xff][\xc0-\xcf]\xf9[\x00-\xff]" + re.escape(_db_bytes),
+                data[rw:min(rw + 200, r_end)],
+            )
+            if _m_db_dyn:
+                body_start_pc = self.step_instruction(rw + _m_db_dyn.start() + 3)
+        if body_start_pc == rw:
+            db_rule_pos = data.find(b"\xa0\x90\xca\xf9\x03", rw, min(rw + 180, r_end))
+            if db_rule_pos != -1:
+                body_start_pc = db_rule_pos + 11
+            else:
+                m_db_leg = re.search(b"\xa0[\x80-\xff]\xc7\xda\x1f", data[rw:min(rw + 180, r_end)])
+                body_start_pc = (rw + m_db_leg.start() + 8) if m_db_leg else rw
         max_target = 0
         inst_count = 0
         candidate_calls: List[int] = []

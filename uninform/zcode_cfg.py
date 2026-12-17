@@ -1578,6 +1578,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     from uninform.lifter_common import format_article_say
                     o_p = _res_val(zi.ops[1], stack) or lifter.resolve_object_name(zi.ops[1])
                     if o_p and not o_p.startswith("__"):
+                        if o_p.startswith("(result of ") and o_p.endswith(")"):
+                            o_p = o_p[1:-1]
                         mode_a = lifter.article_printer_fns[fn]
                         stmts.append(f'say "{format_article_say(o_p, mode_a)}"')
                 elif fn in lifter.adj_setters:
@@ -1653,12 +1655,14 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                             stmts.append(f"now {av_nm2} is {vs_mw2}")
                     continue
                 fn = zi.ops[0]
-                if fn == getattr(lifter, "db_rule_fn", None):
+                if fn in (getattr(lifter, "db_rule_fn", None), getattr(lifter, "rtp_fn", None)):
                     continue
                 if fn in getattr(lifter, "article_printer_fns", {}) and len(zi.ops) >= 2:
                     from uninform.lifter_common import format_article_say
                     o_p = _res_val(zi.ops[1], stack) or lifter.resolve_object_name(zi.ops[1])
                     if o_p and not o_p.startswith("__"):
+                        if o_p.startswith("(result of ") and o_p.endswith(")"):
+                            o_p = o_p[1:-1]
                         stmts.append(f'say "{format_article_say(o_p, lifter.article_printer_fns[fn])}"')
                     continue
                 if getattr(lifter, "preface_by_article_fn", None) and fn == lifter.preface_by_article_fn and len(zi.ops) >= 3 and isinstance(zi.ops[2], int) and zi.ops[2] in (0, 1, 2):
@@ -1730,7 +1734,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                         else:
                             stmts.append(f"move {o1} to {o2}")
                 elif lifter.write_gprop_fn and fn == lifter.write_gprop_fn and len(zi.ops) in (4, 5):
-                    if len(zi.ops) == 5 and zi.ops[1] == 10 and isinstance(zi.ops[3], int):
+                    if len(zi.ops) == 5 and zi.ops[1] in (9, 10) and isinstance(zi.ops[3], int):
                         o_arg, p_id, v_arg = zi.ops[2], zi.ops[3], zi.ops[4]
                     elif len(zi.ops) == 4 and isinstance(zi.ops[2], int):
                         o_arg, p_id, v_arg = zi.ops[1], zi.ops[2], zi.ops[3]
@@ -1739,6 +1743,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     o_n = lifter.resolve_object_name(o_arg) if o_arg is not None else None
                     if o_n and p_id is not None:
                         p_n = getattr(lifter, "prop_id_to_name", {}).get(p_id) or lifter.custom_text_prop_names.get(p_id) or lifter.resolve_prop_name(p_id) or f"property {p_id}"
+                        if p_n == "short_name":
+                            p_n = "printed name"
                         is_non_obj_p = (
                             p_id in getattr(lifter, "prop_id_to_kov", {})
                             or (
@@ -2105,7 +2111,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                     o2 = _res_val(c_args[1], stack)
                     if o1 and o2:
                         _store_val(store_t, f"{o1} can see {o2}")
-                elif fn in (getattr(lifter, "read_gprop_fns", None) or ({lifter.read_gprop_fn} if getattr(lifter, "read_gprop_fn", None) else set())) and len(c_args) >= 3 and c_args[0] == 10 and isinstance(c_args[2], int):
+                elif fn in (getattr(lifter, "read_gprop_fns", None) or ({lifter.read_gprop_fn} if getattr(lifter, "read_gprop_fn", None) else set())) and len(c_args) >= 3 and c_args[0] in (9, 10) and isinstance(c_args[2], int):
                     o1 = _res_val(c_args[1], stack) or lifter.resolve_object_name(c_args[1])
                     prop_id = c_args[2]
                     if o1:
@@ -2118,6 +2124,8 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
                                 or lifter.resolve_prop_name(prop_id)
                                 or f"property {prop_id}"
                             )
+                            if p_nm == "short_name":
+                                p_nm = "printed name"
                             _store_val(store_t, f"the {p_nm} of {o1}")
                 elif fn in (getattr(lifter, "read_gprop_fns", None) or ({lifter.read_gprop_fn} if getattr(lifter, "read_gprop_fn", None) else set())) and len(c_args) >= 2 and c_args[1] == 8:
                     o1 = _res_val(c_args[0], stack)
@@ -3037,7 +3045,7 @@ def _lift_routine_via_cfg_impl(lifter: Any, heading: str, start_pc: int, end_pc:
             if cleaned and cleaned[-1].lstrip().startswith('say "') and cleaned[-1].endswith('"') and not cleaned[-1].endswith(('."', '!"', '?"', '[line break]"', '[paragraph break]"')):
                 cleaned[-1] = cleaned[-1][:-1] + '[line break]"'
             continue
-        ln = re.sub(r"\bthe \([A-Za-z0-9_ ]+\)", "the story", ln)
+        ln = re.sub(r"\bthe \((?!result of )[A-Za-z0-9_ ]+\)", "the story", ln)
         if ln.lstrip().startswith(("if not (", "while not (")) and ln.rstrip().endswith("):"):
             lead = ln[:len(ln) - len(ln.lstrip())]
             kw = "if " if ln.lstrip().startswith("if ") else "while "
